@@ -6,13 +6,14 @@ use std::time::Instant;
 
 const CSV_HEADER: &str = "ctx_tokens,prefill_tokens,prefill_tps,gen_tokens,gen_tps,gen_tps_ss,first_token_sec,kvcache_bytes";
 const THINK_NONE: i32 = 0;
-const PROMPT_SELECTION_ERR: &str = "specify exactly one of --prompt-file or --chat-prompt-file";
+const PROMPT_SELECTION_ERR: &str = "specify exactly one of --prompt-file, --chat-prompt-file or --ids-file";
 
 #[derive(Debug)]
 pub struct BenchArgs {
     model: String,
     prompt_file: Option<String>,
     chat_prompt_file: Option<String>,
+    ids_file: Option<String>,
     system: Option<String>,
     backend: Backend,
     threads: i32,
@@ -43,6 +44,7 @@ impl Default for BenchArgs {
             model: "ds4flash.gguf".into(),
             prompt_file: None,
             chat_prompt_file: None,
+            ids_file: None,
             system: Some("You are a helpful assistant.".into()),
             backend: default_backend(),
             threads: 0,
@@ -109,6 +111,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<BenchArgs, S
             }
             "-m" | "--model" => parsed.model = require_value(&arg, iter.next())?,
             "--prompt-file" => parsed.prompt_file = Some(require_value(&arg, iter.next())?),
+            "--ids-file" => parsed.ids_file = Some(require_value(&arg, iter.next())?),
             "--chat-prompt-file" => {
                 parsed.chat_prompt_file = Some(require_value(&arg, iter.next())?);
             }
@@ -190,7 +193,10 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<BenchArgs, S
         }
     }
 
-    if parsed.prompt_file.is_some() == parsed.chat_prompt_file.is_some() {
+    let sources = usize::from(parsed.prompt_file.is_some())
+        + usize::from(parsed.chat_prompt_file.is_some())
+        + usize::from(parsed.ids_file.is_some());
+    if sources != 1 {
         return Err(PROMPT_SELECTION_ERR.into());
     }
     if parsed.ctx_start > parsed.ctx_max {
@@ -395,6 +401,38 @@ fn prompt_source(args: &BenchArgs) -> Result<(&str, bool), String> {
     }
 }
 
+/// A fixed token sequence from a file: raw little-endian 4-byte ids or a
+/// version-1 .npy of them. The hVQ calibration pass uses this because its ids
+/// come from a packed set rendered with the checkpoint's own chat template,
+/// which tokenizing a flat text file cannot reproduce.
+fn read_ids(path: &str) -> Result<TokenBuffer, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("failed to read {path}: {e}"))?;
+    let mut off = 0usize;
+    if bytes.len() >= 10 && &bytes[..6] == b"\x93NUMPY" {
+        let hlen = usize::from(bytes[8]) | (usize::from(bytes[9]) << 8);
+        let head = bytes
+            .get(10..10 + hlen)
+            .ok_or_else(|| format!("{path}: truncated npy header"))?;
+        let head = String::from_utf8_lossy(head);
+        if !head.contains("<u4") && !head.contains("<i4") {
+            return Err(format!("{path}: not a little-endian 4-byte id npy"));
+        }
+        off = 10 + hlen;
+    }
+    let body = &bytes[off..];
+    if body.len() % 4 != 0 {
+        return Err(format!("{path}: {} bytes is not whole 4-byte ids", body.len()));
+    }
+    let tokens: Vec<i32> = body
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if tokens.is_empty() {
+        return Err(format!("{path}: holds no ids"));
+    }
+    Ok(TokenBuffer::from_tokens(tokens))
+}
+
 fn read_prompt(path: &str) -> Result<Vec<u8>, String> {
     let mut bytes = std::fs::read(path).map_err(|e| format!("failed to read {path}: {e}"))?;
     if let Some(nul) = bytes.iter().position(|byte| *byte == 0) {
@@ -456,8 +494,17 @@ pub fn run(args: BenchArgs) -> Result<i32, String> {
     // Scout reads the actual invocation, without probing an opaque command with --help.
     eprintln!("ds4-bench NVTX: {nvtx}");
 
-    let (prompt_path, chat_prompt) = prompt_source(&args)?;
-    let text = read_prompt(prompt_path)?;
+    let ids = args.ids_file.as_deref();
+    let (prompt_path, chat_prompt) = if ids.is_some() {
+        ("", false)
+    } else {
+        prompt_source(&args)?
+    };
+    let text = if ids.is_some() {
+        Vec::new()
+    } else {
+        read_prompt(prompt_path)?
+    };
     check_mtp_args(&args)?;
     let native_dist = crate::distributed_config(&args.dist);
     let mut open_options = Vec::with_capacity(5);
@@ -515,7 +562,9 @@ pub fn run(args: BenchArgs) -> Result<i32, String> {
         )
     }
     .map_err(|e| e.to_string())?;
-    let prompt = if chat_prompt {
+    let prompt = if let Some(path) = ids {
+        read_ids(path)?
+    } else if chat_prompt {
         model
             .encode_chat_prompt_bytes(args.system.as_deref().map(str::as_bytes), &text, THINK_NONE)
             .map_err(|e| e.to_string())?
