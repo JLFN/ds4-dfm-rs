@@ -1954,4 +1954,11 @@ uint64_t ds4_gpu_g4_moe_workspace(uint32_t chunk) {
     return ds4_gpu_g4_moe_bytes(chunk);
 }
 
+/* hVQ calibration capture (DS4_GEMMA4_HVQ_STATS), the Gemma-owned file beside
+ * the MoE it reads. Included here, at the end, so `struct ds4_g4_moe` and the
+ * G4 constants above are already in scope; the forward declarations next to
+ * the grouped prefill name its two entry points. The shared ds4_cuda.cu is
+ * untouched. */
+#include "ds4_gemma4_hvq_stats.cuh"
+
 #endif

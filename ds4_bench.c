@@ -28,7 +28,6 @@ typedef struct {
     const char *chat_prompt_path;
     const char *system;
     const char *csv_path;
-    const char *ids_path;
     ds4_backend backend;
     int threads;
     int ctx_start;
@@ -65,10 +64,6 @@ static void usage(FILE *fp) {
         "Input:\n"
         "  --prompt-file FILE\n"
         "      Raw benchmark text. The fixed token sequence is sliced at each frontier.\n"
-        "  --ids-file FILE\n"
-        "      A fixed token sequence instead of text: little-endian u32 ids, or a\n"
-        "      version-1 .npy of them. Used by the hVQ calibration capture, whose ids\n"
-        "      are a packed set rendered with the checkpoint's own chat template.\n"
         "  --chat-prompt-file FILE\n"
         "      Render FILE as one no-thinking chat user message, then slice that sequence.\n"
         "  -sys, --system TEXT\n"
@@ -164,65 +159,6 @@ static ds4_backend default_backend(void) {
 #endif
 }
 
-/* A fixed token sequence from a file: raw little-endian u32 ids, or a
- * version-1 .npy of them. The hVQ calibration pass uses this because its ids
- * come from a packed set rendered with the checkpoint's chat template, which
- * tokenizing a flat text file cannot reproduce. */
-static ds4_tokens read_ids(const char *path) {
-    ds4_tokens t = {0};
-    FILE *fp = fopen(path, "rb");
-    if (!fp) {
-        fprintf(stderr, "ds4-bench: failed to open %s: %s\n", path, strerror(errno));
-        exit(1);
-    }
-    unsigned char head[10] = {0};
-    const size_t got = fread(head, 1, sizeof(head), fp);
-    long off = 0;
-    if (got == sizeof(head) && memcmp(head, "\x93NUMPY", 6) == 0) {
-        const unsigned hlen = (unsigned)head[8] | ((unsigned)head[9] << 8);
-        char *hdr = (char *)malloc(hlen + 1u);
-        if (!hdr || fread(hdr, 1, hlen, fp) != hlen) {
-            fprintf(stderr, "ds4-bench: failed to read the %s header\n", path);
-            exit(1);
-        }
-        hdr[hlen] = 0;
-        /* numpy saves a list of ids as <i4 and an array as <u4; a token id is
-         * the same four bytes either way. */
-        if (!strstr(hdr, "<u4") && !strstr(hdr, "<i4")) {
-            fprintf(stderr, "ds4-bench: %s is not a little-endian 4-byte id npy: %s\n", path, hdr);
-            exit(1);
-        }
-        free(hdr);
-        off = (long)sizeof(head) + (long)hlen;
-    }
-    if (fseek(fp, 0, SEEK_END) != 0) {
-        fprintf(stderr, "ds4-bench: failed to seek %s\n", path);
-        exit(1);
-    }
-    const long n = ftell(fp);
-    if (n < off || fseek(fp, off, SEEK_SET) != 0) {
-        fprintf(stderr, "ds4-bench: failed to rewind %s\n", path);
-        exit(1);
-    }
-    const long count = (n - off) / 4;
-    if (count <= 0) {
-        fprintf(stderr, "ds4-bench: %s holds no u32 ids\n", path);
-        exit(1);
-    }
-    uint32_t *ids = (uint32_t *)malloc((size_t)count * sizeof(uint32_t));
-    t.v = (int *)malloc((size_t)count * sizeof(int));
-    if (!ids || !t.v || fread(ids, sizeof(uint32_t), (size_t)count, fp) != (size_t)count) {
-        fprintf(stderr, "ds4-bench: failed to read %s\n", path);
-        exit(1);
-    }
-    fclose(fp);
-    for (long i = 0; i < count; i++) { t.v[i] = (int)ids[i]; }
-    t.len = (int)count;
-    t.cap = (int)count;
-    free(ids);
-    return t;
-}
-
 static char *read_file(const char *path) {
     FILE *fp = fopen(path, "rb");
     if (!fp) {
@@ -316,8 +252,6 @@ static bench_config parse_options(int argc, char **argv) {
             c.mtp_margin = (float)v;
         } else if (!strcmp(arg, "--prompt-file")) {
             c.prompt_path = need_arg(&i, argc, argv, arg);
-        } else if (!strcmp(arg, "--ids-file")) {
-            c.ids_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--chat-prompt-file")) {
             c.chat_prompt_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "-sys") || !strcmp(arg, "--system")) {
@@ -365,10 +299,8 @@ static bench_config parse_options(int argc, char **argv) {
         }
     }
 
-    const int sources = !!c.prompt_path + !!c.chat_prompt_path + !!c.ids_path;
-    if (sources != 1) {
-        fprintf(stderr, "ds4-bench: specify exactly one of --prompt-file, --chat-prompt-file "
-            "or --ids-file\n");
+    if (!!c.prompt_path == !!c.chat_prompt_path) {
+        fprintf(stderr, "ds4-bench: specify exactly one of --prompt-file or --chat-prompt-file\n");
         exit(2);
     }
     if (c.ctx_start > c.ctx_max) {
@@ -603,18 +535,14 @@ int main(int argc, char **argv) {
     if (ds4_engine_open(&engine, &opt) != 0) return 1;
     log_context_memory(cfg.backend, cfg.ctx_alloc);
 
+    char *text = read_file(cfg.prompt_path ? cfg.prompt_path : cfg.chat_prompt_path);
     ds4_tokens prompt = {0};
-    if (cfg.ids_path) {
-        prompt = read_ids(cfg.ids_path);
+    if (cfg.chat_prompt_path) {
+        ds4_encode_chat_prompt(engine, cfg.system, text, DS4_THINK_NONE, &prompt);
     } else {
-        char *text = read_file(cfg.prompt_path ? cfg.prompt_path : cfg.chat_prompt_path);
-        if (cfg.chat_prompt_path) {
-            ds4_encode_chat_prompt(engine, cfg.system, text, DS4_THINK_NONE, &prompt);
-        } else {
-            ds4_tokenize_text(engine, text, &prompt);
-        }
-        free(text);
+        ds4_tokenize_text(engine, text, &prompt);
     }
+    free(text);
 
     const int needed_prompt_tokens = cfg.output_head_bench_iters > 0 ? cfg.ctx_start : cfg.ctx_max;
     if (prompt.len < needed_prompt_tokens) {
