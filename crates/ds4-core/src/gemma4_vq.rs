@@ -39,6 +39,14 @@ const RECIPE: &[u8] = b"gemma-4-26b-a4b-family";
 /// The R13+8 build of the same family recipe: the payload above plus a GVR8
 /// residual tensor per expert matrix, container format version 2.
 const RECIPE_R8: &[u8] = b"gemma-4-26b-a4b-family-r8";
+/// The hVQ build of the same family: the version 1 payload with the routed
+/// experts' code indices and row gains refitted through each expert's input
+/// second moment. hVQ changes which codeword each 8-weight block selects and
+/// what the row gain is; it does not change `dim`, `nc`, the index width, the
+/// codebooks or the tensor set, so the container is byte-format-identical to a
+/// version 1 build and needs no new loader path. The id is distinct so an hVQ
+/// artifact is never mistaken for the iVQ one it was refitted from.
+const RECIPE_HVQ: &[u8] = b"gemma-4-26b-a4b-hvq";
 const ALIGN: u64 = 128;
 const HEADER: u64 = 128;
 const VECTOR: u8 = 8;
@@ -507,9 +515,14 @@ fn validate_books(g: &GgufFile, tensors: &[TensorInfo], links: &[BookLink]) -> R
 fn part_metadata(g: &GgufFile) -> Result<()> {
     // Version 1 is the plain 13-bit artifact; version 2 adds the R13+8
     // residual tensors and carries the -r8 recipe id. Either is accepted, and
-    // the version decides which recipe id must accompany it.
+    // the version decides which recipe id must accompany it. The hVQ build is
+    // a version 1 payload with refitted indices and gains, so it is accepted
+    // under version 1 beside the iVQ id.
     let supported = match g.get_u32("gemma4_vq.format_version") {
-        Some(FORMAT_VERSION) => g.get_string("gemma4_vq.recipe_id") == Some(RECIPE),
+        Some(FORMAT_VERSION) => matches!(
+            g.get_string("gemma4_vq.recipe_id"),
+            Some(RECIPE) | Some(RECIPE_HVQ)
+        ),
         Some(RESIDUAL_VERSION) => g.get_string("gemma4_vq.recipe_id") == Some(RECIPE_R8),
         _ => false,
     };
