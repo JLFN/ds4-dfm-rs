@@ -73,7 +73,14 @@ static int ds4_hvq_layer_on(uint32_t layer) {
 
 /* "0,1,2" -> the mask; absent or empty means every layer. */
 static int ds4_hvq_parse_layers(const char *list) {
-    if (!list || !*list) { return 1; }
+    if (!list || !*list) {
+        /* Every layer. The mask starts zeroed, so returning here without
+         * setting the bits captured nothing at all. */
+        for (uint32_t l = 0; l < G4_LAYERS; l++) {
+            g_hvq.layers_mask[l / 32u] |= 1u << (l % 32u);
+        }
+        return 1;
+    }
     const char *p = list;
     while (*p) {
         char *end = NULL;
@@ -220,8 +227,11 @@ static int ds4_hvq_capture(uint32_t layer, uint32_t rows, uint32_t pairs,
                (size_t)G4_FF * sizeof(float));
     }
     for (uint32_t i = 0; i < rows * G4_USED; i++) {
-        const int32_t e = routes[i];
-        g_hvq.rts[i] = e < 0 ? 0u : (uint32_t)e;
+        /* A negative route means the slot was never assigned an expert. Keep
+         * the sentinel: the fold refuses an expert id it cannot place, which
+         * is the loud failure. Writing 0 would attribute the slot to expert 0
+         * and poison its down Gram silently. */
+        g_hvq.rts[i] = (uint32_t)routes[i];
     }
     char layer_dir[64];
     snprintf(layer_dir, sizeof(layer_dir), "layer-%02u", layer);
