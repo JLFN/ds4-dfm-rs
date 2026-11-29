@@ -148,6 +148,13 @@ given ([capabilities](serving-capabilities.md)). The native context
 default is `max_position_embeddings` = 262,144. Each command is the common
 `ds4-server` one; only the model path and the card's limits change.
 
+The check runs 11 declared items at `-c 8192` with
+`DS4_GEMMA4_FULL_KV=fp8` and `--mtp-draft 2`: reuse prefix/rewind/continue,
+disk, snapshot, banks warm/fork/partial/disk/width and MTP lossless (streams
+equal, max accepted 3, max_abs 3.75e-1). On a 12 GiB card the same check
+passes six and fails the five bank items on free memory at `max_seq=2`, which
+is the card's placement limit, not a capability gap.
+
 GB10, native context, the chunk the sweep below measured:
 
 ```bash
