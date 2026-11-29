@@ -197,6 +197,7 @@ These reports preserve successful gates, rejected experiments and unresolved lim
   [session state](releases/bonsai-session-2026-09-30.md),
   [CUDA graph](releases/bonsai-cuda-graph-2026-09-30.md),
   [CPU reference](releases/bonsai-cpu-reference-2026-09-30.md).
+- **Gemma-4:** [hVQ 2K–64K on an RTX 4070 SUPER, FP8 full-layer KV, MTP draft 2](benchmarks/gemma4-hvq-4070-64k-2026-11-29/README.md).
 - **DeepSeek V4.1:** [November 12 prefill rounds](deepseek41-optimization-2026-11-12.md),
   [the dense chain that followed](deepseek41-optimization-2026-11-12-dense.md), the
   [hVQ 2K–64K before/after sweep](benchmarks/ds41-hvq-spark-64k-2026-11-12/README.md) and
