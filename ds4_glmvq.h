@@ -37,6 +37,11 @@ typedef struct {
 
 ds4_gvq_model *ds4_gpu_gvq_bind(const void *map, uint64_t size,
     const ds4_gvq_record *records, uint32_t count);
+/* Repoint a linear plan (no linked scale, book or residual record) at a
+ * device-resident copy of its map, so every source interval reads VRAM
+ * instead of the support part's host mapping. Returns 0 on a linked record
+ * or an interval outside `size`. */
+int ds4_gpu_gvq_promote_linear(ds4_gvq_model *model, const ds4_gpu_tensor *base, uint64_t size);
 void ds4_gpu_gvq_unbind(ds4_gvq_model *model);
 uint64_t ds4_gpu_gvq_workspace(uint32_t rows);
 uint64_t ds4_gpu_gvq_linear_bytes(uint32_t rows, uint32_t cols,

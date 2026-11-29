@@ -53,6 +53,7 @@ typedef struct {
 typedef struct ds4_gemma4_mtp_runtime {
     ds4_gemma4_graph *g;         /* the trunk graph: its KV and its hidden row */
     ds4_gvq_model *model;        /* the part's pointer plan */
+    ds4_gpu_tensor *weights;     /* device copy of the part; the plan's sources point into it */
     ds4_gvq_ctx *gvq;            /* its own linear context (one-row shapes) */
     uint32_t drafts;             /* requested draft steps, clamped to G4_MTP_DRAFTS */
     uint32_t embed, norm, pre, post;
@@ -100,6 +101,7 @@ static void gemma4_mtp_runtime_free(ds4_gemma4_mtp_runtime *r) {
     if (!r) { return; }
     if (r->gvq) { ds4_gpu_gvq_free(r->gvq); }
     if (r->model) { ds4_gpu_gvq_unbind(r->model); }
+    ds4_gpu_tensor_free(r->weights);
     ds4_gpu_tensor_free(r->hidden);
     ds4_gpu_tensor_free(r->emb);
     ds4_gpu_tensor_free(r->cat);
@@ -175,6 +177,19 @@ static ds4_gemma4_mtp_runtime *gemma4_mtp_create(ds4_gemma4_graph *g,
     }
     r->model = ds4_gpu_gvq_bind(m->map, m->size, records, count);
     free(records);
+    /* The drafter is a 0.58 GiB support part, and a discrete card reads its
+     * host mapping at PCIe speed: 52 linear launches at ~22 ms each were
+     * 56% of a draft-2 MTP run (nsys, 4070 SUPER, 2026-11-29). Copy the
+     * part once and point every linear source at the device copy. */
+    if (r->model) {
+        r->weights = ds4_gpu_tensor_alloc(m->size);
+        if (!r->weights || !ds4_gpu_tensor_write(r->weights, 0, m->map, m->size) ||
+            !ds4_gpu_gvq_promote_linear(r->model, r->weights, m->size)) {
+            fprintf(stderr, "ds4: Gemma-4 drafter device promotion failed\n");
+            gemma4_mtp_runtime_free(r);
+            return NULL;
+        }
+    }
     if (!r->model ||
         !(r->gvq = ds4_gpu_gvq_create_linear(r->model,
             ds4_gpu_gvq_workspace_linear(1u), 1u))) {
