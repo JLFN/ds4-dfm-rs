@@ -4,7 +4,7 @@ default record is 9cb8fd0c (1,056.59 prefill / 25.73 decode).
 Binary ds4-bench SHA256 16ecf32783a98ebc93ae985a4c66328e912bdcb72c85d22d79dff146e8127963;
 ds4 SHA256 aa7e0ebfdadda15b80f7467d326975783acd105c76052f714c815377ff2799a9.
 Build: make ds4 ds4-bench, CUDA 13.0.88, native sm_121a.
-Artifact /mnt/models/gemma-4-26b-a4b-hvq-gguf, recipe gemma-4-26b-a4b-hvq,
+Artifact $MODEL_DIR (the hVQ release directory), recipe gemma-4-26b-a4b-hvq,
 format 1:
   trunk 5,730,270,592 bytes sha256 5249442a70491fab66ae8d092777ccb40916a612c5d99858f44766fc4c2d77ee
   embedding 1,476,395,648 bytes sha256 57154d1991fca3d97a04a05bd169bade340387f10d98e6410e87d9e44ef7ada0
@@ -21,7 +21,7 @@ docs/benchmarks/gemma4-hvq-4070-64k-2026-11-29 measures full prompts.
 Guard command (same in all runs):
 python3 tools/host_memory_guard.py --max-gib 128 --high-gib 128 --reserve-gib 2
   --trip-gib 2 --psi-full-limit 40 --timeout 2400 --log <run>/memory.jsonl --
-  ./ds4-bench --cuda -m /mnt/models/gemma-4-26b-a4b-hvq-gguf
+  ./ds4-bench --cuda -m $MODEL_DIR
   --prompt-file speed-bench/promessi_sposi.txt --ctx-start 2048 --ctx-max 65536
   --step-incr 2048 --gen-tokens 128 --csv <run>/bench.csv
 Runtime controls: none. All three runs exited 0.

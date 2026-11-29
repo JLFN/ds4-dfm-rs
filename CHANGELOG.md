@@ -27,7 +27,7 @@ for exact provenance. Historical entries retain their original scope.
   SUPER (bit-identical at tile 4), 2,676.6 at the opt-in tile 32, and the
   GB10 2K–64K median rises from 1,056.6 to 1,223.4 tok/s.
   [Family guide](docs/gemma4-vq.md) ·
-  [4070 card](docs/benchmarks/gemma4-hvq-4070-64k-2026-11-29/README.md). (JLFN)
+  [4070 record](speed-bench/rtx4070_super_gemma4_hvq_72e0a0fc.meta.txt). (JLFN)
 - Inkling-2-Small hVQ improved from 1,239.9 to 1,428.9 tok/s for incremental
   prefill and from 29.72 to 31.53 tok/s for plain decode across 2K–64K, and
   from 617.3 / 20.66 to 846.2 / 24.63 at the 258K frontier; a cold 258K

@@ -186,7 +186,7 @@ These reports preserve successful gates, rejected experiments and unresolved lim
   [capped-clock campaign](step37-optimization-2026-09-13-r3.md).
 - **Ling:** [GB10 campaign and long-context sweep](ling3-flash-vl.md#cuda-campaign-gb10),
   [raw CSVs and receipt](benchmarks/ling3-flash-vl-2026-09-17/).
-- **Gemma-4:** [RTX 4070 SUPER full-prompt 2K–64K card](benchmarks/gemma4-hvq-4070-64k-2026-11-29/README.md),
+- **Gemma-4:** [RTX 4070 SUPER full-prompt 2K–64K record](../speed-bench/rtx4070_super_gemma4_hvq_72e0a0fc.meta.txt),
   [GB10 2K–64K hVQ sweep](../speed-bench/gb10_spark_gemma4_hvq_16ecf327.meta.txt).
 - **MiMo RL:** [September 23](benchmarks/mimo2-2026-09-23/README.md),
   [September 24](benchmarks/mimo2-2026-09-24/README.md),

@@ -140,14 +140,13 @@ On an RTX 4070 SUPER, two fresh full-prompt passes (one process per request,
 exact prompt lengths, 128 greedy tokens, 4.3 GB expert pool) record
 **2,635.61 prefill / 42.61 decode** tok/s, 8K 2,676.7 and 64K 2,480.2, with
 the opt-in dense-down tile 32
-([card](benchmarks/gemma4-hvq-4070-64k-2026-11-29/README.md)). The branch
+([record](../speed-bench/rtx4070_super_gemma4_hvq_72e0a0fc.meta.txt)). The branch
 default is tile 4, bit-identical to the shared kernel and 2,515.6 at 8K; tile
 32 moves the 8K frontier by rel-RMS 0.10 and needs the family's paired NLL and
-top-1 gate. Tile-4 prefill at 2,112-wide dense down and 2,048 rows is
-`DS4_GEMMA4_Q8_DOWN_TOK`; the twin is on by default with
-`DS4_GEMMA4_Q8_DOWN=0` restoring the shared entry.
+top-1 gate. `DS4_GEMMA4_Q8_DOWN_TOK` selects the dense-down tile; the twin is
+on by default and `DS4_GEMMA4_Q8_DOWN=0` restores the shared entry.
 
-![Gemma-4 26B A4B hVQ full-prompt throughput on an RTX 4070 SUPER](benchmarks/gemma4-hvq-4070-64k-2026-11-29/throughput.png)
+![Gemma-4 26B A4B hVQ full-prompt throughput on an RTX 4070 SUPER](../speed-bench/rtx4070_super_gemma4_hvq_72e0a0fc_ts.svg)
 
 ## Inkling
 
