@@ -258,6 +258,21 @@ median pass means 1,689.68 tok/s prefill and 49.79 tok/s decode, with an
 8K exact resend serving 8,256 cached tokens in 0.07 s. The clocks were not
 pinned, so the record is not GB10 adoption evidence.
 
+The dense-down Q8_0 twin (`cuda/gemma4_q8_down.cuh`) removes the shared
+entry's runtime 32-wide dot test and selects the dp4a sequence at compile
+time; 2,112 is 66 whole Q8_0 blocks. It is bit-identical at tile 4. The
+[4070 SUPER full-prompt card](benchmarks/gemma4-hvq-4070-64k-2026-11-29/README.md)
+(two fresh passes, 2K–64K, one process per request) measures 2,635.61 tok/s
+prefill and 42.61 tok/s decode at tile 32, the opt-in fast setting: 8K
+2,676.7 and 64K 2,480.2. Tile 4, the branch default, measured 2,515.6 at 8K
+against 1,942.9 for the shared kernel in the same session. Tile 32 moves the
+8K frontier by rel-RMS 0.10 and flips its argmax, so it stays opt-in until
+the family's paired NLL and top-1 gate runs. The GB10 default sweep on the
+same code is
+[speed-bench/gb10_spark_gemma4_hvq_16ecf327.meta.txt](../speed-bench/gb10_spark_gemma4_hvq_16ecf327.meta.txt):
+median prefill 1,223.36 tok/s against 1,056.59 before the twin (+15.8%),
+8K 1,433.7 and 64K 1,029.8, decode 25.69.
+
 ## Quality
 
 The reference gate on the GB10 compared post-softcap full-vocabulary
@@ -297,12 +312,14 @@ path the gates compare against:
 | `DS4_GEMMA4_VQ_WMMA` | the scalar FMA micro-tile of the direct VQ prefill GEMM instead of Tensor Core WMMA |
 | `DS4_GEMMA4_ROUTER_DOT`, `DS4_GEMMA4_ROUTER_PAR` | the shared router linear; the serial top-8 scan |
 | `DS4_GEMMA4_HEAD_GEMV`, `DS4_GEMMA4_Q8_BATCH`, `DS4_GEMMA4_FUSE_ROPE` | the shared head linear; the shared Q8_0 dispatcher; separate norm and RoPE kernels |
+| `DS4_GEMMA4_Q8_DOWN` | the shared dense-down Q8_0 entry instead of the 32-wide twin |
 
 Values and opt-ins:
 
 | Variable | Effect |
 |---|---|
 | `DS4_GEMMA4_PREFILL_CHUNK` | prefill rows per forward, 1–8,192 (default 512; `--native-chunk` sets it) |
+| `DS4_GEMMA4_Q8_DOWN_TOK` | dense-down token tile: 4 (default, bit-identical), 8, 16 or 32 (opt-in; reassociates the fp32 sum) |
 | `DS4_GEMMA4_EXACT_PREFILL=1` | one-row calls per route, the chunk-exactness gate |
 | `DS4_GEMMA4_FULL_KV=fp8` | E4M3 full-layer rows |
 | `DS4_GEMMA4_ATTN_SPLIT_SPAN` | keys per split-K CTA, 16–4,096 (default 64) |
