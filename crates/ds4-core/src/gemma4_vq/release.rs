@@ -25,8 +25,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::{
-    fail, q8_scale_finite, Result, ALIGN, Q4_BYTES, Q4_K, Q8_0, Q8_BYTES, RECIPE, RECIPE_R8,
-    VARIANT,
+    fail, q8_scale_finite, Result, ALIGN, Q4_BYTES, Q4_K, Q8_0, Q8_BYTES, RECIPE, RECIPE_HVQ,
+    RECIPE_R8, VARIANT,
 };
 use crate::gguf::{GgufError, GgufFile};
 use crate::mapped::page_size;
@@ -204,11 +204,14 @@ struct Part {
     entry: Value,
 }
 
-/// The release version decides which recipe id must accompany it.
+/// The release version decides which recipe id must accompany it. Version 1
+/// is the plain 13-bit artifact and accepts either the iVQ id or the hVQ id,
+/// because hVQ is that same payload with refitted indices and gains; version 2
+/// is R13+8 and carries its own id.
 fn version_recipe(release: &serde_json::Value) -> Result<bool> {
     let recipe = text(release, "recipe_id")?;
     Ok(match number(release, "format_version")? {
-        FORMAT_VERSION => recipe.as_bytes() == RECIPE,
+        FORMAT_VERSION => recipe.as_bytes() == RECIPE || recipe.as_bytes() == RECIPE_HVQ,
         RESIDUAL_FORMAT_VERSION => recipe.as_bytes() == RECIPE_R8,
         _ => false,
     })
@@ -674,9 +677,30 @@ mod tests {
         }
     }
 
+    // hVQ is a version 1 payload with the routed experts' indices and gains
+    // refitted, so it is accepted beside the iVQ id under version 1 and never
+    // under version 2, whose contract carries the residual tensors it lacks.
     #[test]
-    fn roles_carry_their_residency() {
-        let trunk = json!({"role": "trunk", "residency": "resident", "required": true});
+    fn version_recipe_accepts_hvq_under_version_one_only() {
+        let v1 = json!({"format_version": 1, "recipe_id": "gemma-4-26b-a4b-family"});
+        let v1_hvq = json!({"format_version": 1, "recipe_id": "gemma-4-26b-a4b-hvq"});
+        let v2_r8 = json!({"format_version": 2, "recipe_id": "gemma-4-26b-a4b-family-r8"});
+        assert!(version_recipe(&v1).unwrap(), "the iVQ version 1 id");
+
+        assert!(version_recipe(&v1_hvq).unwrap(), "the hVQ id under version 1");
+        assert!(version_recipe(&v2_r8).unwrap(), "the R13+8 id under version 2");
+
+        // Crossed: the hVQ id under version 2 would claim residual tensors it
+        // does not carry, and the R13+8 id under version 1 would claim a plain
+        // payload that is not what the build wrote.
+        assert!(!version_recipe(&json!({"format_version": 2, "recipe_id": "gemma-4-26b-a4b-hvq"})).unwrap());
+        assert!(!version_recipe(&json!({"format_version": 1, "recipe_id": "gemma-4-26b-a4b-family-r8"})).unwrap());
+        // An unknown id is refused rather than treated as one of the three.
+        assert!(!version_recipe(&json!({"format_version": 1, "recipe_id": "gemma-4-26b-a4b-other"})).unwrap());
+    }
+
+    #[test]
+    fn roles_carry_their_residency() {        let trunk = json!({"role": "trunk", "residency": "resident", "required": true});
         let embedding = json!({"role": "embedding", "residency": "ssd-rows", "required": true});
         let mtp = json!({"role": "mtp", "residency": "resident-when-enabled", "required": false});
         assert_eq!(Role::parse(&trunk).unwrap(), Role::Trunk);
