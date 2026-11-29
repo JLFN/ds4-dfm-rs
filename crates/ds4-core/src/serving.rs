@@ -1063,14 +1063,15 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             // and the full context) and restores exactly.
             disk: Support::Qualified,
             snapshot: Support::Qualified,
-            // The drafter is the family's own `mtp` part (`--mtp`), and it
+            // The drafter is the family's own `mtp` part (`--mtp`) and it
             // executes on the serial lane only: the bank driver has no
-            // draft/verify round for this family. Present, not qualified:
-            // tests/gemma4_mtp_gate holds the token stream, but draft 6
-            // loses to plain decode at 13K (docs/gemma4-vq.md), so drafting
-            // stays opt-in with `--mtp-mode on`.
+            // draft/verify round for this family. `ds4 --serving-check`
+            // passes every item with draft 2 and FP8 full-layer rows on GB10
+            // (-c 8192), and draft 2 beats plain decode (109.6 against 63.47
+            // tok/s at 8K, 58.1 at 128K), so the qualifier arms
+            // `--mtp-mode auto`; deeper drafts stay the operator's choice.
             mtp: MtpKind::Sidecar,
-            mtp_support: Support::Present,
+            mtp_support: Support::Qualified,
             spec_lane: SpecLane::Serial,
             spec_draft_min: 1,
             host: HostNeed::Cuda,
