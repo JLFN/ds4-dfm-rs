@@ -25,4 +25,7 @@ plot speed-bench/rtx4070_super_gemma4_hvq_178508d8_ts.png
 median of the three pass means: prefill 1,689.68 tok/s, decode 49.79 tok/s, mean TTFT 21.26 s; 64K TTFT 43.50 s
 reproduce set RELEASE to the directory with the part hashes above; the current branch makes the drafter promotion opt-in, so set DS4_GEMMA4_DRAFTER_DEVICE=1; the record binary predates that switch and promoted unconditionally
 limits one serial text workload with MTP on; RTX 4070 SUPER only, clocks unpinned; not GB10 adoption evidence; no concurrent banks, partial prefix reuse with the drafter, disk KV, snapshots, other sidecars, long-context answer quality; the 64K point is a 64,000-token prompt, not the nominal 65,536
+smoke 2026-11-29 on the current branch: the release identifies as gemma4_vq and validates; 24 greedy tokens at ctx 8192 are identical with DS4_GEMMA4_DRAFTER_DEVICE off and on; GPU peak 5,270 MiB off and 5,864 MiB on (+594 MiB, the 0.58 GiB drafter copy)
+smoke KV the current tree rejects DS4_GEMMA4_FULL_KV=fp8 with --mtp because the drafter reads BF16 full-layer KV, so the smoke used BF16 and the record's FP8+MTP condition belonged to the older binary
+smoke build the 4070 build used a separate sm_89 HY4 guard, not part of this branch; GB10 does not need it
 driver not committed: the sweep and plot scripts stay outside the tree
