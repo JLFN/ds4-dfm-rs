@@ -1,0 +1,28 @@
+gemma4 hVQ server-pass sweep (speed-bench record)
+started 2026-11-29 06:54:52 (clock file first sample)
+finished 2026-11-29 07:32:10 (clock file last sample)
+mode three full-prompt server passes; this is a server-pass record, not a
+     ds4-bench --csv run (the columns note below names the difference)
+server $HOME/ds4-dfm-rs/ds4-server sha256 178508d8701b10d5d0c382f190a55d68dd0ca653d90f91a42813bec4f1e6987a
+source 60968a99 plus ee19d241 (the record commit is e6d2ce13)
+host NVIDIA GeForce RTX 4070 SUPER, 12,282 MiB, driver 610.43.03, CUDA 13.3.73, sm_89
+clocks not pinned; observed SM median 2,775 MHz (2,505-2,790), memory 10,251 MHz, temp max 63 C, power max 196.6 W
+release $RELEASE recipe gemma-4-26b-a4b-hvq format 1
+  trunk 5,730,270,592 bytes sha256 5249442a70491fab66ae8d092777ccb40916a612c5d99858f44766fc4c2d77ee
+  embedding 1,476,395,648 bytes sha256 57154d1991fca3d97a04a05bd169bade340387f10d98e6410e87d9e44ef7ada0
+  mtp 621,995,136 bytes sha256 2a06ea6d9324a0744953f10691c5cfb552a0b7f92890ca436a085b2c8ddd42a6
+  tensors 12,225; 7.291 GiB
+ctx 2048..65536 step 2048 (32 frontiers); gen 128; temp 0; top-k 64; MTP on draft 2
+prefill chunk 512; expert pool 5,856 MiB (3,840/3,840 slots, 4.35 GiB); FP8 full-layer KV; packed FP8 compressed-KV primary; serial lane (--cont-width 0)
+corpus speed-bench/promessi_sposi.txt sha256 f53e0d80cb2d4492d24ebd63c7000c397b16ae70f9bf09b3763e5d8323ec209f
+csv speed-bench/rtx4070_super_gemma4_hvq_178508d8_1.csv (also _2, _3), 32 rows each
+columns ctx_tokens,prefill_tokens,prefill_tps,gen_tokens,gen_tps,prefill_cached_tokens,ttft_ms,actual_prompt_tokens,wall_s
+note the server pass does not report kvcache_bytes, so that ds4-bench column is omitted; the measured columns above are the record
+protocol every request carries a unique nonce, so cached prompt tokens are 0; the sweep rows report full-prompt prefill rates; TTFT and the refill probe are separate fields
+refill speed-bench/rtx4070_super_gemma4_hvq_178508d8_refill.csv: an 8K exact resend served 8,256 cached tokens in 0.07 s; a 10K extension reused 8,247 tokens and prefilled its 1,967 new tokens at 1,804.8 tok/s in 1.14 s
+clocks speed-bench/rtx4070_super_gemma4_hvq_178508d8_clocks.csv
+plot speed-bench/rtx4070_super_gemma4_hvq_178508d8_ts.png
+median of the three pass means: prefill 1,689.68 tok/s, decode 49.79 tok/s, mean TTFT 21.26 s; 64K TTFT 43.50 s
+reproduce set RELEASE to the directory with the part hashes above; the current branch makes the drafter promotion opt-in, so set DS4_GEMMA4_DRAFTER_DEVICE=1; the record binary predates that switch and promoted unconditionally
+limits one serial text workload with MTP on; RTX 4070 SUPER only, clocks unpinned; not GB10 adoption evidence; no concurrent banks, partial prefix reuse with the drafter, disk KV, snapshots, other sidecars, long-context answer quality; the 64K point is a 64,000-token prompt, not the nominal 65,536
+driver not committed: the sweep and plot scripts stay outside the tree
