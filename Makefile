@@ -2235,6 +2235,10 @@ test-glm-vq-verify: tests/test_glm_vq_verify
 tools/gb10_peaks: tools/gb10_peaks.cu
 	$(NVCC) $(NVCCFLAGS) -o $@ $<
 
+# Gemma dense-down Q8_0 token-tile probe (no model; run on an idle GPU).
+tools/gemma4_q8_down_probe: tools/gemma4_q8_down_probe.cu
+	$(NVCC) $(NVCCFLAGS) -o $@ $<
+
 # MiniMax warp-specialized prefill experts vs glmvq_mma8_kernel (bit parity + timing, no model).
 tests/test_minimax_mma8w: tests/test_minimax_mma8w.cu cuda/minimax_mma8w.cuh cuda/beam_mma8w.cuh cuda/glm_vq_mma8.cuh cuda/glm_vq_mma.cuh cuda/glm_vq_linear.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< -lcublas

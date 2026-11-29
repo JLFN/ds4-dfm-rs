@@ -297,6 +297,9 @@ tests/naive_banks
 # tools/minimax_h3 host driver outputs
 /tools/minimax_h3/ppm_diff
 
+# tools/gemma4_q8_down_probe build output
+/tools/gemma4_q8_down_probe
+
 # Reference-suite binaries (`make tests/h3-<name>`). The sources live in
 # /tests/h3/, which this rule does not cover.
 /tests/h3-*
