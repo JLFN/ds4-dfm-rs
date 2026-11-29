@@ -252,6 +252,12 @@ decodes 26.9–28.5 tok/s, and the all-CPU expert lane 17–19 on a host shared
 with other jobs
 ([R8 and R9](gemma4-vq-optimization-2026-11-05.md#r8-expert-placement-on-a-12-gib-card)).
 
+The hVQ build's 4070 SUPER server-pass sweep (2K–64K, MTP draft 2) is
+[speed-bench/rtx4070_super_gemma4_hvq_178508d8.meta.txt](../speed-bench/rtx4070_super_gemma4_hvq_178508d8.meta.txt):
+median pass means 1,689.68 tok/s prefill and 49.79 tok/s decode, with an
+8K exact resend serving 8,256 cached tokens in 0.07 s. The clocks were not
+pinned, so the record is not GB10 adoption evidence.
+
 ## Quality
 
 The reference gate on the GB10 compared post-softcap full-vocabulary

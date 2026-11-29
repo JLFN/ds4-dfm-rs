@@ -1,0 +1,4 @@
+case,prefill_tokens,prefill_cached_tokens,gen_tokens,prefill_tps,gen_tps,ttft_ms,tok_per_step,actual_prompt_tokens,wall_s
+base,8257,0,128,1869.3,52.5,4468.0,2.06,8257,6.891097509011161
+resend,1,8256,128,50.4,53.2,68.7,2.1,8257,2.4651888420048635
+extended,1967,8247,128,1804.8,52.1,1140.9,2.06,10214,3.582328286007396
