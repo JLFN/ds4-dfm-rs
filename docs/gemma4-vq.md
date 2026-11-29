@@ -1,10 +1,12 @@
-# Gemma-4 26B A4B VQ: format, execution and serving
+# Gemma-4 26B A4B hVQ: format, execution and serving
 
-Gemma-4 26B A4B VQ (family `Gemma4Vq`, architecture `gemma4_vq`) is a GVQ1
+Gemma-4 26B A4B hVQ (family `Gemma4Vq`, architecture `gemma4_vq`) is a GVQ1
 conversion of
 [google/gemma-4-26B-A4B-it](https://huggingface.co/google/gemma-4-26B-A4B-it/tree/4d7ae4984b7db7de8f8457170b3f1a419ee76d52)
 and its assistant drafter (`google/gemma-4-26B-A4B-it-assistant`, revision
 `6e5aaaf4`):
+[Jlfn/gemma-4-26b-a4b-hvq-gguf](https://huggingface.co/Jlfn/gemma-4-26b-a4b-hvq-gguf)
+(recipe `gemma-4-26b-a4b-hvq`). The same family runs the R13+8 payload at
 [Jlfn/gemma-4-26b-a4b-vq-gguf](https://huggingface.co/Jlfn/gemma-4-26b-a4b-vq-gguf)
 (recipe `gemma-4-26b-a4b-family-r8`). The port is jlFN's
 ([Baekpica/ds4-dfm-rs#141](https://github.com/Baekpica/ds4-dfm-rs/pull/141)).
