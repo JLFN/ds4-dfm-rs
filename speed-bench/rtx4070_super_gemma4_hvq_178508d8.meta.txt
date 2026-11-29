@@ -7,6 +7,8 @@ server $HOME/ds4-dfm-rs/ds4-server sha256 178508d8701b10d5d0c382f190a55d68dd0ca6
 source 60968a99 plus ee19d241 (the record commit is e6d2ce13)
 host NVIDIA GeForce RTX 4070 SUPER, 12,282 MiB, driver 610.43.03, CUDA 13.3.73, sm_89
 clocks not pinned; observed SM median 2,775 MHz (2,505-2,790), memory 10,251 MHz, temp max 63 C, power max 196.6 W
+unlock gpu_unlock 2.0.0 loaded for 0000:01:00.0 (kernel cmdline gpu_unlock.targets): BF16/FP16/TF32 tensor cores run at the unlocked full rate, not the stock GeForce half rate; the unlock was installed 2026-11-28, before this record
+supplement 2026-11-29 prefill A/B on branch gemma4-hvq 86afc540 with the 4.3 GB expert pool and the unlock active: scalar -> WMMA BN=64 at 2K 1,055 -> 1,336 (chunk 512) and 1,184 -> 1,507 (2,048); at 8K 1,275 -> 1,710 (512) and 1,465 -> 1,998 (2,048). This is a ds4-bench A/B, not the server-pass record above; its CSVs stay outside the tree until the GB10 campaign closes
 release $RELEASE recipe gemma-4-26b-a4b-hvq format 1
   trunk 5,730,270,592 bytes sha256 5249442a70491fab66ae8d092777ccb40916a612c5d99858f44766fc4c2d77ee
   embedding 1,476,395,648 bytes sha256 57154d1991fca3d97a04a05bd169bade340387f10d98e6410e87d9e44ef7ada0
