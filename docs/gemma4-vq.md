@@ -260,10 +260,12 @@ median pass means 1,689.68 tok/s prefill and 49.79 tok/s decode, with an
 8K exact resend serving 8,256 cached tokens in 0.07 s. The clocks were not
 pinned, so the record is not GB10 adoption evidence.
 
-The dense-down Q8_0 twin (`cuda/gemma4_q8_down.cuh`) removes the shared
-entry's runtime 32-wide dot test and selects the dp4a sequence at compile
-time; 2,112 is 66 whole Q8_0 blocks. It is bit-identical at tile 4. The
-[4070 SUPER full-prompt card](benchmarks/gemma4-hvq-4070-64k-2026-11-29/README.md)
+The dense-down Q8_0 twin (`cuda/gemma4_q8_down.cuh` with the tile in
+`cuda/gemma4_q8_down_kernel.cuh`) removes the shared entry's runtime 32-wide
+dot test and selects the dp4a sequence at compile time; 2,112 is 66 whole
+Q8_0 blocks. The tile-4 path is checked bit-for-bit by
+`tests/gemma4_q8_down_gate.cu` in `make gate-gemma4`. The
+[4070 SUPER full-prompt record](../speed-bench/rtx4070_super_gemma4_hvq_72e0a0fc.meta.txt)
 (two fresh passes, 2K–64K, one process per request) measures 2,635.61 tok/s
 prefill and 42.61 tok/s decode at tile 32, the opt-in fast setting: 8K
 2,676.7 and 64K 2,480.2. Tile 4, the branch default, measured 2,515.6 at 8K

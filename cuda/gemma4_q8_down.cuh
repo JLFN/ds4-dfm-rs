@@ -2,69 +2,24 @@
 #define DS4_GEMMA4_Q8_DOWN_CUH
 
 /* Gemma's dense FFN down is Q8_0 with K = 2,112 = 66 whole 32-value blocks.
- * The shared entry (ds4_gpu_matmul_q8_0_dense_batch, ds4_cuda.cu:25951) calls
- * dot_i8_block with a runtime n and use_dp4a, so ptxas carries the generic
- * scalar path: 1,416 SASS instructions against 328 for a fixed 32-wide dot
- * (tools/gemma4_q8_down_probe, 13.36 vs 5.91 ms at 2,816 rows x 2,048 tokens).
+ * The shared entry (ds4_gpu_matmul_q8_0_dense_batch) calls dot_i8_block with
+ * a runtime n and use_dp4a, so ptxas carries the generic scalar path: 1,416
+ * SASS instructions against 328 for a fixed 32-wide dot, 13.36 against 5.91 ms
+ * at 2,816 rows x 2,048 tokens on an RTX 4070 SUPER.
  * This twin keeps the shared quantizer and the shared block order, drops the
  * per-block n test because the shape guarantees whole blocks, and selects the
  * dot at compile time.
  *
  * The token tile is the other lever: one launch covers `tok` tokens per block,
  * so the weight row is loaded once per tile. tok 4 keeps the production sum
- * (the probe measured 0 difference); 8/16/32 reassociate the fp32 sum by at
- * most 3.7e-4 on synthetic data (~7e-8 relative) and need the family's token
- * and NLL gate before they become a default.
+ * (bit-identical; the parity gate is tests/gemma4_q8_down_gate.cu); 8/16/32
+ * reassociate the fp32 sum by at most 3.7e-4 on synthetic data (~7e-8
+ * relative) and need the family's token and NLL gate before they become a
+ * default.
  *
  * Included from ds4_gemma4_gpu.cuh, after the shared helpers it reuses. */
 
-template <uint32_t TOK>
-__global__ static void gemma4_q8_down_tok_kernel(
-        float *out,
-        const unsigned char *w,
-        const int8_t *xq,
-        const float *xscale,
-        uint64_t out_dim,
-        uint64_t out_stride,
-        uint64_t n_tok,
-        uint64_t blocks) {
-    constexpr uint32_t group_width = 16u;
-    const uint64_t row = (uint64_t)blockIdx.x * (256u / group_width) +
-                         threadIdx.x / group_width;
-    const uint64_t tok0 = (uint64_t)blockIdx.y * TOK;
-    const uint32_t lane = threadIdx.x & (group_width - 1u);
-    if (row >= out_dim || tok0 >= n_tok) { return; }
-
-    /* One weight row, one token tile: every block of 32 values is a whole
-     * Q8_0 block here, so the dot is the fixed dp4a sequence. */
-    const unsigned char *wr = w + row * blocks * 34u;
-    float acc[TOK], acc_hi[TOK];
-#pragma unroll
-    for (uint32_t j = 0; j < TOK; j++) { acc[j] = 0.0f; acc_hi[j] = 0.0f; }
-    for (uint64_t b = lane; b < blocks; b += group_width) {
-        const __half *scale_h = (const __half *)(wr + b * 34u);
-        const int8_t *qs = (const int8_t *)(wr + b * 34u + 2);
-        const float ws = __half2float(*scale_h);
-#pragma unroll
-        for (uint32_t j = 0; j < TOK; j++) {
-            if (tok0 + j >= n_tok) { break; }
-            const int8_t *xqb = xq + (tok0 + j) * blocks * 32u + b * 32u;
-            const int dot = dot_i8x32_dp4a(qs, xqb);
-            const float term = ws * xscale[(tok0 + j) * blocks + b] * (float)dot;
-            if (b < group_width) { acc[j] += term; }
-            else { acc_hi[j] += term; }
-        }
-    }
-#pragma unroll
-    for (uint32_t j = 0; j < TOK; j++) {
-        if (tok0 + j >= n_tok) { break; }
-        float v = acc[j] + acc_hi[j];
-        for (uint32_t offset = group_width / 2u; offset > 0u; offset >>= 1u) {
-            v += __shfl_down_sync(0xffffffffu, v, offset, group_width);
-        }
-        if (lane == 0) { out[(tok0 + j) * out_stride + row] = v; }
-    }
-}
+#include "gemma4_q8_down_kernel.cuh"
 
 /* Dense down over a chunk: quantize the rows with the shared Q8_0 kernel, then
  * one matmul launch over the whole chunk. `tok` is 4, 8, 16 or 32. Returns 0
