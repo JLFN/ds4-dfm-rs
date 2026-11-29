@@ -687,20 +687,36 @@ mod tests {
         let v2_r8 = json!({"format_version": 2, "recipe_id": "gemma-4-26b-a4b-family-r8"});
         assert!(version_recipe(&v1).unwrap(), "the iVQ version 1 id");
 
-        assert!(version_recipe(&v1_hvq).unwrap(), "the hVQ id under version 1");
-        assert!(version_recipe(&v2_r8).unwrap(), "the R13+8 id under version 2");
+        assert!(
+            version_recipe(&v1_hvq).unwrap(),
+            "the hVQ id under version 1"
+        );
+        assert!(
+            version_recipe(&v2_r8).unwrap(),
+            "the R13+8 id under version 2"
+        );
 
         // Crossed: the hVQ id under version 2 would claim residual tensors it
         // does not carry, and the R13+8 id under version 1 would claim a plain
         // payload that is not what the build wrote.
-        assert!(!version_recipe(&json!({"format_version": 2, "recipe_id": "gemma-4-26b-a4b-hvq"})).unwrap());
-        assert!(!version_recipe(&json!({"format_version": 1, "recipe_id": "gemma-4-26b-a4b-family-r8"})).unwrap());
+        assert!(
+            !version_recipe(&json!({"format_version": 2, "recipe_id": "gemma-4-26b-a4b-hvq"}))
+                .unwrap()
+        );
+        assert!(!version_recipe(
+            &json!({"format_version": 1, "recipe_id": "gemma-4-26b-a4b-family-r8"})
+        )
+        .unwrap());
         // An unknown id is refused rather than treated as one of the three.
-        assert!(!version_recipe(&json!({"format_version": 1, "recipe_id": "gemma-4-26b-a4b-other"})).unwrap());
+        assert!(!version_recipe(
+            &json!({"format_version": 1, "recipe_id": "gemma-4-26b-a4b-other"})
+        )
+        .unwrap());
     }
 
     #[test]
-    fn roles_carry_their_residency() {        let trunk = json!({"role": "trunk", "residency": "resident", "required": true});
+    fn roles_carry_their_residency() {
+        let trunk = json!({"role": "trunk", "residency": "resident", "required": true});
         let embedding = json!({"role": "embedding", "residency": "ssd-rows", "required": true});
         let mtp = json!({"role": "mtp", "residency": "resident-when-enabled", "required": false});
         assert_eq!(Role::parse(&trunk).unwrap(), Role::Trunk);
