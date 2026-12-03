@@ -70,7 +70,7 @@ fn qwen_tool_head(r: &StreamReq, raw: &[u8], flush: Flush) -> ToolHead {
 /// a Gemma text stream first checks whether its head is that opener.
 fn gemma4_thought_head(raw: &[u8], flush: Flush) -> ToolHead {
     let marker = crate::tools::gemma4::THOUGHT_OPEN.as_bytes();
-    if raw.starts_with(marker) {
+    if crate::tools::gemma4::thought_open_len(raw) > 0 {
         return ToolHead::Present;
     }
     if flush == Flush::More && marker.starts_with(raw) {
@@ -526,9 +526,9 @@ impl ReqTimings {
     /// Off unless `DS4_SERVER_REQ_LOG=1`.
     pub fn log_line(self, shape: &TurnShape<'_>) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("DS4_SERVER_REQ_LOG").as_deref() == Some(
-            std::ffi::OsStr::new("1"),
-        )) {
+        if !*ON.get_or_init(|| {
+            std::env::var_os("DS4_SERVER_REQ_LOG").as_deref() == Some(std::ffi::OsStr::new("1"))
+        }) {
             return;
         }
         let mut calls = String::new();
@@ -1128,7 +1128,16 @@ pub fn openai_sse_stream_update(
             if raw.len() < open.len() && raw == &open[..raw.len()] && !final_ {
                 return true;
             }
-            if raw.len() >= open.len() && raw.starts_with(open) {
+            // Gemma's opener carries its own separator, which may be a space
+            // rather than the template's newline; skip what was actually sent.
+            let sent = if r.chat_format == ChatFormat::Gemma4 {
+                crate::tools::gemma4::thought_open_len(raw)
+            } else {
+                0
+            };
+            if sent > 0 {
+                st.emit_pos = sent;
+            } else if raw.len() >= open.len() && raw.starts_with(open) {
                 st.emit_pos = open.len();
             }
             st.checked_think_prefix = true;
@@ -1154,6 +1163,13 @@ pub fn openai_sse_stream_update(
         }
         if let Some(c) = close {
             st.emit_pos = c + close_s.len();
+            // A repeated close directly in front of the answer belongs to
+            // neither field; skip it so the answer does not open with it.
+            if r.chat_format == ChatFormat::Gemma4 {
+                while raw[st.emit_pos..].starts_with(close_s.as_bytes()) {
+                    st.emit_pos += close_s.len();
+                }
+            }
             st.mode = OpenaiMode::Text;
         } else if final_ {
             st.mode = OpenaiMode::Suppress;

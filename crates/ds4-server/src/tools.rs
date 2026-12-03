@@ -171,6 +171,17 @@ fn tool_call_json_args_add(args: &mut Vec<u8>, name: &[u8], value: &[u8], is_str
     }
 }
 
+/// One close marker directly in front of the answer is the model's own channel
+/// close, which belongs to neither field. Applied only once, so text that
+/// legitimately contains the bytes is not rewritten.
+fn strip_leading_marker<'a>(content: &'a [u8], marker: &[u8]) -> Vec<u8> {
+    let mut out = content;
+    while out.starts_with(marker) {
+        out = &out[marker.len()..];
+    }
+    out.to_vec()
+}
+
 fn split_reasoning_content(text: &[u8], n: usize, format: ChatFormat) -> (Vec<u8>, Vec<u8>) {
     let s = &text[..n.min(text.len())];
     let start = think_start(format).as_bytes();
@@ -2014,6 +2025,25 @@ fn split_reasoning_response(
     format: ChatFormat,
     require_thinking_closed: bool,
 ) -> (Vec<u8>, Vec<u8>) {
+    // Gemma's opener takes its own separator; a sampled space instead of the
+    // template's newline used to hide the whole reasoning block in the answer.
+    let open_len = if format == ChatFormat::Gemma4 {
+        crate::tools::gemma4::thought_open_len(text)
+    } else {
+        0
+    };
+    if open_len > 0 {
+        let rest = &text[open_len..];
+        let end = think_end(format).as_bytes();
+        if let Some(i) = find_substr(rest, end) {
+            let _ = require_thinking_closed;
+            return (
+                strip_leading_marker(&rest[i + end.len()..], end),
+                rest[..i].to_vec(),
+            );
+        }
+        return (Vec::new(), rest.to_vec());
+    }
     let end = think_end(format).as_bytes();
     if require_thinking_closed && find_last_substr(text, end).is_none() {
         let start = think_start(format).as_bytes();
@@ -2888,6 +2918,69 @@ mod gemma4_split_tests {
             split_reasoning_response(b"<|channel>thought\nthink here", ChatFormat::Gemma4, true);
         assert!(content.is_empty());
         assert_eq!(String::from_utf8(reasoning).unwrap(), "think here");
+    }
+
+    /// The trace of a real 128K agent turn: the opener was followed by a space,
+    /// so the exact-newline test failed and 30,955 bytes of reasoning were
+    /// returned as the answer. Any whitespace after the channel token opens it.
+    #[test]
+    fn a_space_after_the_opener_still_opens_the_channel() {
+        let (content, reasoning) = split_reasoning_response(
+            b"<|channel>thought The user wants a Tetris game.\nPlan:\n1. Create.<channel|>Here it is.",
+            ChatFormat::Gemma4,
+            true,
+        );
+        assert_eq!(String::from_utf8(content).unwrap(), "Here it is.");
+        assert_eq!(
+            String::from_utf8(reasoning).unwrap(),
+            "The user wants a Tetris game.\nPlan:\n1. Create."
+        );
+    }
+
+    #[test]
+    fn an_empty_channel_with_a_space_opens_and_closes_immediately() {
+        let (content, reasoning) = split_reasoning_response(
+            b"<|channel>thought <channel|>I cannot search the internet.",
+            ChatFormat::Gemma4,
+            true,
+        );
+        assert_eq!(
+            String::from_utf8(content).unwrap(),
+            "I cannot search the internet."
+        );
+        assert!(reasoning.is_empty());
+    }
+
+    /// The same trace carried `call:<tool_call|>_call:session_title{...}`: a
+    /// format marker landed inside the call name, so the body never parsed and
+    /// the turn ended with a raw call in the answer.
+    #[test]
+    fn a_marker_inside_the_call_name_still_parses() {
+        let (parsed, _) = parse_generated_for_response(
+            ModelSyntax::Gemma4,
+            b"<|channel>thought\n<channel|><|tool_call>call:<tool_call|>_call:session_title{t:<|\"|>Dev<|\"|>}<tool_call|>",
+            true,
+            true,
+            false,
+            ChatFormat::Gemma4,
+            &[],
+            "stop",
+        );
+        assert!(parsed.ok);
+        assert_eq!(parsed.calls.len(), 1);
+        assert_eq!(parsed.calls[0].name, "session_title");
+        assert!(parsed.content.is_empty());
+    }
+
+    #[test]
+    fn a_leading_close_marker_is_not_content() {
+        let (content, reasoning) = split_reasoning_response(
+            b"<|channel>thought\nplan\n<channel|><channel|>Paris.",
+            ChatFormat::Gemma4,
+            false,
+        );
+        assert_eq!(String::from_utf8(content).unwrap(), "Paris.");
+        assert_eq!(String::from_utf8(reasoning).unwrap(), "plan\n");
     }
 
     #[test]

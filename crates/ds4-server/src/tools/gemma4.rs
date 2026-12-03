@@ -41,10 +41,20 @@ pub(crate) fn parse(text: &[u8], require_thinking_closed: bool) -> ParsedGenerat
     while let Some(at) = find_substr(&body[pos..], CALL_OPEN.as_bytes()) {
         let start = pos + at;
         let args_at = start + CALL_OPEN.len();
-        let parsed = find_substr(&body[args_at..], CALL_CLOSE.as_bytes()).and_then(|close| {
-            let call = String::from_utf8_lossy(&body[args_at..args_at + close]);
-            call_body(&call).map(|call| (call, args_at + close + CALL_CLOSE.len()))
-        });
+        // A sampled format marker can land before the arguments (`call:` then
+        // `<tool_call|>` then `_call:name{...}`), so the first close is not
+        // always the call's own. Try each close until one yields a valid body.
+        let mut parsed = None;
+        let mut search = args_at;
+        while let Some(close) = find_substr(&body[search..], CALL_CLOSE.as_bytes()) {
+            let close_at = search + close;
+            let call = String::from_utf8_lossy(&body[args_at..close_at]);
+            if let Some(c) = call_body(&call) {
+                parsed = Some((c, close_at + CALL_CLOSE.len()));
+                break;
+            }
+            search = close_at + CALL_CLOSE.len();
+        }
         let Some(((name, arguments), next)) = parsed else {
             content.extend_from_slice(&body[pos..start]);
             return ParsedGenerated {
@@ -74,18 +84,49 @@ pub(crate) fn parse(text: &[u8], require_thinking_closed: bool) -> ParsedGenerat
 }
 
 fn drop_markers(content: &[u8]) -> Vec<u8> {
-    let mut out = String::from_utf8_lossy(content).into_owned();
+    strip_stray(&String::from_utf8_lossy(content)).into_bytes()
+}
+
+/// Remove the call and turn markers a degenerate emission leaves in text. A
+/// sampled format marker can also land inside a call name, which the model
+/// produced as `call:<tool_call|>_call:session_title`; the name is a bare
+/// identifier, so markers are removed before it is read.
+fn strip_stray(s: &str) -> String {
+    let mut out = s.to_owned();
     for marker in STRAY {
-        if out.contains(marker) {
-            out = out.replace(marker, "");
-        }
+        out = out.replace(marker, "");
     }
-    out.into_bytes()
+    out
+}
+
+/// Bytes of a leading thought opener, or 0 when the text opens none. The
+/// artifact's template writes `<|channel>thought\n`, but a sampled emission
+/// sometimes carries a space or no separator before the reasoning. The channel
+/// token itself is unambiguous, so the opener is accepted with any following
+/// whitespace; requiring the exact newline leaked the whole reasoning block
+/// into the answer.
+pub(crate) fn thought_open_len(text: &[u8]) -> usize {
+    const CHANNEL: &[u8] = b"<|channel>thought";
+    if !text.starts_with(CHANNEL) {
+        return 0;
+    }
+    let mut n = CHANNEL.len();
+    while matches!(
+        text.get(n),
+        Some(b' ') | Some(b'\n') | Some(b'\r') | Some(b'\t')
+    ) {
+        n += 1;
+    }
+    n
 }
 
 /// One call body (`call:NAME{args}`, the text between the call markers) into
 /// (name, arguments as JSON). None when the body is not the template's syntax.
 pub(crate) fn call_body(body: &str) -> Option<(String, String)> {
+    let body = body.strip_prefix(CALL_KEYWORD).unwrap_or(body);
+    let body = strip_stray(body);
+    // A duplicated keyword survives the marker strip: `_call:name{...}`.
+    let body = body.strip_prefix('_').unwrap_or(&body);
     let body = body.strip_prefix(CALL_KEYWORD).unwrap_or(body);
     let (name, rest) = body.split_once('{')?;
     let mut args = Args {
