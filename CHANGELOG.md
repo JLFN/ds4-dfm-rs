@@ -30,6 +30,14 @@ for exact provenance. Historical entries retain their original scope.
   drafter token chain; the MTP lossless gate passes. The Q4_K decode stays
   opt-in (acceptance 2.42, 13 percent slower). [Family guide](docs/gemma4-vq.md).
   (JLFN)
+- Gemma-4's decode capture now requires each row width to have walked its own
+  direct step before that width is recorded, and a failed capture retires only
+  its lane (one-row decode or verify widths), following ds41's `n_direct_n`
+  and its separate `n1_off`/`batch_off` latches. A paired 8K run on an RTX
+  4070 SUPER put decode at 111.77 tok/s against 111.51 for the previous
+  binary, with matched prefill (2,423 against 2,420), so the one-time direct
+  verify per width sits below the host's run spread. [Family guide](docs/gemma4-vq.md).
+  (JLFN)
 - Gemma-4's dense FFN down runs through a Q8_0 twin that fixes the dot width
   at compile time: 1,942.9 to 2,515.6 tok/s prefill at 8K on an RTX 4070
   SUPER (bit-identical at tile 4), 2,676.6 at the opt-in tile 32, and the

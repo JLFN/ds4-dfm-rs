@@ -76,6 +76,13 @@ spans, one CTA each, joined by a combine kernel; the full layers run it on
 tensor cores (`cuda/gemma4_attn_split_mma.cuh`). The tied head is the
 family's own BF16 GEMV, with the 30·tanh cap.
 
+**Decode capture.** A decode or verify step is recorded as one CUDA graph per
+row width and 1,024-position bucket, after that width has walked a direct
+step; the body reads each row's own position on the device, so one instance
+replays the whole bucket. A failed capture retires only its lane, the
+one-row decode graph or the verify widths, and that step re-runs direct.
+`DS4_GEMMA4_NO_GRAPH=1` runs every step direct.
+
 **Prefill (512-row chunks; `--native-chunk` up to 8,192).** The Q4_K
 projections and the expert routes are grouped over the chunk, so each expert
 matrix is decoded once per chunk (`cuda/gemma_vq_prefill.cuh`). Attention
