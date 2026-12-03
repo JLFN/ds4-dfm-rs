@@ -17,9 +17,11 @@ Protocol: full prompt per request, one fresh ds4-bench process per frontier,
 DS4_GEMMA4_PREFILL_CHUNK=1024, DS4_GEMMA4_Q8_DOWN_TOK=32,
 DS4_GEMMA4_DRAFTER_DEVICE=1, no --ssd-streaming.
 The pool is DS4_GEMMA4_MOE_CACHE_MIB=4700, not the release script's 4,096:
-at 4,096 the pool holds 3,529 of 3,840 expert records, one layer never binds
-its persistent table, and no step is capturable. 4,700 holds 3,840 and logs
-"admitted 3840 records up front".
+the expert set is 4.35 GiB of slots, so the exact threshold is 4,457 MiB
+(4,456 holds 3,839 of 3,840 and captures nothing). At 4,096 the pool holds
+3,529 of 3,840 expert records, one layer never binds its persistent table,
+and no step is capturable. 4,700 holds 3,840 and logs "admitted 3840
+records up front".
 Arms: capture is the default path; the direct arm sets
 DS4_GEMMA4_NO_GRAPH=1. Both arms ran the same protocol on the same day, three
 complete passes in an alternating order (capture, direct, x3), so drift hits

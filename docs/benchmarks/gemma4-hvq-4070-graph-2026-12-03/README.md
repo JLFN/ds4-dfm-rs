@@ -53,14 +53,18 @@ sample.
 
 ## The pool is part of the result
 
-The release's own start script places the expert pool at 4,096 MiB. At that
-placement the pool holds 3,529 of 3,840 records, one layer never binds its
-persistent MoE table, the staging lane reads routes on the host, and
-`gemma4_capture_ready` refuses every step: decode reads the direct column.
-A 4,700 MiB pool admits all 3,840 records at open ("admitted 3840 records up
-front") and the capture engages. This record therefore states the pool beside
-every number; it is not a gain available at the shipped placement, which is
-the next change on the branch.
+The expert set is 4.35 GiB of slots, so the exact threshold is
+`DS4_GEMMA4_MOE_CACHE_MIB=4457`; 4,456 MiB was measured holding 3,839 of
+3,840 records and capturing nothing. Below that threshold one layer never
+binds its persistent MoE table, the staging lane reads routes on the host,
+and `gemma4_capture_ready` refuses every step: decode reads the direct
+column. The release script ships 4,096 MiB, which holds 3,529 records and
+captures nothing; the open now prints the held count and the MiB that would
+admit the whole set. A 4,700 MiB pool admits all 3,840 records at open
+("admitted 3840 records up front") and the capture engages. This record
+therefore states the pool beside every number. With FP8 full-layer rows a
+4,457 MiB pool peaks at 10,973 of 12,282 MiB at 128K, so the placement is
+affordable at the longest frontier measured.
 
 ## Capture engagement
 

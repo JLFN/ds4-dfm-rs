@@ -18,7 +18,8 @@ for exact provenance. Historical entries retain their original scope.
   percent (median +1.6) with prefill unchanged, and greedy tokens and
   frontier logits stay byte-identical to `DS4_GEMMA4_NO_GRAPH=1`. Capture
   needs the whole expert set resident, so it does not engage at the release
-  script's 4,096 MiB pool. [Family guide](docs/models/gemma4-vq.md) ·
+  script's 4,096 MiB pool; the open now names the MiB that would admit it.
+  [Family guide](docs/models/gemma4-vq.md) ·
   [campaign](docs/evidence/campaigns/2026-12/gemma4-capture-2026-12-03.md).
 - ERNIE 5.5 Flash Preview hVQ retrieved the same code from 1,048,512
   uncached tokens at 566.6 prefill tok/s on one GB10, up from 284.9.

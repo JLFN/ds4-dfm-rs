@@ -85,11 +85,15 @@ row width, so a long decode pays one capture per bucket, 5.8 ms at 8K; the
 recorded attention grid is sized for the bucket ceiling and each row reads
 its own position on the device. A capture is eligible only when every layer
 has bound its persistent MoE table, which needs the whole expert set in the
-slot pool: at the release's 4,096 MiB pool the card holds 3,529 of 3,840
-records, so steps walk direct. A 4,700 MiB pool admits all 3,840 and
-captures. `DS4_GEMMA4_NO_GRAPH=1` restores direct dispatch; a voided or
-failed capture falls back to it for the rest of the request, never running a
-partial graph.
+slot pool. The set is 4.35 GiB of slots at this artifact's record size, so
+the exact threshold is `DS4_GEMMA4_MOE_CACHE_MIB=4457`; below it the open
+prints how many records the pool holds, that steps walk direct, and the MiB
+that would admit them all. The release script ships 4,096 MiB, which holds
+3,529 of 3,840 records and therefore does not capture. With FP8 full-layer
+rows a 4,457 MiB pool peaks at 10,973 of 12,282 MiB at 128K, so the
+placement is affordable at the longest frontier measured.
+`DS4_GEMMA4_NO_GRAPH=1` restores direct dispatch; a voided or failed capture
+falls back to it for the rest of the request, never running a partial graph.
 
 **Prefill (512-row chunks; `--native-chunk` up to 8,192).** The Q4_K
 projections and the expert routes are grouped over the chunk, so each expert
@@ -324,9 +328,11 @@ steps, and the 8K capture itself costs 5.8 ms of host time per bucket.
 ![Gemma-4 26B A4B hVQ captured decode step against direct dispatch](../../speed-bench/rtx4070_super_gemma4_hvq_graph_e6e33c1d_ts.svg)
 
 At the release script's 4,096 MiB pool the capture does not engage, so a
-deployment at that placement reads the direct column; reaching it there is the
-next change. No GB10 run of this chain exists, and the ARM host's larger
-launch cost should raise the captured share: measure it, do not extrapolate.
+deployment at that placement reads the direct column. The whole set is
+4.35 GiB of slots, so `DS4_GEMMA4_MOE_CACHE_MIB=4457` reaches it, and the
+open names that value when the pool is short. No GB10 run of this chain
+exists, and the ARM host's larger launch cost should raise the captured
+share: measure it, do not extrapolate.
 
 ### DGX Spark / GB10
 

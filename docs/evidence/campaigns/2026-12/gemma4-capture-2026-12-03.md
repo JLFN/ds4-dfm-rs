@@ -45,15 +45,30 @@ measurement failed without it:
 
 The pool is the decisive one. Measured on this card:
 
-| `DS4_GEMMA4_MOE_CACHE_MIB` | slots | admission | capture | 2K decode tok/s |
+| `DS4_GEMMA4_MOE_CACHE_MIB` | slots | admission | capture | 2K prefill / decode tok/s |
 |---|---|---|---|---|
-| 4,096 (the release script's default) | 3,529/3,840 | none | none | 78.99 |
-| 4,700 | 3,840/3,840 | 3,840 records | 31 verify replays | 85.71 |
+| unset (no pool at all) | none | none | engaged | 130.34 / 8.95 |
+| 4,096 (the release script's default) | 3,529/3,840 | none | none | 2,452.57 / 100.84 |
+| 4,456 | 3,839/3,840 | none | none | not measured |
+| 4,457 | 3,840/3,840 | 3,840 records | replays | not measured |
+| 4,700 | 3,840/3,840 | 3,840 records | 31 verify replays | 2,492.23 / 102.64 |
 
-With capture off at both placements: 4,096 reads 78.73, 4,700 reads 84.60. So
-the pool change alone is +7.5 percent and the capture adds +1.3 percent on top
-of it at 2K. The 4,096 MiB default cannot capture, and making it capturable is
-the next change, not a documentation problem.
+With capture off at both large placements: 4,096 reads 78.73, 4,700 reads
+84.60. So the pool change alone is +7.5 percent and the capture adds +1.3
+percent on top of it at 2K. The set is 4.35 GiB of slots, so the threshold is
+a fraction, not a range: the allocator floors bytes per record, and 4,456 MiB
+admits 3,839. The unset default is not a pool size but another lane: it reads
+the base map host-pinned, 130.34 prefill against 2,452.57 at 4,096 MiB, and it
+does capture (1 decode capture, 19 verify replays), so on this card the pool
+is what makes the family fast and the capture is independent of it. The open
+now prints the held count, that steps walk direct, and the MiB that admits the
+whole set (`ds4.c`, commit `9575ebb4`).
+
+Affordability at long context was measured after this record: 4,457 MiB with
+FP8 full-layer rows at 128K peaks at 10,973 of 12,282 MiB, and 4,096 MiB at the
+same frontier peaks at 10,611. The pool the capture needs therefore fits the
+longest frontier measured on this card, and the 4,096 default is conservative
+rather than forced.
 
 ## The serving-check failure was a sizing bug, not a stale pointer
 
