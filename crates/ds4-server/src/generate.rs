@@ -44,7 +44,7 @@ use crate::stream::{
     responses_sse_finish_live, responses_sse_stream_update, responses_stream_init, sse_chunk,
     sse_done, sse_headers, stream_error, stream_heartbeat_if_due, think_end, think_start,
     AnthropicStream, ChatFormat, OpenaiStream, ReqTimings, ResponsesStream, StreamReq, ThinkBlock,
-    Writer,
+    TurnShape, Writer,
 };
 #[cfg(feature = "native")]
 use crate::tool_memory::ToolMemory;
@@ -3090,7 +3090,17 @@ pub(crate) fn generate_terminal_prepared(
     if let Some(visible) = visible {
         engine.remember_thinking_visible_checkpoint(visible);
     }
-    req.timings.log_line(finish, acc.reasoning_tokens, acc.text.len());
+    let cap = decode_budget(parsed.max_tokens_set, parsed.max_tokens, default_tokens);
+    let shape = TurnShape {
+        finish,
+        reasoning_tokens: acc.reasoning_tokens,
+        visible: &acc.text,
+        reasoning: &parsed_gen.reasoning,
+        calls: &parsed_gen.calls,
+        prompt_n,
+        cap,
+    };
+    req.timings.log_line(&shape);
     let matched_stop = acc.matched_stop.clone();
     let terminal = if req.stream {
         match req.api {

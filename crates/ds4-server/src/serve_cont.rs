@@ -42,7 +42,7 @@ use crate::stream::{
     openai_sse_stream_update, openai_stream_start, responses_final_response, responses_sse_created,
     responses_sse_finish_live, responses_sse_stream_update, responses_stream_init, sse_chunk,
     sse_done, sse_headers, AnthropicStream, OpenaiStream, ReqTimings, ResponsesStream, StreamReq,
-    ThinkBlock, Writer,
+    ThinkBlock, TurnShape, Writer,
 };
 #[cfg(any(feature = "native", test))]
 use crate::stream::{think_end, ChatFormat};
@@ -579,8 +579,16 @@ impl ContStepper {
             self.finish = "error";
         }
         {
-            let (reason_tok, visible_bytes) = self.turn_shape();
-            self.req.timings.log_line(self.finish, reason_tok, visible_bytes);
+            let shape = TurnShape {
+                finish: self.finish,
+                reasoning_tokens: self.acc.reasoning_tokens,
+                visible: &self.acc.text,
+                reasoning: &parsed_gen.reasoning,
+                calls: &parsed_gen.calls,
+                prompt_n: self.prompt_n,
+                cap: self.max_tokens,
+            };
+            self.req.timings.log_line(&shape);
         }
         #[cfg(feature = "native")]
         if self.finish != "error" && self.finish != "length" && !parsed_gen.calls.is_empty() {
@@ -4039,13 +4047,6 @@ mod native {
 impl ContStepper {
     pub fn completion(&self) -> i32 {
         self.acc.completion
-    }
-
-    /// Reasoning tokens and visible bytes for the per-turn log line. A turn
-    /// that spent its budget inside the thought channel reads as a high
-    /// reasoning count with a near-zero visible length.
-    pub fn turn_shape(&self) -> (i32, usize) {
-        (self.acc.reasoning_tokens, self.acc.text.len())
     }
 
     /// Host stop-token verdict (family EOT / eos / role starts), the same

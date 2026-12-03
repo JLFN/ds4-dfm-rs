@@ -452,24 +452,108 @@ pub struct ReqTimings {
     pub decode_steps: i32,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TurnShape<'a> {
+    pub finish: &'a str,
+    pub reasoning_tokens: i32,
+    pub visible: &'a [u8],
+    pub reasoning: &'a [u8],
+    pub calls: &'a [crate::parse::ToolCall],
+    pub prompt_n: i32,
+    pub cap: i32,
+}
+
+/// Degeneracy signal: the most times any one line or one short unit repeats.
+/// A loop emits the same sentence, list item or phrase over and over, which
+/// a byte-run test misses when a separator sits between the copies.
+fn repeat_run(text: &[u8]) -> usize {
+    const UNIT_MAX: usize = 64;
+    let mut best = 0usize;
+    let mut i = 0usize;
+    while i < text.len() {
+        let room = UNIT_MAX.min((text.len() - i) / 2);
+        let mut hit = 0usize;
+        for unit in 1..=room {
+            let mut reps = 1usize;
+            while text.get(i..i + unit * (reps + 1)) == text.get(i..i + unit) {
+                reps += 1;
+            }
+            if reps >= 4 && unit * reps > hit {
+                hit = unit * reps;
+            }
+        }
+        if hit > best {
+            best = hit;
+            i += hit;
+        } else {
+            i += 1;
+        }
+    }
+    best
+}
+
+/// The largest count of one identical non-blank line. A repeated haiku, a
+/// repeated bullet or a repeated tool argument line reads here even when the
+/// copies are separated by newlines the byte-run test cannot cross.
+fn max_line_reps(text: &[u8]) -> usize {
+    let s = String::from_utf8_lossy(text);
+    let mut best = 0usize;
+    for line in s.lines() {
+        let line = line.trim();
+        if line.len() < 8 || line.len() > 240 {
+            continue;
+        }
+        let n = s.lines().filter(|l| l.trim() == line).count();
+        best = best.max(n);
+    }
+    best
+}
+
+fn head_of(text: &[u8], n: usize) -> String {
+    let end = text.len().min(n);
+    let cut = match std::str::from_utf8(&text[..end]) {
+        Ok(s) => s,
+        Err(e) => std::str::from_utf8(&text[..e.valid_up_to()]).unwrap_or(""),
+    };
+    cut.replace(['\n', '\r', '\t'], " ")
+}
+
 impl ReqTimings {
-    /// One stderr line per finished turn, for the operator: what the request
-    /// cost and why it stopped. Capture lines say what a graph recorded; this
-    /// says what the turn did, which is the question a failed agent turn asks.
-    /// Off unless `DS4_SERVER_REQ_LOG=1`, so the default stream stays quiet.
-    /// A turn that spent its whole budget inside the thought channel shows it
-    /// here as reasoning_tokens near max_tokens with an empty visible text,
-    /// which no capture line can reveal.
-    pub fn log_line(self, finish: &str, reasoning_tokens: i32, visible_bytes: usize) {
+    /// One stderr line per finished turn, for the operator. Timing columns say
+    /// what the turn cost; the tail says what it did. `calls` names the tools
+    /// the turn asked for, `rep` is the longest repeated run in the visible
+    /// text (a degeneracy signal), and `head` is the first bytes of the answer.
+    /// Off unless `DS4_SERVER_REQ_LOG=1`.
+    pub fn log_line(self, shape: &TurnShape<'_>) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("DS4_SERVER_REQ_LOG").as_deref() == Some(
             std::ffi::OsStr::new("1"),
         )) {
             return;
         }
+        let mut calls = String::new();
+        for c in shape.calls.iter().take(4) {
+            if !calls.is_empty() {
+                calls.push(',');
+            }
+            calls.push_str(&c.name);
+        }
+        let rep = repeat_run(shape.visible).max(max_line_reps(shape.visible));
+        let rep = rep.max(repeat_run(shape.reasoning));
+        let head = head_of(shape.visible, 72);
+        let think_head = head_of(shape.reasoning, 48);
         if !self.valid {
             eprintln!(
-                "ds4: [req] finish={finish} reason_tok={reasoning_tokens} visible_bytes={visible_bytes} (no timings)"
+                "ds4: [req] finish={} reason_tok={} visible_bytes={} calls=[{}] rep={} cap={} prompt={} head={:?} think={:?}",
+                shape.finish,
+                shape.reasoning_tokens,
+                shape.visible.len(),
+                calls,
+                rep,
+                shape.cap,
+                shape.prompt_n,
+                head,
+                think_head,
             );
             return;
         }
@@ -484,8 +568,10 @@ impl ReqTimings {
             0.0
         };
         eprintln!(
-            "ds4: [req] finish={finish} ttft={:.0}ms prefill={}tok/{:.0}ms({:.0}/s cached={}) \
-decode={}tok/{:.0}ms({:.0}/s) steps={} tok_per_step={:.2} reason_tok={} visible_bytes={}",
+            "ds4: [req] finish={} ttft={:.0}ms prefill={}tok/{:.0}ms({:.0}/s cached={}) \
+decode={}tok/{:.0}ms({:.0}/s) steps={} tok_per_step={:.2} reason_tok={} visible_bytes={} \
+calls=[{}] rep={} cap={} used={} head={:?} think={:?}",
+            shape.finish,
             self.ttft_ms,
             self.prefill_tokens,
             self.prefill_ms,
@@ -500,8 +586,14 @@ decode={}tok/{:.0}ms({:.0}/s) steps={} tok_per_step={:.2} reason_tok={} visible_
             } else {
                 0.0
             },
-            reasoning_tokens,
-            visible_bytes,
+            shape.reasoning_tokens,
+            shape.visible.len(),
+            calls,
+            rep,
+            shape.cap,
+            shape.prompt_n + shape.reasoning_tokens + self.decode_tokens,
+            head,
+            think_head,
         );
     }
 
