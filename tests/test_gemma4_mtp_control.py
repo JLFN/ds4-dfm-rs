@@ -45,6 +45,8 @@ typedef struct {
     uint32_t drafts, trial_n, trial_start;
     bool hidden_valid;
     int trial[G4_MTP_DRAFTS + 1];
+    bool trial_host_valid;
+    int trial_argmax[G4_MTP_DRAFTS + 1];
     void *positions, *verify;
     float *host;
 } ds4_gemma4_mtp_runtime;
