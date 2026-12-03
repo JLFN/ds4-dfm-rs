@@ -185,6 +185,14 @@ is **2,153.06 prefill / 82.88 decode** tok/s; decode peaks at **107.9 tok/s at
 no quality verdict yet: the family's paired long-context NLL and top-1 gate is
 not recorded.
 
+The captured decode step was measured against direct dispatch on the same
+card and protocol, three passes per arm, at the 4,700 MiB pool it needs:
+[record](gemma4-hvq-4070-graph-2026-12-03/README.md). Decode improves at every
+frontier from 2K to 128K by 1.0–2.1 percent (median **+1.6**), 84.08 against
+82.45 tok/s as the median of the three run means, with prefill unchanged
+(median +0.1) and byte-identical tokens and logits. At the 4,096 MiB pool the
+capture does not engage, so those rates are the direct column.
+
 ![Gemma-4 26B A4B hVQ 2K-128K with E4M3 full-layer KV](../../speed-bench/rtx4070_super_gemma4_hvq_fp8_e583f87f_ts.png)
 
 The earlier two-pass 2K–64K record, before the verify-width pass, measured

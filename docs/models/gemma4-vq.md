@@ -76,6 +76,21 @@ spans, one CTA each, joined by a combine kernel; the full layers run it on
 tensor cores (`cuda/gemma4_attn_split_mma.cuh`). The tied head is the
 family's own BF16 GEMV, with the 30·tanh cap.
 
+**Decode step capture.** After one direct step has warmed the persistent
+MoE tables and the Q8 scratch, the one-row decode step and the drafter's
+2–8-row verify round are recorded as CUDA graphs and replayed by one launch
+each (`ds4_gemma4_capture.inc`, mirroring DeepSeek V4.1's
+`ds4_ds41_graph.inc`). An instance is keyed on a 1,024-position bucket at one
+row width, so a long decode pays one capture per bucket, 5.8 ms at 8K; the
+recorded attention grid is sized for the bucket ceiling and each row reads
+its own position on the device. A capture is eligible only when every layer
+has bound its persistent MoE table, which needs the whole expert set in the
+slot pool: at the release's 4,096 MiB pool the card holds 3,529 of 3,840
+records, so steps walk direct. A 4,700 MiB pool admits all 3,840 and
+captures. `DS4_GEMMA4_NO_GRAPH=1` restores direct dispatch; a voided or
+failed capture falls back to it for the rest of the request, never running a
+partial graph.
+
 **Prefill (512-row chunks; `--native-chunk` up to 8,192).** The Q4_K
 projections and the expert routes are grouped over the chunk, so each expert
 matrix is decoded once per chunk (`cuda/gemma_vq_prefill.cuh`). Attention
@@ -294,6 +309,25 @@ lane (8K 2,433.5 against 2,629.2) and is what lets 128K fit beside the same
 expert pool. Decode tracks draft acceptance, so 32K (68.4) reads below 64K
 (73.9) on its continuation.
 
+### Captured decode step
+
+The [2K–128K capture record](../benchmarks/gemma4-hvq-4070-graph-2026-12-03/README.md)
+runs the lane above twice on the same day, three passes per arm, alternating:
+capture against `DS4_GEMMA4_NO_GRAPH=1`, at the 4,700 MiB pool the capture
+needs. Decode improves at every frontier, by 1.0 percent at 128K and 2.1
+percent at 4K, median **+1.6 percent**; the median of the three run means is
+84.08 against 82.45 tok/s. Prefill is flat (median +0.1 percent), as it must
+be: the capture covers the one-row step and the verify round, not the chunked
+prefill. Each request logs 1–2 one-row captures and 48–65 replayed verify
+steps, and the 8K capture itself costs 5.8 ms of host time per bucket.
+
+![Gemma-4 26B A4B hVQ captured decode step against direct dispatch](../../speed-bench/rtx4070_super_gemma4_hvq_graph_e6e33c1d_ts.svg)
+
+At the release script's 4,096 MiB pool the capture does not engage, so a
+deployment at that placement reads the direct column; reaching it there is the
+next change. No GB10 run of this chain exists, and the ARM host's larger
+launch cost should raise the captured share: measure it, do not extrapolate.
+
 ### DGX Spark / GB10
 
 The resident full-prompt record is the
@@ -479,6 +513,8 @@ Values and opt-ins:
 | `DS4_GEMMA4_HVQ_STATS=DIR` | write the hVQ calibration capture (`x`, `a`, `routes`) under DIR; off by default |
 | `DS4_GEMMA4_HVQ_STATS_LAYERS=0,1,2` | capture those layers; unset means all |
 | `DS4_GEMMA4_DRAFTER_DEVICE=0` | keep the drafter on its host map; the default copies its 0.58 GiB part to device memory at MTP create, measured on the 4070 SUPER, not yet on GB10 |
+| `DS4_GEMMA4_NO_GRAPH=1` | walk every decode step by direct dispatch instead of replaying the captured one |
+| `DS4_GEMMA4_GRAPH_TRACE=1`, `DS4_GEMMA4_GRAPH_NODE_DUMP=PREFIX` | name the layer that voided a capture; write one line per recorded node to `PREFIX.<n>.txt` |
 
 Set diagnostic switches before starting a fresh process.
 

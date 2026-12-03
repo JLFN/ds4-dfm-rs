@@ -8,6 +8,18 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- Gemma-4 26B A4B hVQ captures its decode step. After one direct step warms
+  the persistent MoE tables, the one-row decode step and the drafter's
+  2–8-row verify round replay as one CUDA graph launch each, keyed on a
+  1,024-position bucket and the row width, in the family's own
+  `ds4_gemma4_capture.inc` and `cuda/gemma4_graph.cuh`; `ds4_cuda.cu` is
+  untouched. On an RTX 4070 SUPER at 2K–128K with a 4,700 MiB expert pool,
+  three passes per arm, decode improves at every frontier from +1.0 to +2.1
+  percent (median +1.6) with prefill unchanged, and greedy tokens and
+  frontier logits stay byte-identical to `DS4_GEMMA4_NO_GRAPH=1`. Capture
+  needs the whole expert set resident, so it does not engage at the release
+  script's 4,096 MiB pool. [Family guide](docs/models/gemma4-vq.md) ·
+  [campaign](docs/evidence/campaigns/2026-12/gemma4-capture-2026-12-03.md).
 - ERNIE 5.5 Flash Preview hVQ retrieved the same code from 1,048,512
   uncached tokens at 566.6 prefill tok/s on one GB10, up from 284.9.
   With 262,144 story tokens resident, cache-sized sparse score tiles

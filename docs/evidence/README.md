@@ -7,6 +7,10 @@ and [model contracts](../models/README.md) for the artifact and serving defaults
 
 ## Campaigns
 
+### 2026-12
+
+- 2026-12-03 · [Gemma-4 26B A4B hVQ: a captured decode step](campaigns/2026-12/gemma4-capture-2026-12-03.md) · [benchmark record](../benchmarks/gemma4-hvq-4070-graph-2026-12-03/README.md)
+
 ### 2026-11
 
 - 2026-11-30 · [ERNIE 5.5 Flash Preview hVQ on GB10 at long context](campaigns/2026-11/ernie55-optimization-2026-11-30-r2.md) · [ERNIE 5.5 Flash Preview hVQ on GB10](campaigns/2026-11/ernie55-optimization-2026-11-30.md)

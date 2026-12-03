@@ -1,0 +1,66 @@
+Gemma-4 26B A4B hVQ captured decode step, 2026-12-03
+Source: this branch (gemma4-hvq-rust) at 23673240, the tree the capture
+landed in; ds4-bench SHA256
+e6e33c1d822b6feabfcca7e1f8ea4525c2adb4cd8f04cfd6686699c875a7deff.
+Build: make cuda CUDA_ARCH=sm_89, CUDA 13.3.73, driver 610.43.03, x86_64.
+Artifact: the hVQ release (recipe gemma-4-26b-a4b-hvq, format 1), three
+parts identified by hash:
+  trunk 5,730,270,592 bytes sha256 5249442a70491fab66ae8d092777ccb40916a612c5d99858f44766fc4c2d77ee
+  embedding 1,476,395,648 bytes sha256 57154d1991fca3d97a04a05bd169bade340387f10d98e6410e87d9e44ef7ada0
+  mtp 621,995,136 bytes sha256 2a06ea6d9324a0744953f10691c5cfb552a0b7f92890ca436a085b2c8ddd42a6
+Corpus speed-bench/promessi_sposi.txt SHA256
+f53e0d80cb2d4492d24ebd63c7000c397b16ae70f9bf09b3763e5d8323ec209f.
+Host: one NVIDIA GeForce RTX 4070 SUPER, 12,282 MiB; SM clocks unpinned and
+sampled during the sweep at 2,750-2,790 MHz, 52-60 degrees C, 178-186 W.
+Protocol: full prompt per request, one fresh ds4-bench process per frontier,
+128 forced greedy tokens, MTP draft 2 from device, DS4_GEMMA4_FULL_KV=fp8,
+DS4_GEMMA4_PREFILL_CHUNK=1024, DS4_GEMMA4_Q8_DOWN_TOK=32,
+DS4_GEMMA4_DRAFTER_DEVICE=1, no --ssd-streaming.
+The pool is DS4_GEMMA4_MOE_CACHE_MIB=4700, not the release script's 4,096:
+at 4,096 the pool holds 3,529 of 3,840 expert records, one layer never binds
+its persistent table, and no step is capturable. 4,700 holds 3,840 and logs
+"admitted 3840 records up front".
+Arms: capture is the default path; the direct arm sets
+DS4_GEMMA4_NO_GRAPH=1. Both arms ran the same protocol on the same day, three
+complete passes in an alternating order (capture, direct, x3), so drift hits
+both.
+Disclosure: capture pass 3 at 4K and 8K failed to start because I launched an
+unrelated ds4-bench while the sweep held the device ("another ds4 process is
+already running"). Those two rows were re-run immediately after the sweep, on
+the same devices and settings, and read 2,735.72/84.33 and 2,839.19/111.51 --
+inside the spread of passes 1 and 2 at the same frontiers (2,731.25/83.80,
+2,730.83/84.10 and 2,838.84/110.98, 2,845.53/111.10). Every other row is from
+the alternating sweep. No row of either arm is lost or reordered.
+Run means, prefill/decode, capture against direct:
+  2048:   2,492.23/102.64  vs 2,475.66/101.18  (+0.7% / +1.4%)
+  4096:   2,731.25/ 84.10  vs 2,739.79/ 82.40  (-0.3% / +2.1%)
+  8192:   2,839.19/111.10  vs 2,837.24/109.17  (+0.1% / +1.8%)
+  16384:  2,818.54/ 93.63  vs 2,817.11/ 92.04  (+0.1% / +1.7%)
+  32768:  2,593.31/ 71.62  vs 2,592.62/ 70.47  (+0.0% / +1.6%)
+  65536:  2,219.54/ 75.16  vs 2,218.08/ 74.31  (+0.1% / +1.1%)
+  131072: 1,715.51/ 62.89  vs 1,715.19/ 62.26  (+0.0% / +1.0%)
+Median change across frontiers: prefill +0.1%, decode +1.6%.
+Median of the three run means: capture 2,593.58 prefill / 84.08 decode;
+direct 2,592.98 / 82.45.
+Verdict: adopted on decode. The gain is present at every frontier and never
+reverses, which is stronger than the arm-to-arm spread in either arm (the
+three capture passes differ by at most 0.5% at a frontier). Prefill is
+expected to be flat: the capture covers one-row decode and the verify round,
+not the chunked prefill. Capture engagement was checked per log: every
+capture-arm frontier replays verify steps (48-65 per request, 1-2 decode
+steps, one or two captures, 5.8 ms of host capture time at 8K).
+The decision, its risks and its rollback are in the campaign report: the gain
+is 1.0-2.1% on a consumer card with a larger pool than the release ships, so
+the default stays behind the larger pool until the capture is reachable at
+4,096 MiB; DS4_GEMMA4_NO_GRAPH=1 is the mechanical rollback.
+Correctness receipts for this chain are in the family page and the campaign
+report: greedy token streams and frontier logits byte-identical to
+DS4_GEMMA4_NO_GRAPH=1 at 2K and across a bucket boundary, compute-sanitizer
+memcheck clean on ds4 --serving-check at both verify widths, and the MTP
+lossless gate matching the direct arm.
+Limits: one serial text workload on a 12 GiB consumer card, one prompt, one
+day. The 4,700 MiB pool is part of the result: at the release's 4,096 MiB
+placement capture does not engage and decode reads the direct column. No GB10
+run exists for this chain, so nothing here is GB10 adoption evidence.
+Chart: speed-bench/rtx4070_super_gemma4_hvq_graph_e6e33c1d_ts.svg (three
+panels: prefill, decode, per-frontier change; direct is the dashed grey base).
