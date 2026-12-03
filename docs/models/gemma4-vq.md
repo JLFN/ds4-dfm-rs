@@ -95,6 +95,29 @@ placement is affordable at the longest frontier measured.
 `DS4_GEMMA4_NO_GRAPH=1` restores direct dispatch; a voided or failed capture
 falls back to it for the rest of the request, never running a partial graph.
 
+**Drafter step capture.** Each of the round's 2–8 one-row drafter forwards is
+also a graph, keyed on its draft index and the position bucket
+(`ds4_gemma4_capture.inc`, gemma4_capture_draft_step; the shape follows
+`ds4_ds41_draft.inc`, which replays its whole block from one recorded round).
+Three details are load-bearing and each was measured by its absence:
+
+- The round's token reaches the graph through a recorded zero-copy upload
+  node from a pinned slot, one slot per draft index. A blocking copy cannot be
+  recorded, and a single shared slot made step 1 replay step 0's token.
+- The drafter reads positions from its own `r->positions`, never the trunk's
+  `g->positions`. The trunk's tensor holds this round's position only on some
+  forward paths, so reading it drafted round 0 at the previous bucket (2,048
+  requested, 1,024 read) and halved acceptance.
+- A step's graph is taken only after that step and bucket walked direct,
+  ds41's `gwarm` ladder, so the recording never bakes a lazy allocation the
+  first call left unbuilt.
+
+The grid is sized from the bucket ceiling, and each replayed row derives its
+own key range from the device-read position: the drafter stops one row short
+of its own query (`G4_KEYS_BEFORE_SELF`), a constant, because the round's
+`start` cannot be baked into a graph. `DS4_GEMMA4_NO_GRAPH=1` covers the
+drafter too.
+
 **Prefill (512-row chunks; `--native-chunk` up to 8,192).** The Q4_K
 projections and the expert routes are grouped over the chunk, so each expert
 matrix is decoded once per chunk (`cuda/gemma_vq_prefill.cuh`). Attention
@@ -175,7 +198,9 @@ The check runs 11 declared items at `-c 8192` with
 disk, snapshot, banks warm/fork/partial/disk/width and MTP lossless (streams
 equal, max accepted 3, max_abs 1.188). On a 12 GiB card the same check
 passes six and fails the five bank items on free memory at `max_seq=2`, which
-is the card's placement limit, not a capability gap.
+is the card's placement limit, not a capability gap. Without the expert pool
+the check passes all eleven (`works 11, FAIL 0`) because the banks have the
+room, and decode is slower: the pool is what buys speed on this card.
 
 The sampled row of the MTP gate is a short-prefix check. At a 7,168-token
 prompt the greedy stream still matches exactly, but the temperature-0.8 draws
@@ -200,13 +225,35 @@ drafts stay the operator's choice):
 ./ds4-server --cuda -m gemma-4-26b-a4b-vq-gguf --native-chunk 2048 --kv-disk-dir /var/lib/ds4/kv --mtp gemma-4-26b-a4b-vq-gguf/gemma4-vq8-mtp-Q4_K.gguf --mtp-mode on --mtp-draft 2
 ```
 
-A 12 GiB card at 128K: E4M3 full-layer rows, a 5,856 MiB expert pool
-(3,130 of the 3,840 expert records) and the shared session headroom off;
-the family keeps its own 384 MiB floor:
+A 12 GiB card at 128K with MTP: E4M3 full-layer rows, the expert pool at or
+above 4,457 MiB and the shared session headroom off. Measured slot counts are
+4,457 MiB 3,840/3,840, 4,096 MiB 3,529/3,840 and 5,856 MiB 3,840/3,840, so any
+pool of 4,457 MiB or more admits the whole expert set; below it one layer
+never binds and the captured step disengages.
+
+Three settings are load-bearing on this card, and each fails silently or with
+an unrelated-looking error when missing:
+
+- `--mem-floor-gb 1`. The 4 GiB default reserve quotes the mix at 14.06 GiB
+  against 12.23 GiB available, so the plan is refused before load
+  (`quote_overflow`).
+- `DS4_SERVER_CONTINUOUS=0`. MTP for this family runs on the serial lane; the
+  bank lane rejects it as `mtp_lane` ("MTP runs only on the serial lane"). The
+  serial lane means `max_seqs` 1.
+- `DS4_GEMMA4_PREFILL_CHUNK=512`. At 1,024 the 128K session needs 2.11 GiB plus
+  the 384 MiB family margin; when free memory is under that the forward fails
+  with "session does not fit". At 512 the same 128K session serves.
 
 ```bash
-DS4_GEMMA4_FULL_KV=fp8 DS4_GEMMA4_MOE_CACHE_MIB=5856 DS4_SESSION_GRAPH_HEADROOM_MB=0 ./ds4-server --cuda -m gemma-4-26b-a4b-vq-gguf -c 131072
+env DS4_SERVER_CONTINUOUS=0 DS4_GEMMA4_FULL_KV=fp8 DS4_GEMMA4_MOE_CACHE_MIB=4457 \
+    DS4_GEMMA4_PREFILL_CHUNK=512 DS4_SESSION_GRAPH_HEADROOM_MB=0 \
+  ./ds4-server --cuda -m gemma-4-26b-a4b-vq-gguf -c 131072 --mem-floor-gb 1 \
+    --mtp gemma-4-26b-a4b-vq-gguf/gemma4-vq8-mtp-Q4_K.gguf \
+    --mtp-mode on --mtp-draft 2
 ```
+
+A 118,271-token prompt on that command completed in 79 seconds wall for
+prefill plus 48 greedy tokens.
 
 Device-resident at 64K, the faster decode where the card has the room:
 

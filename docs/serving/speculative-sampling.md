@@ -168,3 +168,11 @@ Each A/B ran the same server twice, with its drafter and with `--mtp-mode
 off` on the same lane. `--mtp-mode on` removes `DS4_MTP_SPEC_DISABLE` from
 the environment, so an off run drops the drafting flags instead; MiMo's off
 plan picks the bank lane unless `DS4_SERVER_CONTINUOUS=0` keeps it serial.
+
+The reverse mistake is silent: setting `DS4_MTP_SPEC_DISABLE=1` beside
+`--mtp-draft 2` leaves the drafting flags on and the switch wins, so both
+arms of that A/B time ordinary decode. Measured on the Gemma-4 hVQ artifact at
+2K, 128 greedy tokens: no drafting 65.41 and 65.43, drafting flags with the
+switch set 65.48, `--mtp-draft 2` alone about 101, and 113.35 at 8K against
+63.94 without. An off arm is the flags removed (`--mtp-mode off`), never the
+switch set beside them.

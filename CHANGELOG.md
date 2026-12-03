@@ -21,6 +21,19 @@ for exact provenance. Historical entries retain their original scope.
   script's 4,096 MiB pool; the open now names the MiB that would admit it.
   [Family guide](docs/models/gemma4-vq.md) ·
   [campaign](docs/evidence/campaigns/2026-12/gemma4-capture-2026-12-03.md).
+- Gemma-4 26B A4B hVQ captures its drafter step too. Each of the round's
+  one-row drafter forwards replays from a graph keyed on its draft index and
+  position bucket, with the round's token staged through a recorded zero-copy
+  upload from a per-step pinned slot and a direct warm step before a shape is
+  taken. Decode rises to 113.35 tok/s at 8K from 63.94 without drafting, and
+  96.15 at 4K from 84.17 on the tree before this change; tokens and frontier
+  logits stay identical to `DS4_GEMMA4_NO_GRAPH=1`. The drafter reads its own
+  position tensor, not the trunk's: the trunk's holds the round's position only
+  on some forward paths, and reading it drafted from the previous bucket.
+  Serving a 128K prompt with MTP on a 12 GiB card needs
+  `--mem-floor-gb 1`, `DS4_SERVER_CONTINUOUS=0` and
+  `DS4_GEMMA4_PREFILL_CHUNK=512`; a 118,271-token prompt completes in 79
+  seconds there. [Family guide](docs/models/gemma4-vq.md).
 - ERNIE 5.5 Flash Preview hVQ retrieved the same code from 1,048,512
   uncached tokens at 566.6 prefill tok/s on one GB10, up from 284.9.
   With 262,144 story tokens resident, cache-sized sparse score tiles
