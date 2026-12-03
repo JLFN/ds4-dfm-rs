@@ -1,0 +1,37 @@
+Gemma-4 26B A4B hVQ lazy-logits decode, 2026-12-03
+Source: this branch (gemma4-hvq-rust) with the lazy frontier logits change,
+uncommitted at ca18420d; ds4-bench SHA256
+f7c6560602829b5bea122a265e0508eb46a7f4fc670dcd4d791b848979868df5.
+Build: make cuda CUDA_ARCH=sm_89, CUDA 13.3.73, driver 610.43.03, x86_64.
+Artifact: the hVQ release (recipe gemma-4-26b-a4b-hvq, format 1), three
+parts identified by hash, so no local path is needed:
+  trunk 5,730,270,592 bytes sha256 5249442a70491fab66ae8d092777ccb40916a612c5d99858f44766fc4c2d77ee
+  embedding 1,476,395,648 bytes sha256 57154d1991fca3d97a04a05bd169bade340387f10d98e6410e87d9e44ef7ada0
+  mtp 621,995,136 bytes sha256 2a06ea6d9324a0744953f10691c5cfb552a0b7f92890ca436a085b2c8ddd42a6
+Corpus speed-bench/promessi_sposi.txt.
+Host: one NVIDIA GeForce RTX 4070 SUPER, 12,282 MiB; SM clocks unpinned
+(210 MHz idle when the receipt was taken).
+Protocol: identical to rtx4070_super_gemma4_hvq_fp8_e583f87f (2026-11-29) --
+full prompt per request, one fresh ds4-bench process per frontier, 128 forced
+greedy tokens, MTP draft 2 from device, DS4_GEMMA4_FULL_KV=fp8,
+DS4_GEMMA4_MOE_CACHE_MIB=4096, DS4_GEMMA4_PREFILL_CHUNK=1024,
+DS4_GEMMA4_Q8_DOWN_TOK=32, DS4_GEMMA4_DRAFTER_DEVICE=1, no --ssd-streaming.
+Three complete passes; every request returned 128 tokens and zero cached
+prompt tokens.
+Frontier medians, prefill/decode, this build against e583f87f:
+  2048:   1707.1/96.19   vs 1715.1/94.97   (-0.5% / +1.3%)
+  4096:   2144.7/90.35   vs 2138.2/90.20   (+0.3% / +0.2%)
+  8192:   2449.0/106.38  vs 2433.5/107.89  (+0.6% / -1.4%)
+  16384:  2578.8/86.44   vs 2580.2/87.37   (-0.1% / -1.1%)
+  32768:  2460.3/67.68   vs 2461.5/68.44   (-0.0% / -1.1%)
+  65536:  2141.6/72.69   vs 2138.7/73.85   (+0.1% / -1.6%)
+  131072: 1663.3/57.87   vs 1668.3/58.17   (-0.3% / -0.5%)
+Median change across frontiers: prefill -0.1%, decode -1.1%.
+Verdict: no improvement. The change removes a 1 MiB D2H per decode step, but
+those copies were already overlapped with kernel work (nsys: GPU busy 86.7%
+of the wall, host API 99.3% overlapped). Its purpose is to remove the
+per-token synchronisation a captured decode graph cannot contain, not to win
+tok/s on its own. The decode delta sits inside the arm-to-arm spread of the
+published record itself (e583f87f passes 1-3 differ by up to 4% per frontier).
+Chart: speed-bench/rtx4070_fp8_128k_lazy_logits.svg (three panels: prefill,
+decode, per-frontier change).
