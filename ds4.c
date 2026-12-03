@@ -75499,6 +75499,29 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
                 fprintf(stderr, "ds4: Gemma-4 expert cache admitted %d records "
                     "up front (%u slots never used)\n", admitted,
                     e->gemma4_stream->free_slots);
+            } else if (e->gemma4_stream->free_slots) {
+                /* Not an error: this pool keeps the lazy fill it was measured
+                 * with. It does cost the decode capture, which needs every
+                 * layer's persistent table bound, and that needs every route
+                 * resident (ds4_gemma4_capture.inc gemma4_capture_ready).
+                 * Name the lever instead of leaving a silent slowdown: the
+                 * whole set is 30 layers x 128 experts x the pool's own slot
+                 * size, so the MiB that would hold it follows from the slots
+                 * this run already allocated. */
+                const uint64_t slots = (uint64_t)G4_LAYERS * G4_EXPERTS;
+                const uint64_t per = e->gemma4_stream->count ?
+                    e->gemma4_stream->bytes / e->gemma4_stream->count : 0u;
+                /* Round up: the allocator floors bytes/per, so a MiB count
+                 * that is short by a fraction admits one record too few and
+                 * still refuses the capture (measured: 4,456 MiB held 3,839
+                 * of 3,840). */
+                const uint64_t need_mib = per && slots > e->gemma4_stream->count ?
+                    (slots * per + (1u << 20) - 1u) >> 20 : 0u;
+                fprintf(stderr, "ds4: Gemma-4 expert cache holds %u/%llu records, so the "
+                    "decode step walks direct dispatch; DS4_GEMMA4_MOE_CACHE_MIB=%llu or "
+                    "more admits the whole set and enables the captured step\n",
+                    e->gemma4_stream->count, (unsigned long long)slots,
+                    (unsigned long long)need_mib);
             }
         }
         if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_BEAM_VQ &&
