@@ -1071,7 +1071,8 @@ static bool gemma4_layer(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
         if ((rows == 1u || (rows <= (uint32_t)G4_HEAD_ROWS && !gemma4_exact_prefill())) &&
             kv == 2u && dim == 512u && g4_attn_split() && g4_attn_split_mma()) {
             G4_STEP(ds4_gpu_g4_attn_split_fp8(g->attn, g->q, g->fkcache[il],
-                g->positions, rows, first, G4_HEADS, kv, dim, 0u, ring, 0u, row_bytes),
+                g->positions, rows, first, G4_HEADS, kv, dim, 0u, ring, 0u, row_bytes,
+                G4_POS_DEVICE),
                 "attention");
         } else if (rows >= 16u && kv == 2u && dim == 512u && g4_attn_mma()) {
             G4_STEP(ds4_gpu_g4_attn_mma_fp8(g->attn, g->q, g->fkcache[il],
@@ -1119,7 +1120,7 @@ static bool gemma4_layer(ds4_gemma4_graph *g, ds4_model *m, ds4_weights *w,
             g4_attn_split()) {
             G4_STEP(ds4_gpu_g4_attn_split(g->attn, g->q, g->kcache[il], g->vcache[il],
                 g->positions, rows, first, G4_HEADS, kv, dim, full ? 0u : G4_WINDOW,
-                ring, 0u), "attention");
+                ring, 0u, G4_POS_DEVICE), "attention");
         } else if (rows == 1u && g4_attn_fast()) {
             G4_STEP(ds4_gpu_g4_attn_fast(g->attn, g->q, g->kcache[il], g->vcache[il],
                 g->positions, rows, first, G4_HEADS, kv, dim, full ? 0u : G4_WINDOW,
