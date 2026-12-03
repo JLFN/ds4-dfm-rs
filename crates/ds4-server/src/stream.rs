@@ -69,11 +69,10 @@ fn qwen_tool_head(r: &StreamReq, raw: &[u8], flush: Flush) -> ToolHead {
 /// for thinking (after a tool result the template renders no empty one), so
 /// a Gemma text stream first checks whether its head is that opener.
 fn gemma4_thought_head(raw: &[u8], flush: Flush) -> ToolHead {
-    let marker = crate::tools::gemma4::THOUGHT_OPEN.as_bytes();
     if crate::tools::gemma4::thought_open_len(raw) > 0 {
         return ToolHead::Present;
     }
-    if flush == Flush::More && marker.starts_with(raw) {
+    if flush == Flush::More && crate::tools::gemma4::thought_open_pending(raw) {
         return ToolHead::Wait;
     }
     ToolHead::Absent
@@ -1125,22 +1124,26 @@ pub fn openai_sse_stream_update(
     if st.mode == OpenaiMode::Thinking {
         if !st.checked_think_prefix {
             let open = think_start(r.chat_format).as_bytes();
-            if raw.len() < open.len() && raw == &open[..raw.len()] && !final_ {
-                return true;
-            }
-            // Gemma's opener carries its own separator, which may be a space
-            // rather than the template's newline; skip what was actually sent.
-            let sent = if r.chat_format == ChatFormat::Gemma4 {
-                crate::tools::gemma4::thought_open_len(raw)
+            // Gemma's opener carries its own leading and trailing whitespace,
+            // so wait until enough bytes exist to tell, then skip what was sent.
+            if r.chat_format == ChatFormat::Gemma4 {
+                if !final_ && crate::tools::gemma4::thought_open_pending(raw) {
+                    return true;
+                }
+                let sent = crate::tools::gemma4::thought_open_len(raw);
+                if sent > 0 {
+                    st.emit_pos = sent;
+                }
+                st.checked_think_prefix = true;
             } else {
-                0
-            };
-            if sent > 0 {
-                st.emit_pos = sent;
-            } else if raw.len() >= open.len() && raw.starts_with(open) {
-                st.emit_pos = open.len();
+                if raw.len() < open.len() && raw == &open[..raw.len()] && !final_ {
+                    return true;
+                }
+                if raw.len() >= open.len() && raw.starts_with(open) {
+                    st.emit_pos = open.len();
+                }
+                st.checked_think_prefix = true;
             }
-            st.checked_think_prefix = true;
         }
         let close_s = think_end(r.chat_format);
         let close = find_substr(raw, st.emit_pos, close_s.as_bytes());

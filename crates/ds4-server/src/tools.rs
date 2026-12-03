@@ -2042,6 +2042,10 @@ fn split_reasoning_response(
                 rest[..i].to_vec(),
             );
         }
+        // An opener with no close is unterminated reasoning, not an answer.
+        // Gemma's template writes the close as part of the reply, so the traced
+        // turns that looped spent thousands of bytes of planning inside a
+        // channel that never closed; keeping that as content published it.
         return (Vec::new(), rest.to_vec());
     }
     let end = think_end(format).as_bytes();
@@ -2628,7 +2632,21 @@ impl SemAccum {
                     self.think_tail.remove(0);
                 }
                 self.think_tail.push(byte);
-                if self.think_tail.ends_with(start) {
+                // Gemma's opener can sit behind a leading newline or space, so
+                // the tracked tail is trimmed before the marker is tested; the
+                // exact-bytes test missed it and the turn was not treated as
+                // thinking, which kept the planning in the answer.
+                let opens = if self.chat_format == ChatFormat::Gemma4 {
+                    let at = self
+                        .think_tail
+                        .iter()
+                        .position(|b| !b.is_ascii_whitespace())
+                        .unwrap_or(self.think_tail.len());
+                    self.think_tail[at..].ends_with(start)
+                } else {
+                    self.think_tail.ends_with(start)
+                };
+                if opens {
                     self.thinking_inside = true;
                 } else if self.think_tail.ends_with(end) {
                     self.thinking_inside = false;

@@ -100,17 +100,29 @@ fn strip_stray(s: &str) -> String {
 }
 
 /// Bytes of a leading thought opener, or 0 when the text opens none. The
-/// artifact's template writes `<|channel>thought\n`, but a sampled emission
-/// sometimes carries a space or no separator before the reasoning. The channel
-/// token itself is unambiguous, so the opener is accepted with any following
-/// whitespace; requiring the exact newline leaked the whole reasoning block
-/// into the answer.
+/// artifact's template writes `<|channel>thought\n`, but with thinking enabled
+/// it does not pre-fill the opener, so the model writes it and every traced
+/// generation began with "\n<|channel>thought " instead. Requiring the exact
+/// bytes leaked the whole reasoning block into the answer.
 pub(crate) fn thought_open_len(text: &[u8]) -> usize {
     const CHANNEL: &[u8] = b"<|channel>thought";
-    if !text.starts_with(CHANNEL) {
+    let mut n = skip_ws(text, 0);
+    if !text[n..].starts_with(CHANNEL) {
         return 0;
     }
-    let mut n = CHANNEL.len();
+    skip_ws(text, n + CHANNEL.len())
+}
+
+/// Whether the bytes so far can still become an opener: a stream must wait
+/// rather than decide, because the opener may sit behind leading whitespace.
+pub(crate) fn thought_open_pending(text: &[u8]) -> bool {
+    const CHANNEL: &[u8] = b"<|channel>thought";
+    let n = skip_ws(text, 0);
+    let rest = &text[n..];
+    rest.len() < CHANNEL.len() && CHANNEL.starts_with(rest)
+}
+
+fn skip_ws(text: &[u8], mut n: usize) -> usize {
     while matches!(
         text.get(n),
         Some(b' ') | Some(b'\n') | Some(b'\r') | Some(b'\t')
