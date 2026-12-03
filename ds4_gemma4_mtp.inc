@@ -396,14 +396,14 @@ static bool gemma4_mtp_verify(ds4_gemma4_mtp_runtime *r, ds4_model *m, ds4_weigh
     if (dev_tokens) {
         if (!ds4_gpu_tensor_copy(g->tokens, 0, r->tokens, 0,
                 (uint64_t)n * sizeof(int32_t)) ||
-            !gemma4_forward(g, m, w, NULL, n, pos, false)) {
+            !gemma4_forward(g, m, w, NULL, n, pos, false, pos)) {
             fprintf(stderr, "ds4: Gemma-4 drafter verify forward failed\n");
             return false;
         }
     } else {
         uint32_t ids[G4_MTP_DRAFTS + 1];
         for (uint32_t i = 0; i < n; i++) { ids[i] = (uint32_t)tokens[i]; }
-        if (!gemma4_forward(g, m, w, ids, n, pos, false)) {
+        if (!gemma4_forward(g, m, w, ids, n, pos, false, pos)) {
             fprintf(stderr, "ds4: Gemma-4 drafter verify forward failed\n");
             return false;
         }
