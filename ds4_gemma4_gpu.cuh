@@ -819,11 +819,26 @@ static float *g4_split_scratch(uint64_t partial_count, uint64_t stats_count) {
     if (need <= g4_split_scratch_floats) {
         return g4_split_scratch_buf;
     }
-    if (ds4_capture_active() || g4_split_scratch_pinned) {
+    if (ds4_capture_active()) {
+        /* Inside a capture the addresses are already baked, so a grow cannot
+         * happen; the caller must have reserved the geometry first. */
         fprintf(stderr, "ds4: [gemma4-graph] split scratch too small inside a capture "
             "(%llu > %llu floats)\n", (unsigned long long)need,
             (unsigned long long)g4_split_scratch_floats);
         return nullptr;
+    }
+    /* A pin whose geometry is too small only mattered to the capture that
+     * baked it, and that capture is gone by now (its graph is re-captured
+     * against the new generation). Refusing here instead would leave every
+     * later forward failing on a stale pin: measured when a 128K session
+     * failed to fit after the drafter had pinned one row, every subsequent
+     * request died with "too small inside a capture" (3,421,184 against
+     * 1,118,464 floats). Drop the pin and grow. */
+    if (g4_split_scratch_pinned) {
+        fprintf(stderr, "ds4: [gemma4-graph] split scratch regrown past a stale pin "
+            "(%llu > %llu floats)\n", (unsigned long long)need,
+            (unsigned long long)g4_split_scratch_floats);
+        g4_split_scratch_pinned = 0;
     }
     if (g4_split_scratch_buf) {
         cudaFree(g4_split_scratch_buf);
