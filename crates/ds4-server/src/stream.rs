@@ -453,6 +453,58 @@ pub struct ReqTimings {
 }
 
 impl ReqTimings {
+    /// One stderr line per finished turn, for the operator: what the request
+    /// cost and why it stopped. Capture lines say what a graph recorded; this
+    /// says what the turn did, which is the question a failed agent turn asks.
+    /// Off unless `DS4_SERVER_REQ_LOG=1`, so the default stream stays quiet.
+    /// A turn that spent its whole budget inside the thought channel shows it
+    /// here as reasoning_tokens near max_tokens with an empty visible text,
+    /// which no capture line can reveal.
+    pub fn log_line(self, finish: &str, reasoning_tokens: i32, visible_bytes: usize) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("DS4_SERVER_REQ_LOG").as_deref() == Some(
+            std::ffi::OsStr::new("1"),
+        )) {
+            return;
+        }
+        if !self.valid {
+            eprintln!(
+                "ds4: [req] finish={finish} reason_tok={reasoning_tokens} visible_bytes={visible_bytes} (no timings)"
+            );
+            return;
+        }
+        let prefill_tok_s = if self.prefill_tokens > 0 && self.prefill_ms > 0.0 {
+            self.prefill_tokens as f64 / (self.prefill_ms / 1e3)
+        } else {
+            0.0
+        };
+        let decode_tok_s = if self.decode_tokens > 1 && self.decode_ms > 0.0 {
+            (self.decode_tokens - 1) as f64 / (self.decode_ms / 1e3)
+        } else {
+            0.0
+        };
+        eprintln!(
+            "ds4: [req] finish={finish} ttft={:.0}ms prefill={}tok/{:.0}ms({:.0}/s cached={}) \
+decode={}tok/{:.0}ms({:.0}/s) steps={} tok_per_step={:.2} reason_tok={} visible_bytes={}",
+            self.ttft_ms,
+            self.prefill_tokens,
+            self.prefill_ms,
+            prefill_tok_s,
+            self.prefill_cached,
+            self.decode_tokens,
+            self.decode_ms,
+            decode_tok_s,
+            self.decode_steps,
+            if self.decode_steps > 0 {
+                self.decode_tokens as f64 / self.decode_steps as f64
+            } else {
+                0.0
+            },
+            reasoning_tokens,
+            visible_bytes,
+        );
+    }
+
     pub fn json_suffix(self) -> String {
         if !self.valid {
             return String::new();

@@ -269,7 +269,12 @@ static int gemma4_capture_begin(ds4_gemma4_capture *cap, ds4_gemma4_graph *g,
     cap->gen[rows] = ds4_gpu_g4_split_scratch_generation();
     cap->captures++;
     cap->t_capture += (double)clock() / (double)CLOCKS_PER_SEC - t0;
-    fprintf(stderr, "ds4: [gemma4-graph] %u-row step captured: bucket [%u, %u]\n", rows, lo, hi);
+    /* Per-capture chatter belongs behind DS4_GEMMA4_GRAPH_LOG: at 128K the
+     * position buckets make this one line per few steps, and it buries the
+     * per-turn summary. The teardown line still reports the totals. */
+    if (getenv("DS4_GEMMA4_GRAPH_LOG")) {
+        fprintf(stderr, "ds4: [gemma4-graph] %u-row step captured: bucket [%u, %u]\n", rows, lo, hi);
+    }
     return 1;
 }
 
@@ -557,8 +562,10 @@ static int gemma4_capture_draft_begin(ds4_gemma4_mtp_runtime *r,
     r->draft_hi[step] = hi;
     r->draft_gen[step] = ds4_gpu_g4_split_scratch_generation();
     r->draft_captures++;
-    fprintf(stderr, "ds4: [gemma4-graph] drafter step %u captured: bucket [%u, %u] (%.1f ms)\n",
-        step, lo, hi, ((double)clock() / (double)CLOCKS_PER_SEC - t0) * 1e3);
+    if (getenv("DS4_GEMMA4_GRAPH_LOG")) {
+        fprintf(stderr, "ds4: [gemma4-graph] drafter step %u captured: bucket [%u, %u] (%.1f ms)\n",
+            step, lo, hi, ((double)clock() / (double)CLOCKS_PER_SEC - t0) * 1e3);
+    }
     return 1;
 }
 

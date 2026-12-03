@@ -578,6 +578,10 @@ impl ContStepper {
         {
             self.finish = "error";
         }
+        {
+            let (reason_tok, visible_bytes) = self.turn_shape();
+            self.req.timings.log_line(self.finish, reason_tok, visible_bytes);
+        }
         #[cfg(feature = "native")]
         if self.finish != "error" && self.finish != "length" && !parsed_gen.calls.is_empty() {
             self.chat_history = self
@@ -4035,6 +4039,13 @@ mod native {
 impl ContStepper {
     pub fn completion(&self) -> i32 {
         self.acc.completion
+    }
+
+    /// Reasoning tokens and visible bytes for the per-turn log line. A turn
+    /// that spent its budget inside the thought channel reads as a high
+    /// reasoning count with a near-zero visible length.
+    pub fn turn_shape(&self) -> (i32, usize) {
+        (self.acc.reasoning_tokens, self.acc.text.len())
     }
 
     /// Host stop-token verdict (family EOT / eos / role starts), the same

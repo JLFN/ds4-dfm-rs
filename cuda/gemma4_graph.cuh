@@ -235,7 +235,9 @@ extern "C" void *ds4_gpu_g4_graph_capture_end(void) {
         return NULL;
     }
 
-    fprintf(stderr, "ds4: [gemma4-graph] decode step captured: %zu nodes\n", n_nodes);
+    if (getenv("DS4_GEMMA4_GRAPH_LOG")) {
+        fprintf(stderr, "ds4: [gemma4-graph] decode step captured: %zu nodes\n", n_nodes);
+    }
     return (void *)exec;
 }
 

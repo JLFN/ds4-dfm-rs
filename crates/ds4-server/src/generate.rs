@@ -3090,6 +3090,7 @@ pub(crate) fn generate_terminal_prepared(
     if let Some(visible) = visible {
         engine.remember_thinking_visible_checkpoint(visible);
     }
+    req.timings.log_line(finish, acc.reasoning_tokens, acc.text.len());
     let matched_stop = acc.matched_stop.clone();
     let terminal = if req.stream {
         match req.api {

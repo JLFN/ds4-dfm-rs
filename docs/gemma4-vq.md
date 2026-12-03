@@ -464,6 +464,7 @@ path the gates compare against:
 | `DS4_GEMMA4_ROUTER_DOT`, `DS4_GEMMA4_ROUTER_PAR` | the shared router linear; the serial top-8 scan |
 | `DS4_GEMMA4_HEAD_GEMV`, `DS4_GEMMA4_Q8_BATCH`, `DS4_GEMMA4_FUSE_ROPE` | the shared head linear; the shared Q8_0 dispatcher; separate norm and RoPE kernels |
 | `DS4_GEMMA4_Q8_DOWN` | the shared dense-down Q8_0 entry instead of the 32-wide twin |
+| `DS4_GEMMA4_GRAPH_LOG` | unset (or `0`) hides the per-capture lines (`decode step captured`, `N-row step captured`, `drafter step N captured`); the teardown totals still print |
 
 Values and opt-ins:
 
@@ -488,6 +489,21 @@ Values and opt-ins:
 | `DS4_GEMMA4_DRAFTER_DEVICE=0` | keep the drafter on its host map; the default copies its 0.58 GiB part to device memory at MTP create, measured on the 4070 SUPER, not yet on GB10 |
 
 Set diagnostic switches before starting a fresh process.
+
+### Request log
+
+`DS4_SERVER_REQ_LOG=1` prints one line per finished turn. Unlike the capture
+lines, which report what a graph recorded, it reports what the turn did:
+
+    ds4: [req] finish=stop ttft=2403ms prefill=6603tok/2410ms(2740/s cached=0) \
+        decode=128tok/1150ms(111/s) steps=56 tok_per_step=2.29 reason_tok=0 visible_bytes=612
+
+`reason_tok` is the tokens spent inside the thought channel and
+`visible_bytes` is the answer text before tool parsing. A turn that spent its
+whole budget thinking shows a high `reason_tok`, a near-zero `visible_bytes`
+and `finish=length`, which is the signature of a reasoning spiral; no capture
+line reveals it. The family's own switch, `DS4_GEMMA4_GRAPH_LOG=1`, restores
+the per-capture lines when a capture itself is under investigation.
 
 ## Limits and next levers
 
