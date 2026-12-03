@@ -377,28 +377,33 @@ static bool gemma4_mtp_step(ds4_gemma4_mtp_runtime *r, const ds4_model *m,
          * so the query at `start` must stop one key short of its own slot;
          * G4_KEYS_BEFORE_SELF states that as a constant the device resolves,
          * because a captured step replays with `start` baked. The row's
-         * position is `g->positions`, written once per round, so the window is
-         * relative to the live query; `counts_at` only bounds the grid a
-         * capture cannot re-size. */
+         * position is `r->positions`, this round's start written once by the
+         * trial; `counts_at` only bounds the grid a capture cannot re-size.
+         *
+         * It must be the drafter's own tensor, not g->positions: whether the
+         * trunk's tensor holds this round's position depends on which forward
+         * path that round took (a captured verify stages it, a direct decode
+         * does not), and reading it made round 0 draft at the previous
+         * bucket's position (measured: gapos=2048 rpos=1024). */
         if (full && g->full_fp8) {
             /* The full layer stores combined E4M3 rows; the trunk decodes
              * them in the same split kernel at decode widths. */
             G4M_STEP(ds4_gpu_g4_attn_split_fp8(r->attn, r->q, gemma4_shared_fp8(g),
-                g->positions, 1u, counts_at, G4_MTP_HEADS, kv_heads, dim, 0u, ring,
+                r->positions, 1u, counts_at, G4_MTP_HEADS, kv_heads, dim, 0u, ring,
                 G4_KEYS_BEFORE_SELF, ds4_gemma4_full_kv_row(), G4_POS_DEVICE),
                 "shared attention (E4M3)");
         } else if (g4_attn_split()) {
             G4M_STEP(ds4_gpu_g4_attn_split(r->attn, r->q, gemma4_shared_k(g, full),
-                gemma4_shared_v(g, full), g->positions, 1u, counts_at, G4_MTP_HEADS,
+                gemma4_shared_v(g, full), r->positions, 1u, counts_at, G4_MTP_HEADS,
                 kv_heads, dim, full ? 0u : G4_WINDOW, ring, G4_KEYS_BEFORE_SELF,
                 G4_POS_DEVICE), "shared attention");
         } else if (g4_attn_fast()) {
             G4M_STEP(ds4_gpu_g4_attn_fast(r->attn, r->q, gemma4_shared_k(g, full),
-                gemma4_shared_v(g, full), g->positions, 1u, start, G4_MTP_HEADS, kv_heads,
+                gemma4_shared_v(g, full), r->positions, 1u, start, G4_MTP_HEADS, kv_heads,
                 dim, full ? 0u : G4_WINDOW, ring, G4_KEYS_BEFORE_SELF), "shared attention");
         } else {
             G4M_STEP(ds4_gpu_g4_attn(r->attn, r->q, gemma4_shared_k(g, full),
-                gemma4_shared_v(g, full), g->positions, 1u, start, G4_MTP_HEADS, kv_heads,
+                gemma4_shared_v(g, full), r->positions, 1u, start, G4_MTP_HEADS, kv_heads,
                 dim, full ? 0u : G4_WINDOW, ring, G4_KEYS_BEFORE_SELF), "shared attention");
         }
         G4M_STEP(gemma4_mtp_q4_one(r->gvq, r->o, ix->o, r->attn), "o projection");
