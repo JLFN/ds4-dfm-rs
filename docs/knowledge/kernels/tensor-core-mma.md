@@ -1,0 +1,41 @@
+# Tensor-core matrix multiply-accumulate
+
+## Applicability and state
+
+On GB10, map the tile to an available warp-level `mma.sync` instruction. Match codeword, activation and output layouts to the lane fragments. In Beam's 12-bit expert kernel, an eight-byte E4M3 codeword already has the layout of a B fragment for `m16n8k32` when computing tokens × weightsᵀ.
+
+## Prefill and decode
+
+Prefill supplies enough rows per expert to reuse weight tiles. Replay real route skew before choosing tile sizes. For one-row decode, compare a direct streaming dot. With six or eight query heads sharing one KV head, attention can occupy MMA rows across heads even at decode width one.
+
+## Validated and rejected techniques
+
+Beam R7 used producer warps, a three-stage ring and activations in the matching K order. On a real-route 2,048-row chunk, gate time fell from 6.01 to 3.96 ms and cold 8K prefill rose from 1,209.4 to 1,385.2 tok/s. In contrast, GLM's one-row expert MMA reached only 97 GB/s vs 212 for SIMT due to lane gathers and spills.
+
+Hy4's routed Q4_K/Q5_K kernel uses a parity barrier on SM80 and later.
+SM90 adds a suspend hint and bulk L2 prefetch. Keep both behind the device
+target guard so other families can share the CUDA compilation unit on Ada.
+Xing's transposed 16×16 byte load needs a Blackwell family-specific target.
+Its fallback gathers the same four bytes per register from the supplied row
+addresses. Both layouts matched all 512 bytes on GB10, including the
+compute_89 PTX path. See [issue #164](https://github.com/Baekpica/ds4-dfm-rs/issues/164).
+
+## Numerical constraints and performance bound
+
+Gemma's grouped 13-bit hVQ prefill can feed decoded BF16 tiles to WMMA
+with F32 accumulation. Its 128×64×64 tile changed the reduction order.
+At 7,168 and 131,072 input tokens, full-vocabulary KL was 0.406 and 0.714
+against the recipe-only build. Changing the baseline chunk gave 0.191 and
+0.627. The scalar expert tile reproduced both baseline frontiers. The
+80-position teacher comparison also exceeded the measured loss variation,
+so WMMA is opt-in. [Gemma integration and timings](../../evidence/campaigns/2026-12/gemma4-hvq-review.md)
+
+Record operand precision, accumulator promotion interval and gain placement. E4M3 storage also admits BF16 or FP32 arithmetic. The 2.19 GHz GB10 ceilings are 215.6 TFLOPS E4M3 and 107.8 TFLOPS F16/BF16. Use the larger time of FLOPs/peak and touched bytes/streaming bandwidth. Beam's 627 MB expert projection had a 2.57 ms traffic floor.
+
+## Implementation and evidence
+
+[Beam MMA layout](../../../cuda/beam_mma8w.cuh) · [GLM MMA gate](../../../tests/test_glm_vq_mma.cu) · [Beam campaign including a5ca7007](../../evidence/campaigns/2026-10/beam-vq-optimization-2026-10-21.md) · [GLM rejected kernels](../../models/glm53-vq.md) · [GB10 peak measurements](../../hardware/gb10.md)
+
+R6 reaches 700.04 prefill tok/s at 64K with 244/256 matching top picks. [Xing prepared q4_k projections](../../evidence/campaigns/2026-12/xing41-optimization.md#prepared-q4_k-projections)
+
+For a 576-output Q4_K KV projection sharing a prepared 4,096-channel input, bound the last output tile from 768 input rows. At 2,048 rows the projection fell from 0.422–0.424 to 0.146 ms. [Xing campaign](../../evidence/campaigns/2026-12/xing41-optimization.md#partial-tiles-for-the-kv-projection)

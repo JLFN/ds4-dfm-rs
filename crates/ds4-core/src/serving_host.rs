@@ -135,6 +135,13 @@ const INKLING2_PREFILL_CHUNK_ENV: &str = "DS4_INKLING2_PREFILL_CHUNK";
 const INKLING2_NATIVE_DEFAULT: u32 = 4096;
 const INKLING2_NATIVE_MAX: u32 = 4096;
 const INKLING2_NATIVE_MIN: u32 = 2048;
+// C ERNIE_PREFILL / ERNIE_MAX_ROWS (ds4_ernie55.h).
+const ERNIE55_PREFILL_CHUNK_ENV: &str = "DS4_ERNIE55_PREFILL_CHUNK";
+const XING41_CHUNK_ENV: &str = "DS4_XING41_PREFILL_CHUNK";
+const XING41_DEFAULT_CHUNK: u32 = 4096;
+const XING41_NATIVE_MAX: u32 = 8192;
+const ERNIE55_NATIVE_DEFAULT: u32 = 2048;
+const ERNIE55_NATIVE_MAX: u32 = 2048;
 // C inkling2_resident_ctx: the largest context whose full-layer K/V stays
 // resident.
 const INKLING2_RESIDENT_CTX_ENV: &str = "DS4_INKLING2_KV_RESIDENT_CTX";
@@ -264,6 +271,7 @@ const GEMMA4_WINDOW: u64 = 1024;
 /// `G4_MTP_DRAFTS` (ds4_gemma4_plan.h): one verify block is drafts + 1 rows,
 /// and the sliding ring must be that much wider than the window.
 const GEMMA4_MTP_DRAFTS: u32 = 6;
+const GEMMA4_HEAD_ROWS: u32 = 8;
 const GEMMA4_MTP_EMBED: u64 = 1024;
 const GEMMA4_MTP_FFN: u64 = 8192;
 const GEMMA4_SLIDING_KV_HEADS: u64 = 8;
@@ -613,6 +621,31 @@ fn quote_native_rows(
         }
         // Each bank owns its latent, rope and index-key rows, host logits
         // and history; graph 0 owns the row workspace and host embedding staging.
+        (ModelFamily::Xing41Vq, Some(s)) => {
+            // Each layer retains every index key and a bounded tail of packed latent rows.
+            let verify_mtp = u64::from(quote_serial_draft(req, caps, facts));
+            let layers = u64::from(s.n_layer) + verify_mtp * u64::from(s.n_nextn_predict);
+            let cache = layers * (ctx * 132 + ctx.min(196_608) * 656);
+            let vocab = u64::from(s.n_vocab) * SIZEOF_F32;
+            // Per-bank hot/cold transfer buffer, token history and current logits.
+            let bank = cache + ctx * SIZEOF_I32 + vocab + 2048 * (656 + SIZEOF_I32);
+            let cap = u64::from(native).min(ctx);
+            // xing_work, index scores and XING_BATCH_FLOATS plus the host's BF16 embedding rows.
+            let rows = if cap > 1 {
+                // The MLA weight restore borrows the dense FFN up buffer.
+                let tail = if cap >= 2 {
+                    (32 * MIB).saturating_sub(cap * 18432 * SIZEOF_F32)
+                } else {
+                    0
+                };
+                cap * (166_464 * SIZEOF_F32 + 8192) + tail
+            } else {
+                0
+            };
+            let scratch = 8 * MIB + ctx * SIZEOF_F32 + rows;
+            let predictor = verify_mtp * (4 * vocab + 4 * 4096 * SIZEOF_F32 + 16);
+            (bank, scratch, predictor, 0)
+        }
         (ModelFamily::Ernie55Vq, Some(s)) => {
             // ds4_ernie55.h sizes every layer's ring for a whole append.
             let cap = u64::from(native).min(ctx);
@@ -625,7 +658,7 @@ fn quote_native_rows(
             let score_rows = cap.min((8 * 1024 * 1024) / ctx.max(1));
             let scratch =
                 cap * (253_740 * SIZEOF_F32 + 2 * 8192) + score_rows * ctx * SIZEOF_F32 + vocab;
-            let draft = if quote_ernie_draft(req, caps, facts) {
+            let draft = if quote_serial_draft(req, caps, facts) {
                 3 * 1024 * ring + 7 * vocab
             } else {
                 0
@@ -849,11 +882,8 @@ fn quote_native_rows(
             )
         }
         (ModelFamily::Gemma4Vq, _) => {
-            // ds4_gemma4_bind.inc:283-290 gemma4_session_memory: the session
-            // is activation set + KV rows + linear workspace + routed-expert
-            // scratch, and gemma4_graph_bytes allocates exactly that. The KV
-            // rows are `kv` (bank_kv_bytes); the other three are the graph's
-            // workspace and used to be priced at zero.
+            // Each bank owns KV. The graph owns the projection and expert
+            // workspace, and split attention shares one process buffer.
             let cap = native.min(ctx_tokens).max(1);
             let pool_mib = gemma4_env_count(GEMMA4_CACHE_MIB_ENV);
             if !req.ssd_streaming && pool_mib > 0 {
@@ -864,10 +894,33 @@ fn quote_native_rows(
                 // because on a discrete card `available` is VRAM.
                 facts.gemma4_pool_bytes = Some(u64::from(pool_mib) << 20);
             }
+            let drafts = if mtp_on {
+                draft.clamp(1, GEMMA4_MTP_DRAFTS as i32) as u32
+            } else {
+                0
+            };
+            let mtp = if mtp_on {
+                let promoted = if matches!(
+                    std::env::var("DS4_GEMMA4_DRAFTER_DEVICE").as_deref(),
+                    Ok("1" | "true" | "on")
+                ) {
+                    // A private session copy still exists when weight IPC credits the mapping.
+                    if host.mtp_bytes == 0 {
+                        artifact_span_bytes(req.mtp_path.as_deref().map(Path::new))
+                    } else {
+                        host.mtp_bytes
+                    }
+                } else {
+                    0
+                };
+                gemma4_mtp_bytes().saturating_add(promoted)
+            } else {
+                0
+            };
             (
                 kv,
-                gemma4_workspace_bytes(cap),
-                if mtp_on { gemma4_mtp_bytes() } else { 0 },
+                gemma4_workspace_bytes(cap) + gemma4_split_peak(ctx_tokens, cap, drafts),
+                mtp,
                 0,
             )
         }
@@ -1174,9 +1227,15 @@ pub fn attach_host_quote(
             part(crate::MinimaxFeature::Draft).saturating_sub(part(crate::MinimaxFeature::Trunk));
     }
     if let Some(path) = model_path
-        .filter(|_| caps.family == ModelFamily::Ernie55Vq && quote_ernie_draft(req, caps, facts))
+        .filter(|_| caps.family == ModelFamily::Ernie55Vq && quote_serial_draft(req, caps, facts))
     {
         let part = |draft| crate::ernie55_vq::resident_bytes(path, draft).unwrap_or(0);
+        mtp_bytes = part(true).saturating_sub(part(false));
+    }
+    if let Some(path) = model_path
+        .filter(|_| caps.family == ModelFamily::Xing41Vq && quote_serial_draft(req, caps, facts))
+    {
+        let part = |draft| crate::xing41_vq::resident_bytes(path, draft).unwrap_or(0);
         mtp_bytes = part(true).saturating_sub(part(false));
     }
     // Inkling-2 maps its drafter part beside the trunk only when drafting.
@@ -1439,6 +1498,9 @@ pub fn gguf_span_bytes(path: &Path, split_count: u32) -> u64 {
             return crate::ling31_vq::part_bytes(path, crate::Ling31Feature::Trunk).unwrap_or(0);
         }
         // A.X-K2's embedding part stays on SSD (Beam's rule).
+        if crate::xing41_vq::is_release(path) {
+            return crate::xing41_vq::resident_bytes(path, false).unwrap_or(0);
+        }
         if crate::ernie55_vq::is_release(path) {
             return crate::ernie55_vq::resident_bytes(path, false).unwrap_or(0);
         }
@@ -1631,7 +1693,8 @@ fn family_native_limit(caps: ServingCaps) -> u32 {
         ModelFamily::BeamVq => BEAM_NATIVE_MAX,
         ModelFamily::MinimaxVq => MINIMAX_NATIVE_MAX,
         ModelFamily::Inkling2Vq => INKLING2_NATIVE_MAX,
-        ModelFamily::Ernie55Vq => 2048,
+        ModelFamily::Xing41Vq => XING41_NATIVE_MAX,
+        ModelFamily::Ernie55Vq => ERNIE55_NATIVE_MAX,
         ModelFamily::Axk2Vq => AXK2_NATIVE_MAX,
         ModelFamily::K2hVq => K2H_NATIVE_MAX,
         ModelFamily::Gemma4Vq => GEMMA4_NATIVE_MAX,
@@ -1743,7 +1806,15 @@ fn family_native_chunk(caps: ServingCaps, ctx: u32) -> u32 {
             1,
             INKLING2_NATIVE_MAX,
         ),
-        ModelFamily::Ernie55Vq => env_u32("DS4_ERNIE55_PREFILL_CHUNK", 512, 1, 2048),
+        ModelFamily::Xing41Vq => {
+            env_u32(XING41_CHUNK_ENV, XING41_DEFAULT_CHUNK, 1, XING41_NATIVE_MAX)
+        }
+        ModelFamily::Ernie55Vq => env_u32(
+            ERNIE55_PREFILL_CHUNK_ENV,
+            ERNIE55_NATIVE_DEFAULT,
+            1,
+            ERNIE55_NATIVE_MAX,
+        ),
         ModelFamily::Axk2Vq => env_u32(
             AXK2_PREFILL_CHUNK_ENV,
             AXK2_NATIVE_DEFAULT,
@@ -2234,7 +2305,7 @@ fn quote_bank_lane(req: &ServingRequest, caps: ServingCaps, facts: &EngineFacts)
         && quote_batch_alloc(req, caps, facts)
 }
 
-fn quote_ernie_draft(req: &ServingRequest, caps: ServingCaps, facts: &EngineFacts) -> bool {
+fn quote_serial_draft(req: &ServingRequest, caps: ServingCaps, facts: &EngineFacts) -> bool {
     req.backend == Backend::Cuda
         && (req.mtp_mode == MtpMode::On
             || (req.mtp_mode == MtpMode::Auto && caps.mtp_support == Support::Qualified))
@@ -3781,6 +3852,42 @@ fn gemma4_env_count(name: &str) -> u32 {
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(0)
+}
+
+/// Peak shared split/softmax buffer. Match the native geometry and its strtol span.
+fn gemma4_split_peak(ctx: u32, cap: u32, drafts: u32) -> u64 {
+    let off = |name| matches!(std::env::var(name).as_deref(), Ok("0" | "false" | "off"));
+    if off("DS4_GEMMA4_ATTN_SPLIT") {
+        return 0;
+    }
+    let exact = matches!(
+        std::env::var("DS4_GEMMA4_EXACT_PREFILL").as_deref(),
+        Ok("1" | "true" | "on")
+    );
+    let rows = if exact {
+        1
+    } else {
+        cap.max(drafts + 1).min(GEMMA4_HEAD_ROWS).min(ctx)
+    };
+    let sliding_only = std::env::var("DS4_GEMMA4_FULL_KV").as_deref() == Ok("fp8")
+        && off("DS4_GEMMA4_ATTN_SPLIT_MMA");
+    let (keys, dim) = if sliding_only {
+        (u64::from(ctx).min(GEMMA4_WINDOW), GEMMA4_SLIDING_HEAD_DIM)
+    } else {
+        (u64::from(ctx), GEMMA4_FULL_HEAD_DIM)
+    };
+    let raw = std::env::var("DS4_GEMMA4_ATTN_SPLIT_SPAN").unwrap_or_default();
+    let start = raw.trim_start();
+    let span = start
+        .strip_prefix('+')
+        .unwrap_or(start)
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .fold(0u64, |n, digit| {
+            (n * 10 + u64::from(digit - b'0')).min(4096)
+        });
+    let span = if span == 0 { 64 } else { span.max(16) };
+    u64::from(rows) * keys.div_ceil(span) * GEMMA4_HEADS * (dim + 2) * SIZEOF_F32
 }
 
 /// The Gemma-4 session graph's non-KV half, term for term
@@ -8524,6 +8631,10 @@ exit 1
     fn gemma4_quote_prices_the_graph_workspace_and_the_slot_pool() {
         let _env = lock_test_env();
         let _kv = EnvGuard::set("DS4_GEMMA4_FULL_KV", "fp8");
+        let _split = EnvGuard::set("DS4_GEMMA4_ATTN_SPLIT", "1");
+        let _mma = EnvGuard::set("DS4_GEMMA4_ATTN_SPLIT_MMA", "1");
+        let _span = EnvGuard::set("DS4_GEMMA4_ATTN_SPLIT_SPAN", "64");
+        let _exact = EnvGuard::unset("DS4_GEMMA4_EXACT_PREFILL");
         let shape = crate::shape::SHAPE_GEMMA4_A4B_VQ;
         let caps = serving_caps(ModelFamily::Gemma4Vq, Variant::Gemma4A4bVq);
         let host = QuoteHost {
@@ -8543,7 +8654,7 @@ exit 1
         fill_quote_facts(&mut facts, &req, caps, Some(shape), host);
         drop(pool);
         // gemma4_session_memory's scratch terms at rows 4096, byte for byte.
-        assert_eq!(facts.scratch_bytes, Some(1_724_379_648));
+        assert_eq!(facts.scratch_bytes, Some(1_724_379_648 + 33_685_504));
         assert_eq!(facts.gemma4_pool_bytes, Some(6144 * MIB));
         // The KV rows stay in the bank term.
         assert_eq!(facts.per_bank_bytes, Some(1_132_789_760));
@@ -8562,7 +8673,31 @@ exit 1
             host,
         );
         assert_eq!(facts.gemma4_pool_bytes, None);
-        assert_eq!(facts.scratch_bytes, Some(1_724_379_648));
+        assert_eq!(facts.scratch_bytes, Some(1_724_379_648 + 33_685_504));
+    }
+
+    #[test]
+    fn gemma4_quote_prices_split_at_the_active_width() {
+        let _env = lock_test_env();
+        let _split = EnvGuard::set("DS4_GEMMA4_ATTN_SPLIT", "1");
+        let _span = EnvGuard::set("DS4_GEMMA4_ATTN_SPLIT_SPAN", "64");
+        let _kv = EnvGuard::unset("DS4_GEMMA4_FULL_KV");
+        let _exact = EnvGuard::unset("DS4_GEMMA4_EXACT_PREFILL");
+        let per_row = 4096 * 16 * (512 + 2) * SIZEOF_F32;
+        assert_eq!(gemma4_split_peak(262144, 1, 0), per_row);
+        assert_eq!(gemma4_split_peak(262144, 1, 2), 3 * per_row);
+        assert_eq!(gemma4_split_peak(262144, 1, 6), 7 * per_row);
+        assert_eq!(gemma4_split_peak(262144, 512, 0), 8 * per_row);
+        let _exact = EnvGuard::set("DS4_GEMMA4_EXACT_PREFILL", "1");
+        assert_eq!(gemma4_split_peak(262144, 512, 0), per_row);
+        let _kv = EnvGuard::set("DS4_GEMMA4_FULL_KV", "fp8");
+        let _mma = EnvGuard::set("DS4_GEMMA4_ATTN_SPLIT_MMA", "0");
+        assert_eq!(
+            gemma4_split_peak(262144, 512, 0),
+            16 * 16 * 258 * SIZEOF_F32
+        );
+        let _split = EnvGuard::set("DS4_GEMMA4_ATTN_SPLIT", "off");
+        assert_eq!(gemma4_split_peak(262144, 1, 6), 0);
     }
 
     #[test]
@@ -8571,12 +8706,17 @@ exit 1
         let caps = serving_caps(ModelFamily::Gemma4Vq, Variant::Gemma4A4bVq);
         let host = QuoteHost {
             weights_bytes: 0,
-            mtp_bytes: 0,
+            mtp_bytes: 621_995_136,
             available_bytes: 11 * 1024 * MIB,
             native_chunk: None,
             vision: false,
         };
-        for (mode, bytes) in [(MtpMode::On, 42_164_316), (MtpMode::Off, 0)] {
+        for (mode, promote, bytes) in [
+            (MtpMode::On, "0", 42_164_316),
+            (MtpMode::On, "1", 42_164_316 + host.mtp_bytes),
+            (MtpMode::Off, "1", 0),
+        ] {
+            let _promote = EnvGuard::set("DS4_GEMMA4_DRAFTER_DEVICE", promote);
             let mut facts = EngineFacts::default();
             fill_quote_facts(
                 &mut facts,
@@ -8615,6 +8755,20 @@ exit 1
             let _set = EnvGuard::set(name, value);
             assert_eq!(gemma4_host_cold_layers(), cold, "{name}={value}");
         }
+    }
+
+    #[test]
+    fn xing41_host_prices_batched_rows() {
+        let caps = serving_caps(ModelFamily::Xing41Vq, Variant::Xing41PreviewVq);
+        let _env = lock_test_env();
+        let _chunk = EnvGuard::unset(XING41_CHUNK_ENV);
+        assert_eq!(family_native_chunk(caps, 65_536), XING41_DEFAULT_CHUNK);
+        for (value, expected) in [("768", 768), ("8192", 8192), ("8193", 4096), ("0", 4096)] {
+            let _set = EnvGuard::set(XING41_CHUNK_ENV, value);
+            assert_eq!(family_native_chunk(caps, 65_536), expected);
+        }
+        assert_eq!(family_native_chunk(caps, 256), 256);
+        assert_eq!(family_native_limit(caps), XING41_NATIVE_MAX);
     }
 
     /// The graph groups its Q4 projections and expert routes over a prefill

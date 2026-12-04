@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 // Only catalog membership is listed here. Every capability and bound comes
 // from the same policy used by admission and ds4-perf serving-controls.
-const VARIANTS: [Variant; 27] = [
+const VARIANTS: [Variant; 28] = [
     Variant::Flash,
     Variant::Pro,
     Variant::DeepSeek41Flash,
@@ -34,6 +34,7 @@ const VARIANTS: [Variant; 27] = [
     Variant::Hy4FlashMxq,
     Variant::K2HorizonVq,
     Variant::Ernie55FlashPreviewVq,
+    Variant::Xing41PreviewVq,
 ];
 
 fn bound(value: Option<u32>) -> String {
@@ -50,10 +51,10 @@ plan's `controls`, which also supply `ds4-perf serving-controls`.\n\
 quantization, context, concurrency, media input or feature combination.\n\
 `unverified` means implemented (`Support::Present`); `none` means unsupported.\n\
 `ds4 --serving-check` runs every bank, reuse, disk and snapshot item and\n\
-prints declared beside measured; the [2026-11-02 record](benchmarks/serving-checklist-2026-11-02/README.md)\n\
+prints declared beside measured; the [2026-11-02 record](../benchmarks/serving-checklist-2026-11-02/README.md)\n\
 lists the artifacts it covers.\n\
-Consult the [release ledger](releases/v0.1.3.md) and\n\
-[family contracts](ds4-dfm-model-families.md) for evidence and limits.\n\n\
+Consult the [release ledger](../releases/v0.1.3.md) and\n\
+[family contracts](../models/families.md) for evidence and limits.\n\n\
 ## Execution\n\n\
 Cells show the available lane or mode and its qualification. An opt-in\n\
 capability still requires explicit selection and successful native fitting.\n\
@@ -137,7 +138,7 @@ candidate. These are scheduler controls, not measurements or speed claims."
     out.push_str(
         "\nRegenerate without loading a model:\n\n\
 ```sh\n\
-cargo run -q -p ds4-core --example serving_docs > docs/serving-capabilities.md\n\
+cargo run -q -p ds4-core --example serving_docs > docs/serving/capabilities.md\n\
 cargo test -p ds4-core --test serving_docs\n\
 ```\n",
     );

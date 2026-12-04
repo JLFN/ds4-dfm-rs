@@ -1,3 +1,4 @@
+#include "native/mapped_rows.h"
 /* Bank graphs borrow the serial workspace. Each owns all six cache regions. */
 static void ernie_graph_free(ds4_ernie55_graph *g) {
     for (unsigned k = 0; k < E_CACHE_COUNT; k++) {
@@ -65,12 +66,31 @@ static void ernie_graph_reset(ds4_ernie55_graph *g) {
     g->failed = false;
 }
 
+/* Ask the kernel to read `rows` tokens' embedding rows ahead (Beam's
+ * prefetch: a cold 2,048-row gather faulted one page at a time). */
+static void ernie_embed_prefetch(const ds4_model *m, const ds4_weights *w, const int *tokens, uint32_t rows) {
+    if (w->ernie->embed) {
+        return;
+    }
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *env = getenv("DS4_ERNIE55_EMBED_PREFETCH");
+        enabled = !env || strcmp(env, "0");
+    }
+    if (enabled) {
+        ds4_prefetch_rows(m->map + w->token_embd->abs_offset, 8192, DS4_N_VOCAB, tokens, rows);
+    }
+}
+
 static bool ernie_embed(ds4_ernie55_graph *g, const ds4_model *m, const ds4_weights *w, const int *tokens,
                         uint32_t rows) {
     if (!rows || rows > g->row_cap) {
         return false;
     }
-    const uint8_t *table = m->map + w->token_embd->abs_offset;
+    if (rows > 1u) {
+        ernie_embed_prefetch(m, w, tokens, rows);
+    }
+    const uint8_t *table = w->ernie->embed ? w->ernie->embed : m->map + w->token_embd->abs_offset;
     for (uint32_t r = 0; r < rows; r++) {
         if ((uint32_t)tokens[r] >= DS4_N_VOCAB) {
             return false;

@@ -16,7 +16,7 @@ extern "C" {
  *
  * Freeze: do not add new ds4_bridge_* except create / load / session /
  * prefill / decode / KV / destroy.  Existing extras stay; do not mass-delete.
- * Policy: docs/rust-migration/FFI_CONTRACT.md */
+ * Policy: docs/architecture/ffi-contract.md */
 
 typedef struct ds4_bridge_model ds4_bridge_model;
 typedef struct ds4_bridge_session ds4_bridge_session;
@@ -227,6 +227,9 @@ int ds4_bridge_ling31_trial(ds4_bridge_session *s, int32_t first, int32_t max_to
                             int32_t *tokens, int32_t *target, int32_t cap,
                             char *err, size_t errlen);
 int ds4_bridge_ling31_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen);
+int ds4_bridge_gemma4_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
+        int32_t *tokens, int32_t *target, int32_t cap, char *err, size_t errlen);
+int ds4_bridge_gemma4_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen);
 int ds4_bridge_hy4_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
                               int32_t *tokens, int32_t *target, int32_t cap,
                               char *err, size_t errlen);
@@ -245,8 +248,14 @@ int ds4_bridge_beam_commit(ds4_bridge_session *s, int32_t keep, char *err, size_
 int ds4_bridge_minimax_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
                              int32_t *tokens, int32_t *target, int32_t cap, char *err, size_t errlen);
 int ds4_bridge_minimax_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen);
+int ds4_bridge_xing41_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
+                              int32_t *tokens, int32_t *target, int32_t cap, char *err, size_t errlen);
+
 int ds4_bridge_ernie_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
                               int32_t *tokens, int32_t *target, int32_t cap, char *err, size_t errlen);
+int ds4_bridge_xing41_mtp_logits(ds4_bridge_session *s, float *out, int32_t count);
+int ds4_bridge_xing41_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen);
+
 int ds4_bridge_ernie_commit(ds4_bridge_session *s, int32_t keep, char *err, size_t errlen);
 int ds4_bridge_inkling2_trial(ds4_bridge_session *s, int32_t first, int32_t max_tokens,
                               int32_t *tokens, int32_t *target, int32_t cap, char *err, size_t errlen);

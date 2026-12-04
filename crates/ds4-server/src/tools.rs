@@ -20,6 +20,7 @@ pub(crate) mod gemma4;
 pub(crate) mod hy4;
 pub(crate) mod iquest;
 pub(crate) mod minimax;
+pub(crate) mod xing41;
 use crate::stream::{think_end, think_start, ChatFormat};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -509,7 +510,7 @@ fn parse_dsml_generated(text: &[u8], require_thinking_closed: bool) -> Option<Pa
 ///
 /// The V4.1 artifact decorates the wrapper and invoke opens with U+FF5C
 /// (｜, EF BD 9C) but leaves the parameter tags plain inside the same block
-/// (measured 2026-10-10; docs/deepseek41-port-plan.md 6.23), so the strict
+/// (measured 2026-10-10; docs/architecture/proposals/deepseek41-port-plan.md 6.23), so the strict
 /// one-style parse rejects a call the model considers complete.  The six
 /// replacements mirror the tool shim's `normalize`
 /// (`~/youngai/tool-shim/shim.py:53-58`), written against this artifact's
@@ -558,7 +559,7 @@ fn dsml_clean_name(raw: &[u8]) -> String {
         .to_string()
 }
 
-/// Tolerant DSML scan for the V4.1 route (docs/deepseek41-port-plan.md 6.23).
+/// Tolerant DSML scan for the V4.1 route (docs/architecture/proposals/deepseek41-port-plan.md 6.23).
 ///
 /// Mirrors the tool shim's scanner (`~/youngai/tool-shim/shim.py:44-190`),
 /// built against this artifact's live output: normalize the decorated
@@ -1975,6 +1976,7 @@ pub fn parse_generated_message(
         ModelSyntax::Inkling => return crate::render::inkling::parse(text).unwrap_or_default(),
         ModelSyntax::BeamVq => beam::parse(text, orders),
         ModelSyntax::Ernie => Some(ernie::parse(text, require_thinking_closed, orders)),
+        ModelSyntax::Xing41 => Some(xing41::parse(text, require_thinking_closed, orders)),
         ModelSyntax::Hy4 => Some(hy4::parse(text, require_thinking_closed, orders)),
         ModelSyntax::IQuestQ1 => Some(iquest::parse(text, require_thinking_closed, orders)),
         ModelSyntax::MinimaxVq => Some(minimax::parse(text, require_thinking_closed, orders)),
@@ -2014,6 +2016,9 @@ fn split_reasoning_response(
     format: ChatFormat,
     require_thinking_closed: bool,
 ) -> (Vec<u8>, Vec<u8>) {
+    if format == ChatFormat::Gemma4 {
+        return gemma4::visible(text, require_thinking_closed);
+    }
     let end = think_end(format).as_bytes();
     if require_thinking_closed && find_last_substr(text, end).is_none() {
         let start = think_start(format).as_bytes();
@@ -2095,7 +2100,7 @@ pub fn parse_generated_for_response(
     // the entire generation would expose Gemma's thought channel as content.
     let (content, reasoning) = if matches!(
         syntax,
-        ModelSyntax::Gemma4 | ModelSyntax::Hy4 | ModelSyntax::Ernie
+        ModelSyntax::Gemma4 | ModelSyntax::Hy4 | ModelSyntax::Ernie | ModelSyntax::Xing41
     ) {
         split_reasoning_response(text, format, require_thinking_closed)
     } else {
@@ -2172,7 +2177,9 @@ pub fn find_tool_start(s: &[u8], format: ChatFormat, orders: &[ToolSchemaOrder])
         ChatFormat::Hy4 => find_substr(s, hy4::START.as_bytes()),
         ChatFormat::SolarOpen2 => find_substr(s, SOLAR_TOOL_CALLS.as_bytes()),
         ChatFormat::Exaone => find_substr(s, b"<tool_call>"),
-        ChatFormat::Qwen4Exp => find_substr(s, QWEN_TOOL_CALL_START.as_bytes()),
+        ChatFormat::Qwen4Exp | ChatFormat::Xing41 => {
+            find_substr(s, QWEN_TOOL_CALL_START.as_bytes())
+        }
         ChatFormat::K2Horizon => find_substr(s, crate::render::K2_TOOL_CALLS_START.as_bytes()),
         ChatFormat::Inkling => find_substr(s, crate::render::inkling::INVOKE.as_bytes()),
         // `<|constrain|>` never occurs in prose; ` to=` may.
@@ -2223,7 +2230,7 @@ pub fn find_tool_end(s: &[u8], format: ChatFormat) -> Option<usize> {
         ChatFormat::Hy4 => find_substr(s, hy4::END.as_bytes()),
         ChatFormat::SolarOpen2 => find_substr(s, SOLAR_TOOL_CALL_END.as_bytes()),
         ChatFormat::Exaone => find_substr(s, b"</tool_call>"),
-        ChatFormat::Qwen4Exp => find_substr(s, QWEN_TOOL_CALL_END.as_bytes()),
+        ChatFormat::Qwen4Exp | ChatFormat::Xing41 => find_substr(s, QWEN_TOOL_CALL_END.as_bytes()),
         ChatFormat::K2Horizon => find_substr(s, crate::render::K2_TOOL_CALLS_END.as_bytes()),
         ChatFormat::Inkling => find_substr(s, crate::render::inkling::END.as_bytes()),
         ChatFormat::Beam => find_substr(s, beam::CALL.as_bytes()),
@@ -2436,7 +2443,7 @@ fn tool_marker_stream_safe_len(text: &[u8], format: ChatFormat) -> usize {
         ChatFormat::Hy4 => &[hy4::START.as_bytes()],
         ChatFormat::SolarOpen2 => &[SOLAR_TOOL_CALLS.as_bytes()],
         ChatFormat::Exaone => &[b"<tool_call>"],
-        ChatFormat::Qwen4Exp => &[QWEN_TOOL_CALL_START.as_bytes()],
+        ChatFormat::Qwen4Exp | ChatFormat::Xing41 => &[QWEN_TOOL_CALL_START.as_bytes()],
         ChatFormat::K2Horizon => &[crate::render::K2_TOOL_CALLS_START.as_bytes()],
         ChatFormat::Inkling => &[crate::render::inkling::INVOKE.as_bytes()],
         ChatFormat::Beam => &[beam::TOOL.as_bytes()],
@@ -2478,6 +2485,7 @@ pub struct SemAccum {
     pub track_tools: bool,
     cut_tool_syntax: bool,
     think_gates: bool,
+    gemma: Option<gemma4::channels::TokenScan>,
     chat_format: ChatFormat,
     /// The request's declared tools: the start scan recognises the artifact's
     /// quoted root (`<read_file">`) only for a name some tool declares, the
@@ -2521,6 +2529,7 @@ impl SemAccum {
             track_tools: kind_chat && has_tools,
             cut_tool_syntax: kind_chat && !has_tools && format != ChatFormat::IQuestQ1,
             think_gates: think_enabled || matches!(format, ChatFormat::Inkling | ChatFormat::Beam),
+            gemma: (format == ChatFormat::Gemma4).then(|| gemma4::channels::TokenScan::new(prompt)),
             chat_format: format,
             tool_orders: Vec::new(),
             thinking_inside: false,
@@ -2537,14 +2546,11 @@ impl SemAccum {
             dsml: DsmlDecodeTracker::default(),
             required_tool_prefix_pos: 0,
         };
-        if !prompt.is_empty() {
+        if let Some(gemma) = &a.gemma {
+            a.thinking_inside = gemma.scanner.thought;
+        } else if !prompt.is_empty() {
             a.feed_thinking(prompt);
-        } else if think_enabled
-            && !matches!(
-                format,
-                ChatFormat::Inkling | ChatFormat::Minimax | ChatFormat::Gemma4
-            )
-        {
+        } else if think_enabled && !matches!(format, ChatFormat::Inkling | ChatFormat::Minimax) {
             a.thinking_inside = true;
         }
         // Harmony opens every reply with its analysis message.
@@ -2585,11 +2591,8 @@ impl SemAccum {
             }
             return;
         }
-        // Inkling, MiniMax and Gemma-4 open their think span in the generation.
-        if matches!(
-            self.chat_format,
-            ChatFormat::Inkling | ChatFormat::Minimax | ChatFormat::Gemma4
-        ) {
+        // Inkling and MiniMax open their think span in the generation.
+        if matches!(self.chat_format, ChatFormat::Inkling | ChatFormat::Minimax) {
             let start = think_start(self.chat_format).as_bytes();
             let end = think_end(self.chat_format).as_bytes();
             let keep = start.len().max(end.len());
@@ -2653,11 +2656,17 @@ impl SemAccum {
 
     pub fn feed(&mut self, piece: &[u8], stops: &[String]) -> SemFeed {
         let mut f = SemFeed::default();
-        if self.think_gates && self.thinking_inside {
-            self.reasoning_tokens += 1;
-        }
-        self.feed_thinking(piece);
+        let start = self.text.len();
         self.text.extend_from_slice(piece);
+        if let Some(gemma) = &mut self.gemma {
+            self.reasoning_tokens += gemma.feed(&self.text, start);
+            self.thinking_inside = gemma.scanner.thought;
+        } else {
+            if self.think_gates && self.thinking_inside {
+                self.reasoning_tokens += 1;
+            }
+            self.feed_thinking(piece);
+        }
         self.completion += 1;
         if self.track_tools && self.chat_format == ChatFormat::DeepSeek {
             self.dsml.update(&self.text);
@@ -2692,7 +2701,16 @@ impl SemAccum {
 
         let mut cut_pos = None;
         if self.track_tools || self.cut_tool_syntax {
-            if self.think_gates && self.thinking_inside {
+            if let Some(gemma) = &self.gemma {
+                let scanner = &gemma.scanner;
+                f.entered_tool_block = scanner.call_start.is_some() && !self.saw_tool_start;
+                f.tool_block_closed = scanner.call_closed && !self.saw_tool_end;
+                self.saw_tool_start = scanner.call_start.is_some();
+                self.saw_tool_end = scanner.call_closed;
+                if f.entered_tool_block && self.cut_tool_syntax {
+                    cut_pos = scanner.call_start;
+                }
+            } else if self.think_gates && self.thinking_inside {
                 self.tool_scan_waiting = true;
                 self.tool_scan_from = self.text.len();
             } else {
@@ -2784,6 +2802,21 @@ impl SemAccum {
             self.verdict = Some("tool_calls");
         }
         f
+    }
+
+    pub(crate) fn finish_channels(&mut self) {
+        let Some(gemma) = &mut self.gemma else {
+            return;
+        };
+        self.reasoning_tokens += gemma.count(&self.text, true);
+        self.thinking_inside = gemma.scanner.thought;
+        if let Some(start) = gemma.scanner.call_start {
+            self.saw_tool_start = true;
+            self.saw_tool_end = gemma.scanner.call_closed;
+            if self.cut_tool_syntax {
+                self.text.truncate(start);
+            }
+        }
     }
 
     pub fn thinking_inside(&self) -> bool {

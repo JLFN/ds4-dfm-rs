@@ -42,6 +42,14 @@ name = "naive_serve_gate"
 required-features = ["native"]
 
 [[example]]
+name = "xing41_quality"
+required-features = ["native"]
+
+[[example]]
+name = "xing41_mtp_logits"
+required-features = ["native"]
+
+[[example]]
 name = "iquest_verify"
 required-features = ["native"]
 
@@ -95,6 +103,10 @@ required-features = ["native"]
 
 [[example]]
 name = "ernie55_quality"
+required-features = ["native"]
+
+[[example]]
+name = "gemma4_quality"
 required-features = ["native"]
 
 [[example]]

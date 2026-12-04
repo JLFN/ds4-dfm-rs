@@ -43,35 +43,86 @@ static void check_verify_tiles(ernie_expert *experts, uint8_t *matrix, int *ids)
     }
 }
 
-int main() {
-    constexpr unsigned rows = 137, pairs = rows * ERNIE_USED, capacity = ERNIE_EXPERTS + pairs / MW_BT;
-    auto *experts = managed<ernie_expert>(ERNIE_EXPERTS);
-    auto *mock = managed<uint8_t>(856192 + 6 * ERNIE_EXPERTS * 8);
+// Persistent decode kernels against the per-pair ones on three distinct
+// mock experts at every decode and verify width: identical gate/up and down.
+static void check_decode_experts() {
+    constexpr unsigned width = 2048, count = ERNIE_DEC_ROWS * ERNIE_USED * width, bytes = 856192;
+    auto *experts = managed<ernie_expert>(3);
+    auto *weights = managed<uint8_t>(3 * bytes);
+    auto *book = managed<uint4>(ERNIE_DEC_BOOKS / sizeof(uint4));
+    auto *ids = managed<int>(ERNIE_DEC_ROWS * ERNIE_USED);
+    auto *latent = managed<float>(ERNIE_DEC_ROWS * width), *mid = managed<float>(count), *mid2 = managed<float>(count);
+    auto *down = managed<float>(count), *down2 = managed<float>(count);
+    for (unsigned i = 0; i < ERNIE_DEC_BOOKS; i++) { ((uint8_t *)book)[i] = 0x28 + i % 19; }
+    for (unsigned e = 0; e < 3; e++) {
+        uint8_t *matrix = weights + e * bytes;
+        for (unsigned i = 0; i < bytes; i++) { matrix[i] = uint8_t(i * 37 + e * 101); }
+        for (unsigned i = 0; i < width; i++) { ((__half *)(matrix + 128))[i] = __float2half(0.125f + (i % 8 + e) / 64.f); }
+        for (auto &slot : experts[e].slot) { slot = matrix; }
+    }
+    for (unsigned p = 0; p < ERNIE_DEC_ROWS * ERNIE_USED; p++) { ids[p] = (p * 7) % 3; }
+    for (unsigned i = 0; i < ERNIE_DEC_ROWS * width; i++) { latent[i] = float(int(i % 41) - 20) / 64; }
+    assert(cudaFuncSetAttribute(ernie_experts<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 71680) == cudaSuccess);
+    assert(cudaFuncSetAttribute(ernie_decode_gu, cudaFuncAttributeMaxDynamicSharedMemorySize, ERNIE_DEC_GU_SMEM) ==
+           cudaSuccess);
+    assert(cudaFuncSetAttribute(ernie_decode_down, cudaFuncAttributeMaxDynamicSharedMemorySize, ERNIE_DEC_DOWN_SMEM) ==
+           cudaSuccess);
+    int sms = 0;
+    assert(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0) == cudaSuccess);
+    for (unsigned rows = 1; rows <= ERNIE_DEC_ROWS; rows++) {
+        const unsigned pairs = rows * ERNIE_USED, grid = ernie_decode_grid(rows, sms);
+        ernie_experts<false><<<dim3(16, pairs), 256, 71680>>>(experts, ids, latent, mid, book, book + 4096);
+        ernie_experts<true><<<dim3(16, pairs), 256, 71680>>>(experts, ids, mid, down, book, book + 4096);
+        ernie_decode_gu<<<grid, ERNIE_DEC_WARPS * 32, ERNIE_DEC_GU_SMEM>>>(experts, ids, latent, mid2, book,
+                                                                           book + 4096, rows);
+        ernie_decode_down<<<grid, ERNIE_DEC_WARPS * 32, ERNIE_DEC_DOWN_SMEM>>>(experts, ids, mid, down2, book,
+                                                                               book + 4096, rows);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        assert(std::equal(mid, mid + pairs * width, mid2));
+        assert(std::equal(down, down + pairs * width, down2));
+        // Asking L2 for the next task's rows leaves every value unchanged.
+        ernie_decode_gu<<<grid, ERNIE_DEC_WARPS * 32, ERNIE_DEC_GU_SMEM>>>(experts, ids, latent, mid2, book,
+                                                                           book + 4096, rows, 1);
+        ernie_decode_down<<<grid, ERNIE_DEC_WARPS * 32, ERNIE_DEC_DOWN_SMEM>>>(experts, ids, mid, down2, book,
+                                                                               book + 4096, rows, 1);
+        assert(cudaDeviceSynchronize() == cudaSuccess);
+        assert(std::equal(mid, mid + pairs * width, mid2));
+        assert(std::equal(down, down + pairs * width, down2));
+    }
+}
+
+template<unsigned experts_n, unsigned used, unsigned hidden, unsigned ffn>
+static void check_routes() {
+    constexpr unsigned rows = 137, pairs = rows * used, capacity = experts_n + pairs / MW_BT;
+    auto *experts = managed<ernie_expert>(experts_n);
+    auto *mock = managed<uint8_t>(128 + 2 * hidden + hidden * ffn * 3 / 16 + 6 * experts_n * 8);
     auto *ids = managed<int>(pairs);
     auto *items = managed<mw_item>(3 * capacity);
     auto *count = managed<uint32_t>(1), *tokens = managed<uint32_t>(pairs), *inverse = managed<uint32_t>(pairs);
-    unsigned counts[ERNIE_EXPERTS] = {};
-    for (unsigned e = 0; e < ERNIE_EXPERTS; e++) {
+    unsigned counts[experts_n] = {};
+    for (unsigned e = 0; e < experts_n; e++) {
         for (int slot = 0; slot < 6; slot++) {
             experts[e].slot[slot] = mock + (e * 6 + slot) * 8;
         }
     }
     for (unsigned p = 0; p < pairs; p++) {
-        const unsigned k = p % ERNIE_USED;
-        ids[p] = k < 2 ? k : 2 + ((p / ERNIE_USED) * 13 + k) % 300;
+        const unsigned k = p % used;
+        ids[p] = k < 2 ? k : 2 + ((p / used) * 13 + k) % (experts_n - used);
         counts[ids[p]]++;
     }
-    ernie_moe_items<<<1, ERNIE_EXPERTS>>>(items, capacity, count, tokens, inverse, ids, experts, pairs);
+    mw_routed_items<experts_n, used, hidden, ffn><<<1, experts_n>>>(items, capacity, count, tokens, inverse, ids, experts, pairs);
     assert(cudaDeviceSynchronize() == cudaSuccess);
-    std::vector<unsigned> owner(pairs, ERNIE_EXPERTS);
+    std::vector<unsigned> owner(pairs, experts_n);
     unsigned index = 0, first = 0;
-    for (unsigned e = 0; e < ERNIE_EXPERTS; e++) {
+    for (unsigned e = 0; e < experts_n; e++) {
         for (unsigned off = 0; off < counts[e]; off += MW_BT, index++) {
             unsigned take = std::min(unsigned(MW_BT), counts[e] - off);
             for (unsigned m = 0; m < 3; m++) {
                 auto &item = items[m * capacity + index];
                 assert(item.offset == first + off && item.tokens == take);
                 assert((const uint8_t *)item.gain == experts[e].slot[m] + 128);
+                assert(item.main == experts[e].slot[m] + 128 + 2 * (m == 2 ? hidden : ffn));
+                assert(item.plane == item.main + hidden * ffn * 3 / 16);
                 assert(item.res == experts[e].slot[m + 3] + 128);
             }
             std::fill_n(owner.begin() + first + off, take, e);
@@ -79,14 +130,19 @@ int main() {
         first += counts[e];
     }
     assert(index == *count && first == pairs);
-    auto *down = managed<ernie_bf>(pairs * 2048);
-    auto *weights = managed<float>(pairs), *out = managed<float>(rows * 2048);
     std::vector<bool> visited(pairs);
     for (unsigned p = 0; p < pairs; p++) {
         const unsigned packed = inverse[p];
         assert(packed < pairs && !visited[packed] && owner[packed] == unsigned(ids[p]));
-        assert(tokens[packed] == p / ERNIE_USED);
+        assert(tokens[packed] == p / used);
         visited[packed] = true;
+    }
+    if constexpr (hidden != 2048) { return; }
+
+    auto *down = managed<ernie_bf>(pairs * 2048);
+    auto *weights = managed<float>(pairs), *out = managed<float>(rows * 2048);
+    for (unsigned p = 0; p < pairs; p++) {
+        const unsigned packed = inverse[p];
         weights[p] = float((p % ERNIE_USED) + 1) / 32;
         for (unsigned d = 0; d < 2048; d++) {
             down[packed * 2048 + d] = __float2bfloat16(float((p + d) % 29) - 14);
@@ -106,4 +162,10 @@ int main() {
     }
     std::printf("ERNIE routes: %u pairs, %u tiles, gather agrees\n", pairs, *count);
     check_verify_tiles(experts, mock, ids);
+}
+
+int main() {
+    check_routes<ERNIE_EXPERTS, ERNIE_USED, 2048, 2048>();
+    check_routes<256, 8, 4096, 2048>();
+    check_decode_experts();
 }
