@@ -8,6 +8,10 @@
 
 use crate::shape::{Variant, SHAPE_QWEN38_FLASH_NEXT, SHAPE_QWEN4_35B};
 
+pub mod bind;
+pub mod layout;
+pub mod metadata;
+
 /// Qwen/Qwen4-35B-A3B config.json: `ngram_size`, `heads_per_ngram`,
 /// `ple_conv_kernel_size`, and `ple_layer_ids` [2] (one-based), which the
 /// GGUF writes as the zero-based `qwen4exp.ple.layers` [1].

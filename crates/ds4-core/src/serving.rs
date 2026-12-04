@@ -926,6 +926,29 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             qualified_prompt: None,
             media_serial: false,
         },
+        // Qwen4-35B-A3B is a 2048-wide 40-block hybrid with 256 experts and a
+        // 1M native context; none of its lanes has a served gate yet.
+        ModelFamily::Qwen4 => ServingCaps {
+            family,
+            variant,
+            banks: BankLane::Persistent,
+            bank_support: Support::Present,
+            reuse: ReuseKind::Partial,
+            reuse_support: Support::Present,
+            disk: Support::Present,
+            snapshot: Support::Present,
+            mtp: MtpKind::Embedded,
+            mtp_support: Support::Present,
+            spec_lane: SpecLane::Serial,
+            spec_draft_min: 2,
+            host: HostNeed::Cuda,
+            // rope_type "default": the 1M trained context stands alone.
+            ctx_max: Some(shape_for_variant(variant).rope_orig_ctx as u32),
+            qualified_ctx: None,
+            qualified_banks: None,
+            qualified_prompt: None,
+            media_serial: false,
+        },
         ModelFamily::Step37 => ServingCaps {
             family,
             variant,
@@ -2034,6 +2057,7 @@ impl ResolvedPlan {
         }
         match self.family {
             Some(ModelFamily::Qwen4Exp) => Some("DS4_QWEN_PREFILL_CHUNK"),
+            Some(ModelFamily::Qwen4) => Some("DS4_QWEN4_PREFILL_CHUNK"),
             Some(ModelFamily::Step37) => Some("DS4_STEP37_PREFILL_CHUNK"),
             Some(ModelFamily::Ling3Vl) => Some("DS4_LING3VL_PREFILL_CHUNK"),
             Some(ModelFamily::Inkling) => Some("DS4_INKLING_PREFILL_CHUNK"),

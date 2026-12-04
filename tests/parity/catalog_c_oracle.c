@@ -392,7 +392,7 @@ static void identify(const ds4_model *m)
         if (have && layers == 48 && experts == 512) {
             printf("IDENTIFY Qwen3.8-Flash-Next family=5 variant=6\n");
         } else if (have && (layers == 40 || layers == 41) && experts == 256) {
-            printf("IDENTIFY Qwen4-35B-A3B family=5 variant=29\n");
+            printf("IDENTIFY Qwen4-35B-A3B family=25 variant=29\n");
         } else {
             printf("ERROR unsupported-arch qwen4exp\n");
         }

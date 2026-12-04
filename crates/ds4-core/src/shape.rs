@@ -43,6 +43,9 @@ pub enum ModelFamily {
     K2hVq = 22,
     Ernie55Vq = 23,
     Xing41Vq = 24,
+    /// Qwen4-35B-A3B: the qwen4exp GGUF header, but its own contract. The
+    /// Qwen3.8 artifact is the only Qwen4Exp member.
+    Qwen4 = 25,
 }
 
 impl ModelFamily {
@@ -73,6 +76,7 @@ impl ModelFamily {
             "k2_horizon_vq" => Some(Self::K2hVq),
             "xing41_vq" => Some(Self::Xing41Vq),
             "ernie55_vq" => Some(Self::Ernie55Vq),
+            "qwen4" => Some(Self::Qwen4),
             _ => None,
         }
     }
@@ -104,6 +108,7 @@ impl ModelFamily {
             Self::K2hVq => "k2_horizon_vq",
             Self::Xing41Vq => "xing41_vq",
             Self::Ernie55Vq => "ernie55_vq",
+            Self::Qwen4 => "qwen4",
         }
     }
 }
@@ -1129,7 +1134,7 @@ pub const SHAPE_QWEN38_FLASH_NEXT: Shape = Shape {
 /// block in a separate `mtp.blk.0` namespace.
 pub const SHAPE_QWEN4_35B: Shape = Shape {
     name: "Qwen4-35B-A3B",
-    family: ModelFamily::Qwen4Exp,
+    family: ModelFamily::Qwen4,
     variant: Variant::Qwen4_35B,
     n_layer: 40,
     n_embd: 2048,

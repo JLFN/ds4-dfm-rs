@@ -45,6 +45,11 @@ const INKLING_PREFILL_CHUNK_ENV: &str = "DS4_INKLING_PREFILL_CHUNK";
 const LING_PREFILL_CHUNK_ENV: &str = "DS4_LING3VL_PREFILL_CHUNK";
 const QWEN_NATIVE_DEFAULT: u32 = 256;
 const QWEN_NATIVE_MAX: u32 = 16384;
+// Qwen4-35B keeps the 3.8 trunk width but its own native knobs, so the two
+// engines tune independently.
+const QWEN4_PREFILL_CHUNK_ENV: &str = "DS4_QWEN4_PREFILL_CHUNK";
+const QWEN4_NATIVE_DEFAULT: u32 = 256;
+const QWEN4_NATIVE_MAX: u32 = 16384;
 // Bonsai's native chunk knob: DS4_QWEN35_PREFILL_CHUNK, 512 by default and
 // capped at 1024 by the native prefill arena.
 const QWEN35_PREFILL_CHUNK_ENV: &str = "DS4_QWEN35_PREFILL_CHUNK";
@@ -1683,6 +1688,7 @@ fn family_native_limit(caps: ServingCaps) -> u32 {
         ModelFamily::Mimo2 => MIMO_NATIVE_MAX,
         ModelFamily::NaiveN05 => crate::naive::PREFILL_MAX,
         ModelFamily::Qwen4Exp => QWEN_NATIVE_MAX,
+        ModelFamily::Qwen4 => QWEN4_NATIVE_MAX,
         ModelFamily::Qwen35 => QWEN35_NATIVE_MAX,
         ModelFamily::Step37 => STEP_NATIVE_MAX,
         ModelFamily::Ling3Vl => LING_NATIVE_MAX,
@@ -1750,6 +1756,12 @@ fn family_native_chunk(caps: ServingCaps, ctx: u32) -> u32 {
             QWEN_NATIVE_DEFAULT,
             1,
             QWEN_NATIVE_MAX,
+        ),
+        ModelFamily::Qwen4 => env_u32(
+            QWEN4_PREFILL_CHUNK_ENV,
+            QWEN4_NATIVE_DEFAULT,
+            1,
+            QWEN4_NATIVE_MAX,
         ),
         ModelFamily::Qwen35 => env_u32(
             QWEN35_PREFILL_CHUNK_ENV,

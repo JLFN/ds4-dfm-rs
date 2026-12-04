@@ -177,7 +177,7 @@ pub fn dots3_layer_is_full_attention(shape: &Shape, il: u32) -> bool {
 
 /// C `ds4_qwen4exp_layer_is_full_attention`.
 pub fn qwen4exp_layer_is_full_attention(shape: &Shape, il: u32) -> bool {
-    shape.family == ModelFamily::Qwen4Exp
+    matches!(shape.family, ModelFamily::Qwen4Exp | ModelFamily::Qwen4)
         && il < shape.n_layer
         && shape.n_swa_period != 0
         && (il % shape.n_swa_period) == 3
@@ -1016,6 +1016,7 @@ pub fn bind_names(shape: &Shape) -> Vec<BindName> {
                 bind_glm53_layer(&mut out, shape, il);
             }
         }
+        ModelFamily::Qwen4 => return crate::qwen4_35b::bind::bind_names(shape),
         ModelFamily::Qwen4Exp => {
             req(&mut out, "token_embd.weight");
             req(&mut out, "output.weight");

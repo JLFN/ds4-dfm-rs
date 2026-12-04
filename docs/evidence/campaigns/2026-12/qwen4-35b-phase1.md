@@ -181,17 +181,111 @@ The 3.8 C tests that need an artifact cannot run here; no 3.8 GGUF or SSD-PLE
 root exists on this host. The 35B validator must not be read as a 3.8
 regression signal, but the 3.8 literals are numerically identical.
 
+## Unit 2: Qwen4 family split
+
+The operator direction is that Qwen4-35B-A3B is its own family and shape,
+built like Gemma4; Qwen3.8 keeps `qwen4exp` and `ModelFamily::Qwen4Exp`
+exclusively. The 3.8 files stay byte-clean: no Qwen4 constant or branch
+enters `validate_qwen4exp`, `expected_qwen4exp`, `ds4_ple.*`,
+`cuda/qwen38_ple.cu`, or the 3.8 bind/layout bodies. Shared files receive
+registration arms only.
+
+Family and shape:
+
+- `ModelFamily::Qwen4 = 25`, oracle name `qwen4`
+  (`crates/ds4-core/src/shape.rs:48`).
+- `SHAPE_QWEN4_35B.family = ModelFamily::Qwen4`
+  (`crates/ds4-core/src/shape.rs:1138`).
+- `Variant::Qwen4_35B` stays 29 and `n_layer` stays 40, so the variant and
+  identity output are unchanged.
+
+Family-owned files, all new:
+
+| File | Contents |
+| --- | --- |
+| `crates/ds4-core/src/qwen4_35b/metadata.rs` | the 35B GGUF validator moved out of `validate.rs`; `validate_metadata(g, shape)` |
+| `crates/ds4-core/src/qwen4_35b/bind.rs` | the 911-name bind catalog, derived from the same per-block script as the layout |
+| `crates/ds4-core/src/qwen4_35b/layout.rs` | 911 `LayoutSpec` entries, IQ4_XS/IQ4_NL-aware `Qwen4Matrix` and `Qwen4Plain` classes |
+
+Shared registration points:
+
+- `validate.rs`: `ModelFamily::Qwen4 => qwen4_35b::metadata::validate_metadata`;
+  the 35B match arm is gone from `validate_qwen4exp`, and the shared
+  `req_*`/`expect_*`/`array_*` helpers are `pub(crate)` so the family module
+  can reuse them.
+- `bind.rs`: `ModelFamily::Qwen4 => qwen4_35b::bind::bind_names` and
+  `--bind-names qwen4-35b` resolves the variant.
+- `layout.rs`: `ModelFamily::Qwen4 => qwen4_35b::layout::layouts`, plus
+  `Qwen4` in the per-block gate/up parity check.
+- `bind.rs:179`: `qwen4exp_layer_is_full_attention` now admits both
+  `Qwen4Exp` and `Qwen4`. The family split had silently disabled the
+  3-then-1 schedule for the 35B, and the first real validator run reported
+  `layer-type 3`. The helper keeps the Qwen3.8 body untouched; it is a
+  shared predicate.
+- `serving.rs`: a dedicated `ModelFamily::Qwen4` caps arm with persistent
+  banks, partial reuse, embedded MTP, `ctx_max` from the shape
+  (1,048,576), and every qualified field `None`; the 3.8 arm is not
+  extended. `native_prefill_env` reports `DS4_QWEN4_PREFILL_CHUNK`;
+  `serving_host.rs` reads it with defaults 256 and a 16,384 cap.
+- `tok.rs`: `Qwen4` joins the Qwen ChatML load-specials, chat-carriage,
+  stop-set and special-token arms, but not the declared NFC input transform.
+  `tokenizer.ggml.pre = qwen4` still keeps the source transform off, so the
+  text path falls back to the pre-4 splitter (`qwen4exp::enabled` requires
+  `qwen4exp`). C tokenizer parity has no `qwen4` family, so the C-family
+  list in `tests/tokenizer.rs` is unchanged; the Rust arms exist and compile.
+- `crates/ds4-server/src/worker_run.rs`,
+  `crates/ds4-cli/src/session_exec.rs`: the worker hidden width follows the
+  `Qwen4Exp` arm (`n_embd`).
+- `tests/parity/catalog_c_oracle.c`: the 35B identify line is now
+  `family=25 variant=29`. The C shape oracle does not dump the 35B shape, so
+  it is unchanged.
+
+### Acceptance
+
+```
+$ ./ds4 -m <UD-IQ4_XS part 000000> --identify
+name=Qwen4-35B-A3B family=25 variant=29 model_id=29 arch=qwen4exp n_layer=40 n_embd=2048 n_vocab=248320 split_count=2 n_kv=70 n_tensors=911 alignment=32
+$ ./ds4 -m <UD-IQ4_XS part 000000> --validate
+ok
+```
+
+`cargo test -p ds4-core --test shape --test catalog --test bind --test
+tokenizer`: 19 + 5 + 1 + 7 pass. `cargo test -p ds4-core --lib serving`:
+252 pass. `make ds4 CUDA_ARCH=sm_89`: exit 0.
+
+`--bind-names qwen4-35b` and `--layout qwen4-35b` each list 911 entries; the
+name set is identical to `tests/fixtures/qwen4-35b/tensor-names.txt`
+(sorted diff empty). Blocks 0 through 40 are present, every block carries
+the MoE tensors, and the six `ple_*` tensors appear only on `blk.1`.
+
+The Phase 1 acceptance block above records the pre-split binary
+(`family=5`); this section is the post-split output at the same artifact.
+
+### Gaps left for later phases
+
+- The per-bank graph estimate in `serving_host.rs` still covers only
+  `Qwen4Exp` with the 3.8 constants `QWEN_GRAPH_LOWRANK = 320`,
+  `QWEN_GDN_KEY_HEADS = 16`, `QWEN_GDN_VALUE_HEADS = 48`. A 35B quote would
+  need those three derived from `hc_lowrank`, `linear_key_head_count` and
+  `linear_value_head_count` (35B: 256/16/32). Until then a Qwen4 resident
+  quote charges no per-bank graph; this is a Phase 4/5 item, not a Unit 2
+  one.
+- PLE row 128, the C variant/shape, the converter and the 12 GiB cache
+  remain Phases 2 through 5.
+
 ## Open items
 
 1. `ds4.c` has no `DS4_VARIANT_QWEN4_35B` and no shape arm; the host shape
    install switch (`ds4.c:3058` (switch at 3062)) dies on variant 29, so any load fails until
    Phase 3/4 adds the native shape and enum.
-2. `layout.rs:1535` and `serving_host.rs:310-316` still hardcode 48/320/16 for
-   tensor layout and the graph estimate (Phases 3 and 5).
+2. `serving_host.rs:310-316` still hardcodes 48/320/16 for the Qwen graph
+   estimate; the 35B tensor layout itself now comes from
+   `qwen4_35b/layout.rs` (Phases 4 and 5).
 3. PLE row width is still a 160 literal in `ds4_ple.h`, `ds4_ple.c`,
    `cuda/qwen38_ple.cu` (Phase 2).
 4. The Unsloth GGUF writes `tokenizer.ggml.pre = qwen4`; `crates/ds4-core/src/tok/qwen4exp.rs:9`
    requires `qwen4exp`, so the input transform is off for that artifact
-   (Phase 4 converter decision).
+   (Phase 4 converter decision). The Qwen4 family arms added in Unit 2 make
+   the fallback deliberate and panic-free.
 5. `prefill`/decode performance, the artifact conversion and the 12 GiB
    expert cache are untouched.
