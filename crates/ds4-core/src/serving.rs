@@ -4,7 +4,7 @@
 //! Forced options that a family cannot run become errors, not silent fallback.
 
 use crate::identify::Identified;
-use crate::shape::{ModelFamily, Shape, Variant, SHAPE_INKLING_SMALL, SHAPE_QWEN38_FLASH_NEXT};
+use crate::shape::{shape_for_variant, ModelFamily, Shape, Variant, SHAPE_INKLING_SMALL};
 use crate::Backend;
 use serde_json::{json, Value};
 use std::ffi::OsStr;
@@ -911,8 +911,17 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             spec_lane: SpecLane::Bank,
             spec_draft_min: 2,
             host: HostNeed::Cuda,
-            ctx_max: Some(SHAPE_QWEN38_FLASH_NEXT.rope_orig_ctx as u32 * QWEN_YARN_MAX_FACTOR),
-            qualified_ctx: Some(262144),
+            // 3.8 has served gates at 4x its trained context. The 35B artifact
+            // declares rope_type "default" with no extension qualified, so its
+            // cap stays at the native 1M until a gate exists.
+            ctx_max: Some(match variant {
+                Variant::Qwen38FlashNext => {
+                    shape_for_variant(variant).rope_orig_ctx as u32 * QWEN_YARN_MAX_FACTOR
+                }
+                _ => shape_for_variant(variant).rope_orig_ctx as u32,
+            }),
+            // Only the 3.8 artifact has served gates so far.
+            qualified_ctx: (variant == Variant::Qwen38FlashNext).then_some(262144),
             qualified_banks: Some(2),
             qualified_prompt: None,
             media_serial: false,
@@ -1822,6 +1831,7 @@ impl ServingCaps {
             Variant::Kexaone236B => "k-exaone",
             Variant::Dots3NotePrev => "dots3-note",
             Variant::Qwen38FlashNext => "qwen4exp",
+            Variant::Qwen4_35B => "qwen4exp-35b",
             Variant::Glm53Flash => "glm5-next",
             Variant::Glm53FlashVq => "GLM-5.3-Flash-VQ",
             Variant::Ling31FlashVq => "ling31_vq",
@@ -3024,6 +3034,7 @@ fn qualified_note(caps: ServingCaps) -> &'static str {
         Variant::Qwen38FlashNext => {
             "common UX baseline; configured values and verified combinations differ"
         }
+        Variant::Qwen4_35B => "shape and validator only; artifact, PLE and serving gates are unqualified",
         Variant::IQuestQ1 => "8K/two-bank thinking HTTP passed at chunk 128 with short prompts and MTP off/on (draft 3, margin 0); plan bounds stay unqualified because reasoning and margin are not represented; no-thinking output, other shapes and 512K remain unqualified",
         Variant::Mimo26Flash => {
             "512K serial text and 256K serial media/DFlash are prior gates. With MTP off, 256K two-bank text plus serial media passed bounded checks at chunk 2048 with Q8 repack off, including live partial reuse and restart disk continuation. 1M one-bank text passed a bounded 1,040,506-token prompt; two banks did not fit. 512K two-bank media exceeds Spark memory"

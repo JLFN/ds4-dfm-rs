@@ -384,7 +384,18 @@ static void identify(const ds4_model *m)
         return;
     }
     if (ds4_streq(arch, "qwen4exp")) {
-        printf("IDENTIFY Qwen3.8-Flash-Next family=5 variant=6\n");
+        /* Two artifacts share the arch string: block_count/expert_count pick
+         * the variant. Mirrors shape::route_architecture_gguf. */
+        uint32_t layers = 0, experts = 0;
+        bool have = model_get_u32(m, "qwen4exp.block_count", &layers) &&
+                    model_get_u32(m, "qwen4exp.expert_count", &experts);
+        if (have && layers == 48 && experts == 512) {
+            printf("IDENTIFY Qwen3.8-Flash-Next family=5 variant=6\n");
+        } else if (have && (layers == 40 || layers == 41) && experts == 256) {
+            printf("IDENTIFY Qwen4-35B-A3B family=5 variant=29\n");
+        } else {
+            printf("ERROR unsupported-arch qwen4exp\n");
+        }
         return;
     }
     if (ds4_streq(arch, "glm5-next")) {

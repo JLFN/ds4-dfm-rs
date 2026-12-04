@@ -612,7 +612,9 @@ static const char *arch_route(const char *arch)
     if (strcmp(arch, "motif3") == 0) return DS4_SHAPE_MOTIF3.name;
     if (strcmp(arch, "dots3note") == 0 || strcmp(arch, "dots3-note") == 0)
         return DS4_SHAPE_DOTS3_NOTE_PREV.name;
-    if (strcmp(arch, "qwen4exp") == 0) return DS4_SHAPE_QWEN38_FLASH_NEXT.name;
+    /* Two qwen4exp artifacts share the arch string; the route is a metadata
+     * selector, so the string alone resolves to no fixed shape. */
+    if (strcmp(arch, "qwen4exp") == 0) return "qwen4exp-select";
     if (strcmp(arch, "glm5-next") == 0) return DS4_SHAPE_GLM53_FLASH.name;
     if (strcmp(arch, "k2-horizon") == 0) return DS4_SHAPE_K2_HORIZON_375B.name;
     return "unsupported";

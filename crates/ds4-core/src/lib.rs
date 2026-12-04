@@ -55,6 +55,7 @@ mod payload;
 mod ple;
 mod progress;
 mod qwen35;
+mod qwen4_35b;
 mod sample;
 mod serving;
 mod serving_check;

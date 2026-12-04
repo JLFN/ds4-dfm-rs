@@ -12,13 +12,13 @@ use crate::bind::{
 };
 use crate::gguf::{
     GgufError, GgufFile, GGUF_VALUE_BOOL, GGUF_VALUE_FLOAT32, GGUF_VALUE_FLOAT64, GGUF_VALUE_INT32,
-    GGUF_VALUE_STRING, GGUF_VALUE_UINT32,
+    GGUF_VALUE_STRING, GGUF_VALUE_UINT32, GGUF_VALUE_UINT64,
 };
-use crate::identify::{identify_file, IdentifyError};
+use crate::identify::{identify_file, route_architecture_gguf, IdentifyError};
 use crate::shape::{
-    route_architecture, ArchRoute, ModelFamily, Shape, Variant, SHAPE_DOTS3_NOTE_PREV, SHAPE_FLASH,
-    SHAPE_GLM53_FLASH, SHAPE_K2_HORIZON_375B, SHAPE_KEXAONE_236B, SHAPE_MOTIF3, SHAPE_PRO,
-    SHAPE_QWEN35, SHAPE_QWEN38_FLASH_NEXT, SHAPE_SOLAR_OPEN2_250B,
+    ArchRoute, ModelFamily, Shape, Variant, SHAPE_DOTS3_NOTE_PREV, SHAPE_FLASH, SHAPE_GLM53_FLASH,
+    SHAPE_K2_HORIZON_375B, SHAPE_KEXAONE_236B, SHAPE_MOTIF3, SHAPE_PRO, SHAPE_QWEN35,
+    SHAPE_QWEN38_FLASH_NEXT, SHAPE_QWEN4_35B, SHAPE_SOLAR_OPEN2_250B,
 };
 use crate::tensors::TensorInventory;
 
@@ -226,6 +226,28 @@ fn has_key(g: &GgufFile, key: &str) -> bool {
     g.kv_entries()
         .iter()
         .any(|e| g.key_bytes(e) == key.as_bytes())
+}
+
+/// UINT64 array reader. The PLE layer multipliers are 64-bit in the GGUF
+/// (llama-hparams.h:412) while every other PLE table is 32-bit.
+fn array_u64s(g: &GgufFile, key: &'static str, len: u64) -> Result<Vec<u64>, ValidateError> {
+    let arr = g
+        .get_array(key)
+        .ok_or(ValidateError::TokenKey("missing-array", key.into()))?;
+    if arr.len != len || arr.typ != GGUF_VALUE_UINT64 {
+        return Err(ValidateError::TokenKey("array-shape", key.into()));
+    }
+    let mut out = Vec::with_capacity(len as usize);
+    let mut pos = arr.data_pos;
+    for _ in 0..len {
+        let bytes = g
+            .as_bytes()
+            .get(pos..pos + 8)
+            .ok_or(ValidateError::Gguf(GgufError::Truncated))?;
+        out.push(u64::from_le_bytes(bytes.try_into().unwrap()));
+        pos += 8;
+    }
+    Ok(out)
 }
 
 fn array_nonnegative_u32s(
@@ -1500,6 +1522,9 @@ fn validate_qwen_external_ple(g: &GgufFile) -> Result<(), ValidateError> {
 }
 
 fn validate_qwen4exp(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
+    if shape.variant == Variant::Qwen4_35B {
+        return validate_qwen4exp_35b(g, shape);
+    }
     let u32s = [
         ("block_count", "qwen4exp.block_count", shape.n_layer),
         (
@@ -1583,12 +1608,12 @@ fn validate_qwen4exp(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
         (
             "attention.linear_key_head_count",
             "qwen4exp.attention.linear_key_head_count",
-            16,
+            shape.linear_key_head_count,
         ),
         (
             "attention.linear_value_head_count",
             "qwen4exp.attention.linear_value_head_count",
-            48,
+            shape.linear_value_head_count,
         ),
         (
             "attention.linear_key_length",
@@ -1623,14 +1648,14 @@ fn validate_qwen4exp(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
         (
             "hyper_connection.lowrank",
             "qwen4exp.hyper_connection.lowrank",
-            320,
+            shape.hc_lowrank,
         ),
         ("ple.ngram_size", "qwen4exp.ple.ngram_size", 3),
         ("ple.heads_per_ngram", "qwen4exp.ple.heads_per_ngram", 8),
         (
             "ple.ngram_vocab_size_base",
             "qwen4exp.ple.ngram_vocab_size_base",
-            20_000_000,
+            shape.ngram_vocab_size_base,
         ),
         ("ple.ngram_parts", "qwen4exp.ple.ngram_parts", 128),
         (
@@ -1771,6 +1796,289 @@ fn validate_qwen4exp(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
     ] {
         if array_nonnegative_u32s(g, key, 1)? != [want] {
             return Err(mismatch(key));
+        }
+    }
+    Ok(())
+}
+
+/// Qwen4-35B-A3B carries the same hybrid trunk at 40 blocks / 256 experts.
+/// Its Unsloth GGUF names three keys differently from the 3.8 artifact
+/// (`hyper_connection.low_rank`, `embedding_length_per_layer_input`, and the
+/// boolean `attention.recurrent_layers` instead of `attention.layer_types`),
+/// keeps the MTP block either embedded (`block_count` 41, `blk.40.nextn`) or
+/// in the separate `mtp.blk.0` namespace (40), and moves the vision tower to
+/// a sidecar mmproj. Vision and MTP keys are checked only when present; the
+/// five family widths come from the shape, not from literals.
+fn validate_qwen4exp_35b(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
+    use crate::qwen4_35b::{HEADS_PER_NGRAM, NGRAM_SIZE, PLE_CONV_KERNEL, PLE_LAYER_ZERO_BASED};
+
+    let trunk = shape.n_layer;
+    let embedded = trunk + shape.n_nextn_predict;
+    let blocks = req_u32(g, "qwen4exp.block_count")?;
+    if blocks != trunk && blocks != embedded {
+        return Err(mismatch("qwen4exp.block_count"));
+    }
+
+    let u32s = [
+        (
+            "embedding_length",
+            "qwen4exp.embedding_length",
+            shape.n_embd,
+        ),
+        (
+            "attention.head_count",
+            "qwen4exp.attention.head_count",
+            shape.n_head,
+        ),
+        (
+            "attention.head_count_kv",
+            "qwen4exp.attention.head_count_kv",
+            shape.n_head_kv,
+        ),
+        (
+            "attention.key_length",
+            "qwen4exp.attention.key_length",
+            shape.n_head_dim,
+        ),
+        (
+            "attention.value_length",
+            "qwen4exp.attention.value_length",
+            shape.n_value_dim,
+        ),
+        (
+            "rope.dimension_count",
+            "qwen4exp.rope.dimension_count",
+            shape.n_rot,
+        ),
+        ("expert_count", "qwen4exp.expert_count", shape.n_expert),
+        (
+            "expert_used_count",
+            "qwen4exp.expert_used_count",
+            shape.n_expert_used,
+        ),
+        (
+            "expert_feed_forward_length",
+            "qwen4exp.expert_feed_forward_length",
+            shape.n_ff_exp,
+        ),
+        (
+            "expert_shared_feed_forward_length",
+            "qwen4exp.expert_shared_feed_forward_length",
+            shape.n_ff_shexp,
+        ),
+        (
+            "nextn_predict_layers",
+            "qwen4exp.nextn_predict_layers",
+            shape.n_nextn_predict,
+        ),
+        (
+            "full_attention_interval",
+            "qwen4exp.full_attention_interval",
+            shape.n_swa_period,
+        ),
+        (
+            "attention.indexer.head_count",
+            "qwen4exp.attention.indexer.head_count",
+            shape.n_indexer_head,
+        ),
+        (
+            "attention.indexer.key_length",
+            "qwen4exp.attention.indexer.key_length",
+            shape.n_indexer_head_dim,
+        ),
+        (
+            "attention.indexer.top_k",
+            "qwen4exp.attention.indexer.top_k",
+            shape.n_indexer_top_k,
+        ),
+        (
+            "hyper_connection.count",
+            "qwen4exp.hyper_connection.count",
+            shape.n_hc,
+        ),
+        (
+            "hyper_connection.low_rank",
+            "qwen4exp.hyper_connection.low_rank",
+            shape.hc_lowrank,
+        ),
+        (
+            "ssm.conv_kernel",
+            "qwen4exp.ssm.conv_kernel",
+            shape.n_ssm_conv,
+        ),
+        (
+            "ssm.state_size",
+            "qwen4exp.ssm.state_size",
+            shape.n_kda_head_dim,
+        ),
+        (
+            "ssm.group_count",
+            "qwen4exp.ssm.group_count",
+            shape.linear_key_head_count,
+        ),
+        (
+            "ssm.time_step_rank",
+            "qwen4exp.ssm.time_step_rank",
+            shape.linear_value_head_count,
+        ),
+        (
+            "ssm.inner_size",
+            "qwen4exp.ssm.inner_size",
+            shape.linear_value_head_count * shape.n_kda_head_dim,
+        ),
+        (
+            "embedding_length_per_layer_input",
+            "qwen4exp.embedding_length_per_layer_input",
+            shape.ple_row_dim,
+        ),
+        ("ple.ngram_size", "qwen4exp.ple.ngram_size", NGRAM_SIZE),
+        (
+            "ple.heads_per_ngram",
+            "qwen4exp.ple.heads_per_ngram",
+            HEADS_PER_NGRAM,
+        ),
+        // No `ple.embedding_length`: the 35B GGUF drops it and llama.cpp
+        // reads the PLE row width from `embedding_length_per_layer_input`.
+        (
+            "ple.conv_kernel",
+            "qwen4exp.ple.conv_kernel",
+            PLE_CONV_KERNEL,
+        ),
+    ];
+    for (name, key, want) in u32s {
+        expect_u32(name, req_u32(g, key)?, want)?;
+    }
+
+    expect_u64(
+        "context_length",
+        req_u64c(g, "qwen4exp.context_length")?,
+        shape.rope_orig_ctx,
+    )?;
+    expect_f32(
+        "attention.layer_norm_rms_epsilon",
+        req_f32(g, "qwen4exp.attention.layer_norm_rms_epsilon")?,
+        shape.rms_eps,
+    )?;
+    expect_f32(
+        "rope.freq_base",
+        req_f32(g, "qwen4exp.rope.freq_base")?,
+        shape.rope_freq_base,
+    )?;
+
+    // The rotary sections cover the rotated half (partial_rotary_factor 0.25).
+    let sections = array_nonnegative_u32s(g, "qwen4exp.rope.dimension_sections", 4)?;
+    if sections.iter().sum::<u32>() != shape.n_rot / 2 {
+        return Err(mismatch("qwen4exp.rope.dimension_sections"));
+    }
+
+    // `recurrent_layers` is the inverse of `layer_types`: true is a linear
+    // (gated delta-net) block. Trunk blocks follow the 3-then-1 schedule; an
+    // embedded nextn block is full attention (config.json mtp.layer_types).
+    let arr = g
+        .get_array("qwen4exp.attention.recurrent_layers")
+        .ok_or(ValidateError::TokenKey(
+            "missing-array",
+            "qwen4exp.attention.recurrent_layers".into(),
+        ))?;
+    // llama.cpp reads this array at `n_layer_all` (block_count) entries; when
+    // absent it derives the same schedule plus a full-attention nextn block.
+    if arr.typ != GGUF_VALUE_BOOL || arr.len != u64::from(blocks) {
+        return Err(ValidateError::TokenKey(
+            "array-shape",
+            "qwen4exp.attention.recurrent_layers".into(),
+        ));
+    }
+    for (il, recurrent) in g.array_bools(&arr)?.into_iter().enumerate() {
+        let il = il as u32;
+        let full = il >= trunk || qwen4exp_layer_is_full_attention(shape, il);
+        if recurrent == full {
+            return Err(ValidateError::TokenLayer("layer-type", il));
+        }
+    }
+
+    if array_nonnegative_u32s(g, "qwen4exp.ple.layers", 1)? != [PLE_LAYER_ZERO_BASED] {
+        return Err(mismatch("qwen4exp.ple.layers"));
+    }
+    // One 64-bit multiplier per n-gram order (qwen4exp.cpp:128).
+    array_u64s(g, "qwen4exp.ple.layer_multipliers", u64::from(NGRAM_SIZE))?;
+
+    // Per-ngram-head tables: one vocabulary per n-gram order above one, so
+    // (ngram_size - 1) * heads_per_ngram heads; each starts where the
+    // previous one ends (qwen4exp.cpp:116).
+    let heads = u64::from((NGRAM_SIZE - 1) * HEADS_PER_NGRAM);
+    let offsets = array_u64s(g, "qwen4exp.ple.head_offsets", heads)?;
+    let sizes = array_u64s(g, "qwen4exp.ple.head_vocab_sizes", heads)?;
+    if offsets.first() != Some(&0) {
+        return Err(mismatch("qwen4exp.ple.head_offsets"));
+    }
+    let base = u64::from(shape.ngram_vocab_size_base);
+    for i in 0..sizes.len() {
+        if sizes[i] < base {
+            return Err(mismatch("qwen4exp.ple.head_vocab_sizes"));
+        }
+        if let Some(next) = offsets.get(i + 1) {
+            if *next != offsets[i] + sizes[i] {
+                return Err(mismatch("qwen4exp.ple.head_offsets"));
+            }
+        }
+    }
+
+    // The 35B GGUF has no `qwen4exp.vocab_size`; the token table is the
+    // vocabulary.
+    let tokens = g
+        .get_array("tokenizer.ggml.tokens")
+        .ok_or_else(|| missing("tokenizer.ggml.tokens"))?;
+    expect_u64(
+        "tokenizer.ggml.tokens",
+        tokens.len,
+        u64::from(shape.n_vocab),
+    )?;
+
+    if has_key(g, "qwen4exp.mtp.present") {
+        expect_bool("mtp.present", req_bool(g, "qwen4exp.mtp.present")?, true)?;
+    }
+    if has_key(g, "qwen4exp.vision.present") {
+        expect_bool(
+            "vision.present",
+            req_bool(g, "qwen4exp.vision.present")?,
+            true,
+        )?;
+        for (name, key, want) in [
+            ("vision.block_count", "qwen4exp.vision.block_count", 27),
+            (
+                "vision.embedding_length",
+                "qwen4exp.vision.embedding_length",
+                1152,
+            ),
+            (
+                "vision.feed_forward_length",
+                "qwen4exp.vision.feed_forward_length",
+                4304,
+            ),
+            ("vision.head_count", "qwen4exp.vision.head_count", 16),
+            (
+                "vision.output_embedding_length",
+                "qwen4exp.vision.output_embedding_length",
+                shape.n_embd,
+            ),
+            ("vision.patch_size", "qwen4exp.vision.patch_size", 16),
+            (
+                "vision.temporal_patch_size",
+                "qwen4exp.vision.temporal_patch_size",
+                2,
+            ),
+            (
+                "vision.spatial_merge_size",
+                "qwen4exp.vision.spatial_merge_size",
+                2,
+            ),
+            (
+                "vision.position_count",
+                "qwen4exp.vision.position_count",
+                2304,
+            ),
+        ] {
+            expect_u32(name, req_u32(g, key)?, want)?;
         }
     }
     Ok(())
@@ -2131,7 +2439,8 @@ pub fn dump_validate(path: &std::path::Path) -> String {
     match GgufFile::open(path) {
         Ok(g) => {
             let arch = g.get_string("general.architecture");
-            match route_architecture(arch) {
+            match route_architecture_gguf(&g) {
+                ArchRoute::Qwen4ExpSelect => unreachable!("resolved by route_architecture_gguf"),
                 ArchRoute::Unsupported => {
                     let a = arch.unwrap_or(b"");
                     return format!("unsupported-arch {}\n", String::from_utf8_lossy(a));
@@ -2151,6 +2460,7 @@ pub fn dump_validate(path: &std::path::Path) -> String {
                         Variant::Kexaone236B => SHAPE_KEXAONE_236B,
                         Variant::Dots3NotePrev => SHAPE_DOTS3_NOTE_PREV,
                         Variant::Qwen38FlashNext => SHAPE_QWEN38_FLASH_NEXT,
+                        Variant::Qwen4_35B => SHAPE_QWEN4_35B,
                         Variant::Qwen35_27B => SHAPE_QWEN35,
                         Variant::Glm53Flash => SHAPE_GLM53_FLASH,
                         Variant::Glm53FlashVq => crate::shape::SHAPE_GLM53_VQ,
