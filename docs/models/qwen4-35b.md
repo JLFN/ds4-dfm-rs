@@ -1,9 +1,11 @@
 # Qwen4-35B-A3B (qwen4exp)
 
-Status 2026-12-04: Phase 1 shape and validator, Unit 2 family split and
-Phase 2 native PLE row width are landed; Phase 3 artifact conversion is in
-progress. The model is not served yet: the C variant, the shape install and
-the switch registration are Phase 4.
+Status 2026-12-04: Phase 1 shape and validator, Unit 2 family split,
+Phase 2 native PLE row width, and the Phase 3 source map, PLE plan and
+metadata skeleton are landed. A metadata-only GGUF with all 911 tensor
+entries passes `./ds4 --validate`; the payload conversion is waiting for
+the pinned checkpoint download. The model is not served yet: the C variant,
+shape install and switch registration are Phase 4.
 
 ## Release
 

@@ -6,8 +6,10 @@ downloading under `/data/qwen4-35B-src/checkpoint`
 The converter, extractor and verifier are vendored byte-identical in
 `upstream/`. `source_map.py` builds and validates the 911-name map from
 the checkpoint's safetensors headers without the weights; `ple_sidecar.py`
-plans the sidecar and reads its hash controls. The merge staging and the
-35B metadata writer are not written yet.
+plans the sidecar and reads its hash controls; `convert_35b.py` supplies the
+35B metadata and tokenizer writers and a `--template-only` run produced a
+911-tensor skeleton that passes `./ds4 --validate`. The merge staging and
+the payload conversion are not done yet.
 
 ## Pins
 
@@ -128,6 +130,15 @@ and the real headers):
 - usable 160,003,086, padded 160,003,584, padding 498
 - payload 40,960,917,504, file bytes 40,961,048,576
 
+`convert_35b.py --template-only` (metadata skeleton):
+
+- 911 tensor infos, 79 KV pairs, 11,009,353 bytes
+- `./ds4 --identify` reports family=25 variant=29, n_tensors=911
+- `./ds4 --validate` prints ok
+- raw dims match `qwen4_35b/layout.rs`, including qkv_gate [2048,12288],
+  down_inject [8192,260], conv1d [4,8192], gate_exps [2048,512,256] and the
+  1-D shared gate [2048]
+
 ## Resolved against the real headers
 
 - `in_proj_qkv` [8192, 2048] + `in_proj_z` [4096, 2048] gives qkv_gate
@@ -154,17 +165,9 @@ and the real headers):
 1. Merge staging: `stage_merges.py` must read the 143 staged rows from the
    checkpoint and write `staged.safetensors` plus an index that adds those
    names, so the unmodified converter can read them as ordinary tensors.
-2. The 35B metadata writer. The vendored `add_metadata` is 3.8-only: it
-   writes `.hyper_connection.lowrank`, `.ple.embedding_length`, string
-   `layer_types` and the 3.8 attention keys. The 35B validator wants
-   `.hyper_connection.low_rank`, `embedding_length_per_layer_input`,
-   boolean `attention.recurrent_layers` (length 41), and the `ssm.*` keys.
-   It must also write `block_count` 41 (the embedded nextn block is
-   `blk.40`), and the tokenizer pre should be `qwen4` until Phase 4
-   decides on `qwen4exp` plus the NFC normalizer.
-3. The converter's `add_tokenizer` hardcodes `qwen2`; the 35B reader is
-   under `tokenizer-compat/`, so the wrapper must point at that file and
-   write the 35B chat template.
+2. The full conversion still needs the checkpoint; `--template-only` only
+   writes the metadata and tensor directory.
+3. `ple_sidecar.py --extract` writes the four BF16 files and their sha256.
 
 ## Commands
 
@@ -181,7 +184,12 @@ python3 ple_sidecar.py --model-dir /data/qwen4-35B-src/meta \
 
 # after the checkpoint and the staging/metadata layer exist
 python3 ple_sidecar.py ... --extract
-python3 upstream/convert_qwen4exp_gguf.py ...
+PYTHONPATH=/data/llama.cpp-b12992-src/gguf-py python3 convert_35b.py \
+  --model-dir /data/qwen4-35B-art/meta-staged \
+  --source-map /data/qwen4-35B-art/manifests/main-gguf-source-map.json \
+  --variant MQ-Q4K-SSD-PLE-BF16 \
+  --ple-plan /data/qwen4-35B-art/ple/ple-manifest.plan.json \
+  --out ... --artifact-manifest ...
 python3 upstream/verify_gguf_structure.py ...
 ```
 
