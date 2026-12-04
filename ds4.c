@@ -75911,7 +75911,14 @@ bool ds4_engine_supports_batching(ds4_engine *e) {
     // sync resumes at the common prefix. DSpark drafts there only.
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING2_VQ) {
         const char *enabled = getenv("DS4_INKLING2_BATCH");
+#ifdef DS4_NO_GPU
+        // The drafting predicate lives in ds4_inkling2_graph.inc, which a
+        // CPU-only build excludes; no CUDA engine exists there anyway.
+        (void)enabled;
+        return false;
+#else
         return e && e->backend == DS4_BACKEND_CUDA && !inkling2_drafting(e) && enabled && strcmp(enabled, "1") == 0;
+#endif
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ) {
         const char *enabled = getenv("DS4_XING41_BATCH");
