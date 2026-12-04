@@ -1,0 +1,77 @@
+# Qwen4-35B-A3B (qwen4exp)
+
+Status 2026-12-04: Phase 1 shape and validator, Unit 2 family split and
+Phase 2 native PLE row width are landed; Phase 3 artifact conversion is in
+progress. The model is not served yet: the C variant, the shape install and
+the switch registration are Phase 4.
+
+## Release
+
+| Item | Value |
+| --- | --- |
+| Source | `Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920` (Apache-2.0) |
+| Artifact under test | Unsloth `Qwen4-35B-A3B-UD-IQ4_XS`, 2 shards, 911 tensors, sha256 `3e3c24a5...` |
+| Worktree | `/data/ds4-dfm-rs-qwen4`, branch `Qwen4` |
+| Variant | `Variant::Qwen4_35B = 29`, `ModelFamily::Qwen4 = 25`, oracle `qwen4` |
+| Reference | llama.cpp `b12992`, `src/models/qwen4exp.cpp` |
+
+`qwen4exp` also names Qwen3.8-Flash-Next (48 blocks, 512 experts, hidden
+2560). The GGUF header separates them by `block_count` and `expert_count`;
+Qwen3.8 stays `ModelFamily::Qwen4Exp` and keeps its files byte-clean.
+
+## Geometry
+
+40 trunk blocks plus one embedded nextn block (`blk.40.nextn`, which the
+Unsloth GGUF counts as `block_count` 41), hidden 2048, 248,320 vocabulary,
+16 query / 2 KV heads at 256, 256 experts top-8 at width 512, shared expert
+512, full attention every 4th block (10 trunk + the nextn block), indexer
+4 x 128 top-2048, hyper-connections 4 with low rank 256, linear key/value
+heads 16/32 at 128, convolution 4, qk norm, rms/hc eps 1e-6, rope base 1e7,
+partial rotary 0.25 with sections [11,11,10], native context 1,048,576.
+Vision is a separate mmproj (27 blocks, 1152 wide, 4304 FF, 2304 positions).
+
+## Tensor contract
+
+The 911 names are exactly `crates/ds4-core/src/qwen4_35b/bind.rs` and
+`tests/fixtures/qwen4-35b/tensor-names.txt`:
+
+- two hyper-connection mixers per block, with the down and inject halves
+  merged into `hc_{attn,ffn}_down_inject` (reference
+  `qwen4exp.cpp:258-264`);
+- a linear block writes `attn_qkv_gate` (qkv + z gate), `ssm_conv1d`,
+  `ssm_dt`, `ssm_a`, `ssm_beta_alpha`, `ssm_norm`, `ssm_out`
+  (`qwen4exp.cpp:281-289`);
+- a full block writes `attn_q/k/v/output`, `attn_q_norm/k_norm` and
+  `indexer.q_proj/k_proj/q_norm/k_norm` (`qwen4exp.cpp:269-279`);
+- routed experts are one `ffn_gate_exps`, one `ffn_up_exps` and one
+  `ffn_down_exps` (no 3.8-style 128-column down tail; the expert width is
+  exactly 512);
+- PLE tensors live on `blk.1` only (`qwen4exp.cpp:292-298`);
+- the nextn block is `blk.40.nextn.*` (`qwen4exp.cpp:320-334`).
+
+Layout classes in `qwen4_35b/layout.rs`: matrices are IQ4_XS, Q8_0, Q6_K,
+Q5_K, Q4_K or BF16; norms, scales and router biases are F32 or BF16.
+
+## PLE sidecar
+
+The ngram table is external. Row width 128 (2048 PLE values over 16 heads),
+128 parts x 1,250,028 rows, 4 physical files x 32 parts, 4096-byte
+alignment, 256-byte BF16 rows. Payload 40,960,917,504 bytes; padded file
+bytes 40,961,048,576. The 3.8 sidecar stays at 160/320 and keeps its exact
+aggregate checks. The native 128-row gather is `ds4_qwen4_ple.h` and
+`cuda/qwen4_ple.{h,cu}`; it is not wired into `ds4.c` until Phase 4.
+
+## Rows still open
+
+1. Phase 3: source map, PLE extraction, GGUF conversion and structural
+   verification; the merge cases and the 1-D shared gate are listed in
+   `tools/qwen4_35b/README.md`.
+2. Phase 4: `DS4_VARIANT_QWEN4_35B`, shape install, switch registration,
+   tokenizer pre/normalizer (`tokenizer.ggml.pre` must become `qwen4exp`
+   for the declared NFC input), template and vision.
+3. Phase 5: the 12 GiB bounded expert cache and its admission quote.
+4. Serving is unqualified; the per-bank graph quote still uses the 3.8
+   constants.
+
+Evidence: [Phase 0/1](../evidence/campaigns/2026-12/qwen4-35b-phase1.md),
+[Phase 2](../evidence/campaigns/2026-12/qwen4-35b-phase2-ple.md).
