@@ -33,6 +33,7 @@
 typedef struct {
     uint32_t logical_part;
     uint32_t row_stride_bytes;
+    uint32_t embedding_row_dimension;
     uint32_t physical_file_index;
     uint64_t global_row_start;
     uint64_t rows;
@@ -493,7 +494,9 @@ static bool manifest_parse_logical_part(
             part->row_stride_bytes = (uint32_t)value;
         } else if (json_key_eq(key, key_len, "embedding_row_dimension")) {
             bit = 1u << 7;
-            if (!json_u64(json, &value) || value != DS4_PLE_ROW_DIM) return false;
+            if (!json_u64(json, &value) || value == 0u ||
+                value > UINT32_MAX) return false;
+            part->embedding_row_dimension = (uint32_t)value;
         } else if (json_key_eq(key, key_len, "physical_file")) {
             bit = 1u << 8;
             if (!json_copy_string(json, part->physical_file, sizeof(part->physical_file))) return false;
@@ -856,8 +859,9 @@ static bool manifest_parse(ds4_ple_store *store, const char *data, size_t size,
             store->layout.row_stride_bytes = (uint32_t)stride;
         } else if (json_key_eq(key, key_len, "embedding_row_dimension")) {
             bit = TOP_ROW_DIM;
-            ok = manifest_expect_u64(&json, DS4_PLE_ROW_DIM);
-            store->layout.embedding_row_dimension = DS4_PLE_ROW_DIM;
+            uint64_t dim = 0;
+            ok = json_u64(&json, &dim) && dim > 0u && dim <= UINT32_MAX;
+            store->layout.embedding_row_dimension = (uint32_t)dim;
         } else if (json_key_eq(key, key_len, "ngram_size")) {
             bit = TOP_NGRAM;
             ok = manifest_expect_u64(&json, DS4_PLE_NGRAM_SIZE);
@@ -933,11 +937,17 @@ static bool manifest_parse(ds4_ple_store *store, const char *data, size_t size,
     const bool fp8 = store->layout.format_version == 2u;
     const uint64_t required = (UINT64_C(1) << (fp8 ? 26 : 24)) - 1u;
     if (seen != required) return ple_error(error, error_size, "PLE manifest is missing required top-level fields");
-    if ((fp8 && (strcmp(variant, "PLE-FP8") != 0 || strcmp(dtype, "FP8_E4M3FN") != 0 ||
-                 store->layout.row_stride_bytes != DS4_PLE_FP8_ROW_BYTES)) ||
-        (!fp8 && ((strcmp(variant, "MQ-Q5-SSD-PLE-BF16") != 0 &&
-                   strcmp(variant, "MQ-Q6-SSD-PLE-BF16") != 0) ||
-                  strcmp(dtype, "BF16") != 0 || store->layout.row_stride_bytes != DS4_PLE_ROW_BYTES))) {
+    const uint32_t row_dim = store->layout.embedding_row_dimension;
+    const uint32_t row_bytes = fp8
+        ? row_dim
+        : (row_dim <= UINT32_MAX / 2u ? row_dim * 2u : 0u);
+    const bool variant_ok = fp8
+        ? strcmp(variant, "PLE-FP8") == 0 && strcmp(dtype, "FP8_E4M3FN") == 0
+        : (strcmp(variant, "MQ-Q5-SSD-PLE-BF16") == 0 ||
+           strcmp(variant, "MQ-Q6-SSD-PLE-BF16") == 0) &&
+              strcmp(dtype, "BF16") == 0;
+    if (row_dim == 0u || store->layout.row_stride_bytes != row_bytes ||
+        !variant_ok) {
         return ple_error(error, error_size, "PLE version, variant, dtype and stride disagree");
     }
 
@@ -1016,12 +1026,26 @@ static bool manifest_validate_layout(ds4_ple_store *store,
                                      char *error, size_t error_size) {
     const uint32_t stride = store->layout.row_stride_bytes;
     const bool fp8 = store->layout.format_version == 2u;
-    if (store->layout.usable_vocabulary_rows != UINT64_C(320001446) ||
-        store->layout.padded_vocabulary_rows != UINT64_C(320001536) ||
-        store->layout.total_payload_bytes != UINT64_C(320001536) * stride ||
-        store->layout.total_file_bytes != (fp8 ? UINT64_C(51200393216) : UINT64_C(102400786432)))
-        return ple_error(error, error_size,
-                         "PLE manifest aggregate sizes do not match the storage reference");
+    if (store->layout.embedding_row_dimension == DS4_PLE_ROW_DIM) {
+        /* The published 3.8 sidecar has a fixed storage reference. */
+        if (store->layout.usable_vocabulary_rows != UINT64_C(320001446) ||
+            store->layout.padded_vocabulary_rows != UINT64_C(320001536) ||
+            store->layout.total_payload_bytes != UINT64_C(320001536) * stride ||
+            store->layout.total_file_bytes != (fp8 ? UINT64_C(51200393216) : UINT64_C(102400786432)))
+            return ple_error(error, error_size,
+                             "PLE manifest aggregate sizes do not match the storage reference");
+    } else {
+        /* Other artifacts carry their own row count, but the aggregate
+         * relations still have to hold. Phase 3 pins the 35B totals. */
+        const uint64_t padded = store->layout.padded_vocabulary_rows;
+        if (store->layout.usable_vocabulary_rows == 0 ||
+            padded < store->layout.usable_vocabulary_rows ||
+            padded > UINT64_MAX / stride ||
+            store->layout.total_payload_bytes != padded * stride ||
+            store->layout.total_file_bytes == 0)
+            return ple_error(error, error_size,
+                             "PLE manifest aggregate sizes are inconsistent");
+    }
 
     uint64_t row_cursor = 0;
     uint64_t payload_sum = 0;
@@ -1034,7 +1058,9 @@ static bool manifest_validate_layout(ds4_ple_store *store,
         if ((part->file_offset % DS4_PLE_PAGE_BYTES) != 0)
             return ple_error(error, error_size,
                              "PLE logical part %u is not page aligned", i);
-        if (part->row_stride_bytes != stride || part->rows > UINT64_MAX / stride ||
+        if (part->row_stride_bytes != stride ||
+            part->embedding_row_dimension != store->layout.embedding_row_dimension ||
+            part->rows > UINT64_MAX / stride ||
             part->payload_bytes != part->rows * stride)
             return ple_error(error, error_size,
                              "PLE logical part %u has an invalid payload", i);
@@ -1738,8 +1764,13 @@ ds4_ple_store *ds4_ple_store_open_host(
         return NULL;
     }
     const bool fp8 = host->version == 2u;
-    if ((!fp8 && host->version != 1u) ||
-        host->row_stride != (fp8 ? DS4_PLE_FP8_ROW_BYTES : DS4_PLE_ROW_BYTES)) {
+    uint32_t row_dim = 0;
+    if (fp8) {
+        row_dim = host->row_stride;
+    } else if (host->version == 1u && (host->row_stride & 1u) == 0u) {
+        row_dim = host->row_stride / 2u;
+    }
+    if (row_dim == 0u) {
         ple_error(error, error_size, "PLE host descriptor has an unknown format");
         return NULL;
     }
@@ -1752,7 +1783,7 @@ ds4_ple_store *ds4_ple_store_open_host(
     layout->format_version = host->version;
     layout->alignment_bytes = DS4_PLE_PAGE_BYTES;
     layout->row_stride_bytes = host->row_stride;
-    layout->embedding_row_dimension = DS4_PLE_ROW_DIM;
+    layout->embedding_row_dimension = row_dim;
     layout->logical_part_count = DS4_PLE_N_LOGICAL_PARTS;
     layout->physical_file_count = DS4_PLE_N_PHYSICAL_FILES;
     layout->usable_vocabulary_rows = host->usable_rows;
@@ -1802,6 +1833,7 @@ ds4_ple_store *ds4_ple_store_open_host(
         }
         part->logical_part = i;
         part->row_stride_bytes = host->row_stride;
+        part->embedding_row_dimension = row_dim;
         part->physical_file_index = src->file;
         part->global_row_start = src->row_start;
         part->rows = src->rows;
@@ -2106,8 +2138,12 @@ bool ds4_ple_store_read_row(
         size_t output_size,
         char *error,
         size_t error_size) {
-    if (!store || !output ||
-        output_size < DS4_PLE_ROW_BYTES)
+    if (!store || !output)
+        return ple_error(error, error_size,
+                         "PLE row output buffer is too small");
+    const uint32_t row_dim = store->layout.embedding_row_dimension;
+    if (row_dim == 0u ||
+        output_size < (size_t)row_dim * sizeof(uint16_t))
         return ple_error(error, error_size,
                          "PLE row output buffer is too small");
     ds4_ple_row_view view;
@@ -2116,7 +2152,7 @@ bool ds4_ple_store_read_row(
             error, error_size))
         return false;
     if (store->layout.format_version == 2u) {
-        for (uint32_t column = 0; column < DS4_PLE_ROW_DIM; column++) {
+        for (uint32_t column = 0; column < row_dim; column++) {
             const uint8_t code = column < view.segment_bytes[0]
                 ? view.segments[0][column]
                 : view.segments[1][column - view.segment_bytes[0]];

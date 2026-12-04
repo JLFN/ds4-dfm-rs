@@ -2726,6 +2726,12 @@ test-qwen4exp-tokenizer: tests/test_qwen4exp_tokenizer
 tests/test_qwen4exp_ple: tests/test_qwen4exp_ple.c ds4_ple.c ds4_ple.h
 	$(CC) $(CFLAGS) -I. -o $@ tests/test_qwen4exp_ple.c ds4_ple.c $(LDLIBS)
 
+tests/test_qwen4_ple_row128: tests/test_qwen4_ple_row128.c ds4_qwen4_ple.h
+	$(CC) $(CFLAGS) -I. -o $@ tests/test_qwen4_ple_row128.c $(LDLIBS)
+
+test-qwen4-ple-row128: tests/test_qwen4_ple_row128
+	./tests/test_qwen4_ple_row128
+
 test-qwen4exp-ple: tests/test_qwen4exp_ple
 	@test -n "$(DS4_QWEN4EXP_ROOT)" || \
 		{ echo "set DS4_QWEN4EXP_ROOT to the SSD-PLE artifact root" >&2; exit 2; }
@@ -2765,6 +2771,18 @@ test-qwen4exp-ple-cuda: tests/test_qwen4exp_ple_cuda
 	@test -n "$(DS4_QWEN4EXP_ROOT)" || \
 		{ echo "set DS4_QWEN4EXP_ROOT to the SSD-PLE artifact root" >&2; exit 2; }
 	./tests/test_qwen4exp_ple_cuda "$(DS4_QWEN4EXP_ROOT)"
+
+cuda/qwen4_ple.o: cuda/qwen4_ple.cu cuda/qwen4_ple.h ds4_qwen4_ple.h ds4_ple.h
+	$(NVCC) $(NVCCFLAGS) -I. $(DEPFLAGS) -c -o $@ $<
+
+tests/test_qwen4_ple_cuda.o: tests/test_qwen4_ple_cuda.cu cuda/qwen4_ple.h ds4_qwen4_ple.h ds4_ple.h
+	$(NVCC) $(NVCCFLAGS) -I. $(DEPFLAGS) -c -o $@ $<
+
+tests/test_qwen4_ple_cuda: tests/test_qwen4_ple_cuda.o cuda/qwen4_ple.o ds4_ple.o
+	$(NVCC) $(NVCCFLAGS) -o $@ $^ $(CUDA_LDLIBS)
+
+test-qwen4-ple-cuda: tests/test_qwen4_ple_cuda
+	./tests/test_qwen4_ple_cuda
 endif
 
 test-motif3-reference: tests/test_motif3_reference

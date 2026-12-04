@@ -26934,9 +26934,9 @@ static void qwen4exp_ple_lookahead(ds4_qwen_ple_ws *ws,
                 error[0] ? error : "store layout missing");
         return;
     }
-    /* Rows are 320 B at random offsets: ~1.08 pages each. */
+    /* Rows sit at random offsets: about one page each. */
     const uint64_t chunk_pages = (uint64_t)ws->capacity * DS4_PLE_N_HEADS *
-        (DS4_PLE_PAGE_BYTES + DS4_PLE_ROW_BYTES) / DS4_PLE_PAGE_BYTES;
+        (DS4_PLE_PAGE_BYTES + layout->row_stride_bytes) / DS4_PLE_PAGE_BYTES;
     const double chunk_mib =
         (double)chunk_pages * DS4_PLE_PAGE_BYTES / (1024.0 * 1024.0);
     fprintf(stderr,
