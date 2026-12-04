@@ -208,6 +208,34 @@ def add_tokenizer(writer, model_dir: Path) -> None:
     writer.add_chat_template((compat / "chat_template.jinja").read_text())
 
 
+def materialize_source(row, store):
+    """Read a source row, slice it, and reshape when the target differs.
+
+    The vendored converter only slices; the 35B needs a reshape for the
+    ALLOW_RESHAPE norms (1-D [n_embd*hc] to [hc, n_embd] torch order) and
+    the conv 3-D to 2-D squeeze. Element counts must match exactly.
+    """
+    tensor = store.load(row["source_name"])
+    if list(tensor.shape) != row["source_shape"]:
+        raise ValueError(
+            f"{row['source_name']}: loaded {list(tensor.shape)} != {row['source_shape']}")
+    source_slice = row.get("source_slice")
+    if source_slice is not None:
+        index = [slice(None)] * tensor.ndim
+        axis = int(source_slice["axis"])
+        index[axis] = slice(int(source_slice["start"]), int(source_slice["stop"]))
+        tensor = tensor[tuple(index)]
+    if list(tensor.shape) != row["shape"]:
+        count = 1
+        for dim in row["shape"]:
+            count *= int(dim)
+        if int(tensor.numel()) != count:
+            raise ValueError(
+                f"{row['name']}: {list(tensor.shape)} cannot reshape to {row['shape']}")
+        tensor = tensor.reshape(row["shape"])
+    return tensor.contiguous()
+
+
 def main() -> int:
     global PLE_PLAN
     argv = sys.argv
@@ -216,6 +244,7 @@ def main() -> int:
         PLE_PLAN = argv[index + 1]
         del argv[index:index + 2]
     upstream = load_upstream()
+    upstream.materialize_source = materialize_source
     license_sha = sha256_file(Path(argv[argv.index("--model-dir") + 1]) / "LICENSE")
     upstream.SOURCE_REPO = SOURCE_REPO
     upstream.SOURCE_REVISION = SOURCE_REVISION
