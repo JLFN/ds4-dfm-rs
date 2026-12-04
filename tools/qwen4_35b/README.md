@@ -1,10 +1,13 @@
 # Qwen4-35B-A3B artifact tooling
 
-Status 2026-12-04: Phase 3 started. The official checkpoint is downloading
-under `/data/qwen4-35B-src/checkpoint` (113,664,855,284 bytes, revision
-`849378c8db0d4537b7c6731738147378729d8920`). The converter, extractor and
-verifier are vendored byte-identical in `upstream/`. The source map and the
-PLE sidecar are not built yet; the design and the open questions are below.
+Status 2026-12-04: Phase 3 in progress. The official checkpoint is
+downloading under `/data/qwen4-35B-src/checkpoint`
+(113,664,855,284 bytes, revision `849378c8db0d4537b7c6731738147378729d8920`).
+The converter, extractor and verifier are vendored byte-identical in
+`upstream/`. `source_map.py` builds and validates the 911-name map from
+the checkpoint's safetensors headers without the weights; `ple_sidecar.py`
+plans the sidecar and reads its hash controls. The merge staging and the
+35B metadata writer are not written yet.
 
 ## Pins
 
@@ -41,9 +44,10 @@ shard, 160,003,584 rows total.
 - 4 physical files x 32 parts = 10,240,262,144 bytes each
 - total file bytes = 40,961,048,576; padding = 131,072 bytes
 
-The hash controls come from the checkpoint's `ngram_heads_offsets` and
-`ngram_heads_vocab_sizes` (I64, 16 entries) and `layer_multipliers` (I64, 3
-entries), not from the 3.8 values.
+The hash controls come from the checkpoint's I64 tensors. The planned
+sidecar has 160,003,086 usable rows and 160,003,584 padded rows (padding
+498), multipliers [23703573157769, 20109073645365, 8052911324071] and 16
+per-head sizes from 10,000,019 to 10,003,339.
 
 ## Source map rules
 
@@ -106,30 +110,78 @@ index, or a small wrapper that concatenates the sources before
 `writer.write_tensor_data`. The staging pre-pass keeps the upstream file
 unmodified and is the preferred shape.
 
-## Open questions to settle against the first GGUF
+## Built so far
 
-1. `ffn_gate_inp_shexp`: the reference wants a 1-D `{n_embd}` tensor
-   (`qwen4exp.cpp:312`), the source is 2-D `[1, 2048]`, and the 3.8 map
-   wrote it 2-D. Decide whether the converter squeezes it or the layout
-   accepts `[2048, 1]`.
-2. `ssm_conv1d` and `ple_conv1d`: source is `[dim, 1, 4]`, the reference
-   wants 2-D `{4, dim}`. Squeeze the middle axis.
-3. Quant classes for the 35B: routed experts Q4_K (gate/up/down; expert
-   width is exactly 512, so there is no 3.8-style 128-column tail), shared
-   expert and attention Q8_0, norms F32, hyper-connections BF16. Confirm
-   against `crates/ds4-core/src/qwen4_35b/layout.rs` and the ds4 quant
-   library before writing.
+`source_map.py` (checked against `tests/fixtures/qwen4-35b/tensor-names.txt`
+and the real headers):
+
+- 911 tensors, all names match the fixture, no duplicates
+- 123 Q4_K, 284 Q8_0, 305 F32, 199 BF16
+- 20.517 GiB payload for the Q4_K variant
+- 143 staged merges: 82 hyper-connection down+inject pairs, 60 qkv_gate and
+  beta+alpha pairs across the 30 linear blocks, 1 nextn eh_proj
+- 2 slices per full block (`gate_up_proj`, `index_qk_proj`)
+
+`ple_sidecar.py` (plan only):
+
+- 128 parts, 4 files, 1,250,028 rows per part, 128 values per row
+- usable 160,003,086, padded 160,003,584, padding 498
+- payload 40,960,917,504, file bytes 40,961,048,576
+
+## Resolved against the real headers
+
+- `in_proj_qkv` [8192, 2048] + `in_proj_z` [4096, 2048] gives qkv_gate
+  [12288, 2048], matching `qwen4_35b/layout.rs`.
+- `input_mix_weight_down` [256, 8192] + `block_inject_weight` [4, 8192]
+  gives down_inject [260, 8192].
+- `in_proj_b` + `in_proj_a` [32, 2048] each gives beta_alpha [64, 2048];
+  beta comes first (reference `qwen4exp.cpp:288`).
+- `fc_embedding` + `fc_hidden` [2048, 2048] each gives eh_proj
+  [4096, 2048].
+- `gate_up_proj` [256, 1024, 2048] splits on axis 1; `down_proj` is
+  [256, 2048, 512] with no tail.
+- `index_qk_proj` [640, 2048] splits on axis 0 into q [512, 2048] and
+  k [128, 2048].
+- 1-D `[8192]` hyper-connection and PLE norms are reshaped to
+  `[hc, n_embd]` so GGML ne is `[n_embd, hc]`, the canonical
+  `ALLOW_RESHAPE` form; the 1-D form is not emitted.
+- `conv1d` [8192, 1, 4] squeezes to [8192, 4] so GGML ne is [4, 8192].
+- `shared_expert_gate` [1, 2048] squeezes to [2048], the reference's
+  `{n_embd}`.
+
+## Still open
+
+1. Merge staging: `stage_merges.py` must read the 143 staged rows from the
+   checkpoint and write `staged.safetensors` plus an index that adds those
+   names, so the unmodified converter can read them as ordinary tensors.
+2. The 35B metadata writer. The vendored `add_metadata` is 3.8-only: it
+   writes `.hyper_connection.lowrank`, `.ple.embedding_length`, string
+   `layer_types` and the 3.8 attention keys. The 35B validator wants
+   `.hyper_connection.low_rank`, `embedding_length_per_layer_input`,
+   boolean `attention.recurrent_layers` (length 41), and the `ssm.*` keys.
+   It must also write `block_count` 41 (the embedded nextn block is
+   `blk.40`), and the tokenizer pre should be `qwen4` until Phase 4
+   decides on `qwen4exp` plus the NFC normalizer.
+3. The converter's `add_tokenizer` hardcodes `qwen2`; the 35B reader is
+   under `tokenizer-compat/`, so the wrapper must point at that file and
+   write the 35B chat template.
 
 ## Commands
 
 ```bash
-# after the checkpoint finishes
-cd tools/qwen4_35b
-python3 source_map.py --model-dir /data/qwen4-35B-src/checkpoint \
+# source map and sidecar plan (no weights needed)
+python3 source_map.py --meta-dir /data/qwen4-35B-src/meta \
+  --headers /data/qwen4-35B-src/meta/safetensors-headers.json \
+  --fixture ../../tests/fixtures/qwen4-35b/tensor-names.txt \
   --out /data/qwen4-35B-art/manifests/main-gguf-source-map.json
-python3 ple_sidecar.py --model-dir /data/qwen4-35B-src/checkpoint \
+
+python3 ple_sidecar.py --model-dir /data/qwen4-35B-src/meta \
+  --headers /data/qwen4-35B-src/meta/safetensors-headers.json \
   --out /data/qwen4-35B-art/ple
-python3 upstream/convert_qwen4exp_gguf.py ...  # see docs/models/qwen4-35b.md
+
+# after the checkpoint and the staging/metadata layer exist
+python3 ple_sidecar.py ... --extract
+python3 upstream/convert_qwen4exp_gguf.py ...
 python3 upstream/verify_gguf_structure.py ...
 ```
 

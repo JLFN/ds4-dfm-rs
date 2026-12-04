@@ -56,8 +56,9 @@ Q5_K, Q4_K or BF16; norms, scales and router biases are F32 or BF16.
 
 The ngram table is external. Row width 128 (2048 PLE values over 16 heads),
 128 parts x 1,250,028 rows, 4 physical files x 32 parts, 4096-byte
-alignment, 256-byte BF16 rows. Payload 40,960,917,504 bytes; padded file
-bytes 40,961,048,576. The 3.8 sidecar stays at 160/320 and keeps its exact
+alignment, 256-byte BF16 rows. 160,003,086 usable rows of 160,003,584
+padded (498 padding rows); payload 40,960,917,504 bytes, padded file bytes
+40,961,048,576. The 3.8 sidecar stays at 160/320 and keeps its exact
 aggregate checks. The native 128-row gather is `ds4_qwen4_ple.h` and
 `cuda/qwen4_ple.{h,cu}`; it is not wired into `ds4.c` until Phase 4.
 
