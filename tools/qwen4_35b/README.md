@@ -19,8 +19,9 @@ checkpoint, and the main GGUF is converted and verified:
 
 The converter, extractor and verifier are vendored in `upstream/`;
 `source_map.py` builds and validates the 911-name map from the
-checkpoint's safetensors headers. The HF recipe snapshot lives in
-`/data/qwen4-35B-art/hf/Qwen4-35B-A3B-Mixed-Quant-SSD-PLE-GGUF`
+checkpoint's safetensors headers. The HF recipe snapshot lives on the
+fast disk at
+`/app/qwen4-35B-art/hf/Qwen4-35B-A3B-Mixed-Quant-SSD-PLE-GGUF`
 (outside the repo) and is reproducible from this directory.
 
 ## Pins
