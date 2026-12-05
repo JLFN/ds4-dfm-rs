@@ -92,7 +92,7 @@ impl CacheIdentity {
                 });
             }
         }
-        let ple = if shape.family == ds4_core::ModelFamily::Qwen4Exp {
+        let ple = if shape.ple_row_dim != 0 {
             Some(add_ple(model, &mut inputs)?)
         } else {
             None

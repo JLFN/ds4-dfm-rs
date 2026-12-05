@@ -1070,7 +1070,7 @@ fn quote_native_rows(
     facts.mtp_state_bytes = Some(mtp_state);
     facts.scratch_bytes = Some(scratch);
     facts.checkpoint_pool_bytes = Some(checkpoint);
-    facts.ple_bytes = Some(ple_cache_bytes(caps));
+    facts.ple_bytes = Some(ple_cache_bytes(shape));
     facts.media_reserve_bytes = Some(media);
     facts.media_per_extra_bank_bytes = Some(media_extra);
     facts.fit_headroom_bytes = Some(quote_fit_headroom(req, caps, facts));
@@ -4183,8 +4183,9 @@ fn exaone_layer_is_sliding(il: u32, shape: Shape) -> bool {
         && (il % shape.n_swa_period) != shape.n_swa_period - 1
 }
 
-fn ple_cache_bytes(caps: ServingCaps) -> u64 {
-    if caps.family != ModelFamily::Qwen4Exp {
+fn ple_cache_bytes(shape: Option<crate::shape::Shape>) -> u64 {
+    // The shape declares the sidecar row width; a zero width has no cache.
+    if shape.map_or(true, |s| s.ple_row_dim == 0) {
         return 0;
     }
     ple_cache_mb().saturating_mul(MIB)
@@ -8761,7 +8762,7 @@ exit 1
     fn qwen4_quote_prices_the_pool_and_only_the_dense_weights() {
         let _env = lock_test_env();
         let _kv = EnvGuard::set(QWEN4_KV_ENV, "q8_0");
-        let _pool = EnvGuard::set(QWEN4_CACHE_MIB_ENV, "4608");
+        let _pool = EnvGuard::set(QWEN4_CACHE_MIB_ENV, "3072");
         let shape = crate::shape::SHAPE_QWEN4_35B;
         let caps = serving_caps(ModelFamily::Qwen4, Variant::Qwen4_35B);
         let weights = 22_041_303_840u64;
@@ -8783,13 +8784,16 @@ exit 1
         let cold = qwen4_cold_expert_bytes(shape);
         // 41 blocks, 256 experts, three Q4_K slices of 2048 x 512.
         assert_eq!(cold, 18_572_378_112);
-        assert_eq!(facts.qwen4_pool_bytes, Some(4608 * MIB));
+        assert_eq!(facts.qwen4_pool_bytes, Some(3072 * MIB));
+        // The PLE page cache is registered at open; it is not free.
+        assert_eq!(facts.ple_bytes, Some(DEFAULT_PLE_CACHE_MB * MIB));
         assert_eq!(facts.shared_weights_bytes, Some(weights - cold));
         // The q8 graph is the 2.41 GiB shape, not the 6.08 GiB F32 one.
         let graph = facts.per_bank_bytes.expect("per-bank");
         assert!(graph > 2 * GIB && graph < 3 * GIB, "graph {graph}");
         let plan = crate::serving::resolve_plan(&req, Some(caps), &facts);
         let quote = plan.quote.expect("quote");
+        assert_eq!(quote.ple, DEFAULT_PLE_CACHE_MB * MIB);
         assert!(quote.total <= quote.available, "{quote:?}");
     }
 

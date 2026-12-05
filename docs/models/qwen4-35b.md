@@ -11,8 +11,12 @@ tokenizer check. On one 12 GiB RTX 4070 SUPER the text model now serves
 from a bounded device expert pool plus device-resident dense weights:
 at 4K with a 6,144 MiB pool, 255 tokens take 6.94 s against 42.87 s on
 the mapped lane (6.2x, byte-identical text, 93.2% hit). A q8_0 QSA KV
-(`DS4_QWEN4_KV=q8_0`) admits 128K with a 4,608 MiB pool at 9,619 MiB
-peak, and 32K keeps the 6,144 MiB pool. The index caches are still F32.
+(`DS4_QWEN4_KV=q8_0`) lets the CLI load 128K with a 4,608 MiB pool at
+9,619 MiB peak. The PLE sidecar is resolved from the shape, installed as
+a validated host descriptor and priced in the server quote: with the
+default 2,048 MiB cache the server admits 128K at 1,536 MiB of experts,
+or 3,072 MiB at `DS4_QWEN_PLE_CACHE_MB=512`. The index caches are still
+F32.
 Vision, video and audio are deferred by operator instruction; the vision
 tower is inventoried but not converted, and this checkpoint has no audio
 tower.
@@ -97,20 +101,32 @@ padded (498 padding rows); payload 40,960,917,504 bytes, padded file bytes
 aggregate checks. `crates/ds4-core/src/ple.rs` selects the release by
 row width and pins the 35B totals and checkpoint hash controls; the C
 manifest parser accepts the same release. The native 128-row gather is
-`ds4_qwen4_ple.h` and `cuda/qwen4_ple.{h,cu}`; it is not wired into
-`ds4.c` until Phase 4.
+`ds4_qwen4_ple.h` and `cuda/qwen4_ple.{h,cu}`. Native applies the table
+at `blk.1` in every forward path (chunked prefill, one-row decode,
+two-row verify and the two-bank decode) through the bounded page cache;
+the forward fails if the sidecar is absent. On the Rust side the shape's
+`ple_row_dim` is the switch: it selects the release in `ple.rs`, installs
+the host descriptor for native, adds the four sidecar files to the
+server cache identity, and prices `DS4_QWEN_PLE_CACHE_MB` in the
+admission quote. A short CLI run gathered 1,088 rows in 24 calls with 936
+4 KiB reads, and a 128K server request answered correctly with a 512 MiB
+cache.
 
 ## Rows still open
 
-1. Phase 5: the 12 GiB bounded expert cache and its admission quote. The
-   text model currently runs through host-pinned zero-copy weights; the
-   cache replaces that with resident dense weights and a pooled expert
-   path.
+1. PLE numerical gate: the 35B width (128-value rows, Q8_0 2048->8192 and
+   2048->2048 projections) has no real-artifact forward test yet. The
+   shared kernels are gated by the 3.8 test and the runtime gather is
+   measured, so this is a gate to add, not a known defect. The converted
+   GGUF also omits `qwen4exp.ple.eos_token_id`; the checkpoint's text EOS
+   is 248,044, which is the value both the host descriptor and the C
+   parser use, but the key should be written for reference loaders.
 2. Deferred multimodal phases: vision sidecar (333 `model.visual.*`
    tensors, not converted), video frames through the same tower, and the
    audio-absent gate. See plan Phase 4 items 5-7.
-3. Serving API qualification: tools, streaming, reasoning efforts, 32K
-   and 128K admission, and performance measurement after Phase 5.
+3. Serving API qualification: tools, streaming, reasoning efforts (the
+   template accepts `off`/`xhigh`, not the server's `none`/`max`) and
+   long-prompt prefill.
 
 Evidence: [Phase 0/1](../evidence/campaigns/2026-12/qwen4-35b-phase1.md),
 [Phase 2](../evidence/campaigns/2026-12/qwen4-35b-phase2-ple.md),

@@ -2290,8 +2290,9 @@ impl Model {
             None => (ptr::null(), ptr::null()),
         };
         // Qwen SSD-PLE: validated here, before the weight map; native opens
-        // it on graph backends only.
-        let mut ple = (identified.shape.family == ModelFamily::Qwen4Exp && backend != Backend::Cpu)
+        // it on graph backends only. The shape's row width is the switch, so
+        // a sidecar-bearing artifact declares it and nothing here names one.
+        let mut ple = (identified.shape.ple_row_dim != 0 && backend != Backend::Cpu)
             .then(|| ple::resolve(Path::new(path)))
             .transpose()?;
         let mem_policy = mem_policy::resolve(
@@ -4463,6 +4464,15 @@ impl Drop for Session<'_> {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn ple_row_width_is_shape_data() {
+        // The sidecar switch travels with the shape, so serving code does not
+        // keep a family list.
+        assert_eq!(crate::shape::SHAPE_QWEN4_35B.ple_row_dim, 128);
+        assert_eq!(crate::shape::SHAPE_QWEN38_FLASH_NEXT.ple_row_dim, 160);
+        assert_eq!(crate::shape::SHAPE_FLASH.ple_row_dim, 0);
+    }
 
     #[test]
     fn named_mapping_keeps_ffi_paths() {

@@ -3062,7 +3062,7 @@ fn qualified_note(caps: ServingCaps) -> &'static str {
         Variant::Qwen38FlashNext => {
             "common UX baseline; configured values and verified combinations differ"
         }
-        Variant::Qwen4_35B => "shape and validator only; artifact, PLE and serving gates are unqualified",
+        Variant::Qwen4_35B => "shape and validator only; PLE sidecar loaded and priced; artifact and serving gates are unqualified",
         Variant::IQuestQ1 => "8K/two-bank thinking HTTP passed at chunk 128 with short prompts and MTP off/on (draft 3, margin 0); plan bounds stay unqualified because reasoning and margin are not represented; no-thinking output, other shapes and 512K remain unqualified",
         Variant::Mimo26Flash => {
             "512K serial text and 256K serial media/DFlash are prior gates. With MTP off, 256K two-bank text plus serial media passed bounded checks at chunk 2048 with Q8 repack off, including live partial reuse and restart disk continuation. 1M one-bank text passed a bounded 1,040,506-token prompt; two banks did not fit. 512K two-bank media exceeds Spark memory"
