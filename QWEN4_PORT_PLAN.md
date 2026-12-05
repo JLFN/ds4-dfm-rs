@@ -8,10 +8,16 @@ shape, installed for native, priced in the quote and served from the
 lane; 32K keeps the 6,144 MiB pool. The context contract is the native
 1,048,576; the 12 GiB card admits 128K because the q8_0 QSA K/V costs
 about 10.6 KiB per token (11.4 GB at 1M), which is a card limit and not a
-serving cap. Phase 5e is now the active series: speed parity with
-llama.cpp, one measured change per step (prefill width, read-only slot
-hits, quote reclaim, async upload, cached MTP verify). Phase 5d
-(embedded MTP draft) is folded into 5e.5. The multimodal phases below
+serving cap. Phase 5e is the active series: speed parity with
+llama.cpp, one measured change per step. Landed and measured: 5e.0
+(quote from Shape data), 5e.1 (2048-row prefill default), 5e.3a (PLE
+priced as host memory, so 128K admits 3584 MiB), and 5e.4a (GQA-8 QSA
+scores: 2.8K prefill 695 -> 1,189 tok/s, the 128K shape 416.5 -> 555.6).
+5e.6's first run executes MTP on the Qwen4 bank lane with draft 2 but is
+slower than off and not yet token-lossless. Next: 5e.2 (MoE prefill
+slot hits), then 5e.3b/c, 5e.4b (tensor-core QSA), 5e.5 (upload and
+argmax), 5e.6b (multi-row cache verify), then the API gates. Phase 5d
+(embedded MTP draft) is folded into 5e.6. The multimodal phases below
 are open, deferred by operator instruction.
 Branch Qwen4, worktree /data/ds4-dfm-rs-qwen4
 Base: origin/main 8ae78ebc (Merge PR #163, Gemma4-Hvq)
@@ -283,14 +289,15 @@ its own numbers. An expected gain below is a projection until its row is
 filled; only measured rows are evidence.
 
 Execution order by measured gain per unit of risk: 5e.0 (done),
-5e.1 (done), 5e.3 (quote, gates the 6 GiB pool), 5e.2 (prefill read
-path), 5e.5 (decode upload), 5e.4 (KV format and attention), 5e.6
-(MTP). Every step uses the same protocol: fresh process, the 2.8K prompt
-and a 128-token short prompt, greedy, three runs per arm, 128K context
-for decode rows and 8K for the prefill sweep, q8_0 KV, PLE 512 MiB;
-report prefill tok/s, decode cold and warm, peak VRAM, and the
-expert-cache hit/upload counters. A step is kept only when the greedy
-stream matches the previous step's run on both prompts.
+5e.1 (done), 5e.3a (done), 5e.4a (done), 5e.2 (next, the MoE worklist is
+now the top prefill block), 5e.3b/c, 5e.5, 5e.4b, 5e.6b. Every step uses
+the same protocol: fresh process, the 2.8K prompt and a 128-token short
+prompt, greedy, three runs per arm, 128K context for decode rows and 8K
+for the prefill sweep, q8_0 KV, PLE 512 MiB; report prefill tok/s,
+decode cold and warm, peak VRAM, and the expert-cache hit/upload
+counters. A step is kept only when the greedy text matches the previous
+step's run; on this prompt the answer hash alone is not stable enough
+(the baseline itself produced three hashes across three runs).
 
 ### 5e.0 Quote from Shape data, one knob per engine (prerequisite)
 
@@ -381,12 +388,12 @@ although a token reads about 2 KiB of it, and the QSA
 is about 0.22 GB). Split the discrete headroom (320 MiB) from the
 unified floor, keep `token_embd` host-registered, and quantize the
 index caches to Q8_0. The reclaim lands in stages; the arithmetic at
-128K, 256-row chunk, q8_0 K/V is: 3072 MiB now, 3584 MiB once the PLE
-charge moves to the host budget (landed), about 4600 MiB with
-`token_embd` host-mapped, and about 5632 MiB with the Q8_0 index caches.
+128K, 256-row chunk, q8_0 K/V is: 3584 MiB now (PLE charge moved to the
+host budget, 5e.3a), about 4600 MiB with `token_embd` host-mapped, and
+about 5632 MiB with the Q8_0 index caches.
 6144 MiB does not fit with the current bank (3.47 GB shared + 2.79 GB
 graph) and a 320 MiB reserve; it needs the tiled sub-layer scratch of
-5e.2. Expected decode 41.9 -> 46-49 at 3584-5632 before the other steps.
+5e.2. Measured at 3584: warm decode 45.2 (from 41.9) and cold unchanged.
 Gate: `--check-config -c 131072` admits the pool each stage claims;
 peak device under 11.9 GiB; index-cache KL/top-1 against F32 within the
 Phase 5b noise floor; 128K needle. Rollback: `DS4_QWEN4_KV=f32` and the
