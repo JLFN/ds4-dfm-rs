@@ -183,8 +183,14 @@ read and its rejection cases).
 
 ## Recipe
 
-The publishable snapshot is
-`/data/qwen4-35B-art/hf/Qwen4-35B-A3B-Mixed-Quant-SSD-PLE-GGUF`: model
+The publishable snapshot is on the fast disk at
+`/app/qwen4-35B-art/hf/Qwen4-35B-A3B-Mixed-Quant-SSD-PLE-GGUF`: model
 card, the variant directory with the GGUF, manifest, checksums and `ple/`
-sidecar, and `reproduction/` with the pinned tools, manifests,
-quantizer sources and commands. It is not uploaded.
+sidecar, and `reproduction/` with the pinned tools, manifests, header
+cache, quantizer sources and commands. It is not uploaded.
+
+The package was copied from `/data`, every file re-hashed in place
+(`verify_artifact.py`: four PLE files and the GGUF, sha256 ok in 57 s) and
+then the `/data` copies were removed, freeing 57 GB. `--identify`,
+`--validate` and the sampled PLE row parity were re-run from the new
+location and still pass.
