@@ -85,7 +85,15 @@ def add_metadata(writer, model_dir: Path, source_map_path: Path, variant: str) -
     writer.add_string("general.source.revision", SOURCE_REVISION)
     writer.add_string("general.quantization", variant)
     writer.add_quantization_version(2)
-    writer.add_file_type(int(LlamaFileType.MOSTLY_Q4_K_M))
+    # Per-tensor types come from the source map; general.file_type names the
+    # dominant tier for readers that look at that field alone.
+    if "Q5" in variant:
+        file_type = int(LlamaFileType.MOSTLY_Q5_K_M)
+    elif variant.startswith("Q8"):
+        file_type = int(LlamaFileType.MOSTLY_Q8_0)
+    else:
+        file_type = int(LlamaFileType.MOSTLY_Q4_K_M)
+    writer.add_file_type(file_type)
 
     writer.add_block_count(blocks)
     writer.add_context_length(int(text["max_position_embeddings"]))
