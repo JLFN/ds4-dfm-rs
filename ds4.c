@@ -404,6 +404,11 @@ typedef enum {
     DS4_MODEL_FAMILY_K2H_VQ      = 22,
     DS4_MODEL_FAMILY_ERNIE55_VQ  = 23,
     DS4_MODEL_FAMILY_XING41_VQ   = 24,
+    /* Qwen4-35B-A3B: the upstream qwen4exp tensor contract at the 35B
+     * geometry.  Distinct from Qwen4Exp (Qwen3.8-Flash-Next) because the
+     * artifact differs in the hyper-connection head, the embedded nextn
+     * block and the merged projections. */
+    DS4_MODEL_FAMILY_QWEN4       = 25,
 } ds4_model_family;
 
 typedef enum {
@@ -441,6 +446,8 @@ typedef enum {
     DS4_VARIANT_K2H_VQ          = 26,
     DS4_VARIANT_ERNIE55_VQ      = 27,
     DS4_VARIANT_XING41_VQ       = 28,
+    /* Mirrors the Rust Variant::Qwen4_35B (crates/ds4-core/src/shape.rs). */
+    DS4_VARIANT_QWEN4_35B       = 29,
 } ds4_variant;
 
 typedef struct {
@@ -473,6 +480,10 @@ typedef struct {
     uint32_t n_indexer_top_k;
     uint32_t n_hc;
     uint32_t n_hc_sinkhorn_iter;
+    /* Hyper-connection low rank.  Qwen3.8 mixes 10240 wide down to 320;
+     * Qwen4-35B mixes 8192 down to 256.  Zero means the family does not
+     * use hyper-connections. */
+    uint32_t n_hc_lowrank;
     uint32_t n_nextn_predict;
     uint32_t n_leading_dense;
     uint32_t n_kv_lora;
@@ -1343,11 +1354,14 @@ static const ds4_shape DS4_SHAPE_QWEN38_FLASH_NEXT = {
     .n_indexer_head_dim = 128,
     .n_indexer_top_k = 2048,
     .n_hc = 4,
+    .n_hc_lowrank = 320,
     .n_nextn_predict = 1,
     .n_leading_dense = 0,
     .n_full_attn_count = 12,
     .n_kda_head_dim = 128,
     .n_ssm_conv = 4,
+    .n_lin_k_head = 16,
+    .n_lin_v_head = 48,
     .use_rope = true,
     .use_qk_norm = true,
     .rms_eps = 1.0e-6f,
@@ -1356,6 +1370,53 @@ static const ds4_shape DS4_SHAPE_QWEN38_FLASH_NEXT = {
     .rope_freq_base = 10000000.0f,
     .rope_scale_factor = 1.0f,
     .rope_orig_ctx = UINT64_C(262144),
+};
+
+/* Qwen/Qwen4-35B-A3B.  The same L-L-L-QSA trunk as Qwen3.8-Flash-Next at
+ * 40 blocks, hidden 2048, 256 experts top-8 at width 512, 16/32 linear
+ * key/value heads at 128, hyper-connections 4 with low rank 256, and a
+ * single embedded nextn block (blk.40).  The artifact follows the upstream
+ * qwen4exp tensor contract (llama.cpp b12992 src/models/qwen4exp.cpp):
+ * merged hc down/inject, merged qkv+gate, separate indexer q/k projections,
+ * one expert-down tensor, and an output HC head instead of an input mixer. */
+static const ds4_shape DS4_SHAPE_QWEN4_35B = {
+    .name = "Qwen4-35B-A3B",
+    .family = DS4_MODEL_FAMILY_QWEN4,
+    .variant = DS4_VARIANT_QWEN4_35B,
+    .n_layer = 40,
+    .n_embd = 2048,
+    .n_vocab = 248320,
+    .n_head = 16,
+    .n_head_kv = 2,
+    .n_head_dim = 256,
+    .n_value_dim = 256,
+    .n_rot = 64,
+    .n_expert = 256,
+    .n_expert_used = 8,
+    .n_expert_shared = 1,
+    .n_ff_exp = 512,
+    .n_ff_shexp = 512,
+    .n_swa_period = 4,
+    .n_indexer_head = 4,
+    .n_indexer_head_dim = 128,
+    .n_indexer_top_k = 2048,
+    .n_hc = 4,
+    .n_hc_lowrank = 256,
+    .n_nextn_predict = 1,
+    .n_leading_dense = 0,
+    .n_full_attn_count = 10,
+    .n_kda_head_dim = 128,
+    .n_ssm_conv = 4,
+    .n_lin_k_head = 16,
+    .n_lin_v_head = 32,
+    .use_rope = true,
+    .use_qk_norm = true,
+    .rms_eps = 1.0e-6f,
+    .hc_eps = 1.0e-6f,
+    .expert_weight_scale = 1.0f,
+    .rope_freq_base = 10000000.0f,
+    .rope_scale_factor = 1.0f,
+    .rope_orig_ctx = UINT64_C(1048576),
 };
 
 /* Prism Bonsai 2 27B (qwen35).  Dense trunk: 48 gated delta-net layers and 16
@@ -1505,6 +1566,7 @@ static ds4_v41_cfg g_ds4_v41;
 #define DS4_N_INDEXER_HEAD_DIM        (g_ds4_shape.n_indexer_head_dim)
 #define DS4_N_INDEXER_TOP_K           (g_ds4_shape.n_indexer_top_k)
 #define DS4_N_HC                      (g_ds4_shape.n_hc)
+#define DS4_N_HC_LOWRANK              (g_ds4_shape.n_hc_lowrank)
 #define DS4_N_HC_SINKHORN_ITER        (g_ds4_shape.n_hc_sinkhorn_iter)
 #define DS4_N_NEXTN_PREDICT           (g_ds4_shape.n_nextn_predict)
 #define DS4_N_LEADING_DENSE           (g_ds4_shape.n_leading_dense)
@@ -1905,10 +1967,19 @@ static bool ds4_dots3_layer_is_full_attention(uint32_t il) {
     return il == 0u || (DS4_N_SWA_PERIOD != 0 && (il % DS4_N_SWA_PERIOD) == 1u);
 }
 
+/* Qwen3.8-Flash-Next and Qwen4-35B-A3B share the hybrid QSA/Gated
+ * DeltaNet trunk, the hyper-connection machinery, the PLE carriage and the
+ * chat tokenizer.  They differ in tensor contract and head layout, which
+ * the binder and the two graph branches decide by family. */
+static bool ds4_model_is_qwen4_family(void) {
+    return DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP ||
+           DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4;
+}
+
 /* Qwen3.8-Flash-Next repeats three Gated DeltaNet blocks followed by one
  * Qwen Sparse Attention block. */
 static bool ds4_qwen4exp_layer_is_full_attention(uint32_t il) {
-    if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_QWEN4EXP) return false;
+    if (!ds4_model_is_qwen4_family()) return false;
     if (il >= DS4_N_LAYER) ds4_die("Qwen4Exp layer index is outside the loaded model layout");
     return DS4_N_SWA_PERIOD != 0 && (il % DS4_N_SWA_PERIOD) == 3u;
 }
@@ -1957,14 +2028,14 @@ static uint32_t qwen4exp_qsa_score_rows(uint32_t capacity) {
  * answer even in CPU-only inspection builds. */
 static uint64_t qwen4exp_graph_bytes_estimate(uint32_t context_cap,
                                               uint32_t capacity) {
-    if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_QWEN4EXP || context_cap < 4u ||
+    if (!ds4_model_is_qwen4_family() || context_cap < 4u ||
         capacity == 0u || capacity > context_cap) return 0u;
     const uint64_t p = capacity;
     const uint64_t ctx = context_cap;
     const uint64_t hidden = DS4_N_EMBD;
     const uint64_t hc = DS4_N_HC;
     const uint64_t width = hidden * hc;
-    const uint64_t lowrank = 320u;
+    const uint64_t lowrank = DS4_N_HC_LOWRANK;
     const uint64_t ratio = 4u;
     const uint64_t blocks = ctx / ratio;
     const uint64_t selected_blocks = blocks < 512u ? blocks : 512u;
@@ -1974,9 +2045,9 @@ static uint64_t qwen4exp_graph_bytes_estimate(uint32_t context_cap,
     const uint64_t index_qk = index_q + DS4_N_INDEXER_HEAD_DIM;
     const uint64_t q = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
     const uint64_t kv = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
-    const uint64_t key_heads = 16u;
-    const uint64_t value_heads = 48u;
-    const uint64_t gdn_head = 128u;
+    const uint64_t key_heads = DS4_N_LIN_K_HEAD;
+    const uint64_t value_heads = DS4_N_LIN_V_HEAD;
+    const uint64_t gdn_head = DS4_N_KDA_HEAD_DIM;
     const uint64_t key_dim = key_heads * gdn_head;
     const uint64_t value_dim = value_heads * gdn_head;
     const uint64_t conv_dim = 2u * key_dim + value_dim;
@@ -3080,6 +3151,9 @@ static void model_apply_host_shape(void) {
         break;
     case DS4_VARIANT_QWEN38_FLASH_NEXT:
         g_ds4_shape = DS4_SHAPE_QWEN38_FLASH_NEXT;
+        break;
+    case DS4_VARIANT_QWEN4_35B:
+        g_ds4_shape = DS4_SHAPE_QWEN4_35B;
         break;
     case DS4_VARIANT_GLM53_FLASH:
         g_ds4_shape = DS4_SHAPE_GLM53_FLASH;
@@ -6330,7 +6404,7 @@ static void tensor_expect_routed_expert(
 /* Only DeepSeek4 has the hyper-connection output head; GLM and K-EXAONE carry
  * a plain norm + projection. */
 static bool weights_have_output_head(const ds4_weights *w) {
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP)
+    if (ds4_model_is_qwen4_family())
         return w && w->output;
     if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK4) {
         return w && w->output_norm && w->output;
@@ -6344,7 +6418,7 @@ static bool weights_have_output_head(const ds4_weights *w) {
 }
 
 static bool weights_have_partial_output_head(const ds4_weights *w) {
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP)
+    if (ds4_model_is_qwen4_family())
         return w && w->output;
     if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK4) {
         return w && (w->output_norm || w->output);
@@ -7145,7 +7219,7 @@ static void weights_validate_qwen4exp_hc(
         const ds4_qwen_hc_weights *hc,
         bool                       require_inject) {
     const uint64_t hc_dim = (uint64_t)DS4_N_EMBD * DS4_N_HC;
-    const uint64_t lowrank = 320u;
+    const uint64_t lowrank = DS4_N_HC_LOWRANK;
     if (!hc) ds4_die("internal error: missing Qwen4Exp hyper-connection");
     tensor_expect_qwen4exp_plain(hc->norm, 1, hc_dim, 0, 0);
     tensor_expect_layout(hc->mix_down, DS4_TENSOR_BF16, 2,
@@ -7162,9 +7236,9 @@ static void weights_validate_qwen4exp_hc(
 
 static void weights_validate_qwen4exp_linear_attention(
         const ds4_qwen_linear_attention_weights *a) {
-    const uint64_t key_heads = 16u;
-    const uint64_t value_heads = 48u;
-    const uint64_t head_dim = 128u;
+    const uint64_t key_heads = DS4_N_LIN_K_HEAD;
+    const uint64_t value_heads = DS4_N_LIN_V_HEAD;
+    const uint64_t head_dim = DS4_N_KDA_HEAD_DIM;
     const uint64_t key_dim = key_heads * head_dim;
     const uint64_t value_dim = value_heads * head_dim;
     const uint64_t conv_dim = 2u * key_dim + value_dim;
@@ -7470,7 +7544,7 @@ static void weights_validate_layout(
         weights_validate_qwen35_layout(w);
         return;
     }
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP) {
+    if (ds4_model_is_qwen4_family()) {
         weights_validate_qwen4exp_layout(w, m);
         return;
     }
@@ -10785,7 +10859,7 @@ static void weights_bind(
         return;
     }
 
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP) {
+    if (ds4_model_is_qwen4_family()) {
         w->token_embd = required_tensor(m, "token_embd.weight");
         w->output = required_tensor(m, "output.weight");
         w->qwen_input_hc.norm = required_tensor(m, "hc_input.norm.weight");
@@ -27742,7 +27816,7 @@ static bool qwen4exp_graph_alloc(ds4_qwen_gpu_graph *graph,
                                  uint32_t context_cap,
                                  uint32_t capacity) {
     if (!graph || !weights || !store || context_cap < 4u || capacity == 0u ||
-        capacity > context_cap || DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_QWEN4EXP)
+        capacity > context_cap || !ds4_model_is_qwen4_family())
         return false;
     memset(graph, 0, sizeof(*graph));
     graph->capacity = capacity;
@@ -27774,7 +27848,8 @@ static bool qwen4exp_graph_alloc(ds4_qwen_gpu_graph *graph,
             &graph->hc, capacity, DS4_N_EMBD, DS4_N_HC, lowrank) ||
         !qwen4exp_ple_ws_alloc(&graph->ple, capacity) ||
         !qwen4exp_gdn_ws_alloc(
-            &graph->gdn_ws, capacity, DS4_N_EMBD, 16u, 48u, 128u) ||
+            &graph->gdn_ws, capacity, DS4_N_EMBD, DS4_N_LIN_K_HEAD,
+            DS4_N_LIN_V_HEAD, DS4_N_KDA_HEAD_DIM) ||
         !qwen4exp_qsa_ws_alloc(
             &graph->qsa_ws, capacity, context_cap, DS4_N_EMBD,
             DS4_N_INDEXER_HEAD, DS4_N_INDEXER_HEAD_DIM,
@@ -27794,7 +27869,7 @@ static bool qwen4exp_graph_alloc(ds4_qwen_gpu_graph *graph,
                 DS4_N_INDEXER_HEAD_DIM, DS4_N_HEAD_KV, DS4_N_HEAD_DIM)
             : qwen4exp_gdn_state_alloc(
                 &graph->gdn_state[il], graph->gdn_ws.conv_dim,
-                DS4_N_SSM_CONV, 48u, 128u);
+                DS4_N_SSM_CONV, DS4_N_LIN_V_HEAD, DS4_N_KDA_HEAD_DIM);
         if (!ok) {
             fprintf(stderr, "ds4: Qwen graph state allocation failed at layer %u\n", il);
             qwen4exp_graph_free(graph);
@@ -39720,7 +39795,7 @@ static void bpe_tokenize_text(const ds4_vocab *vocab, const char *text, token_ve
         bpe_tokenize_text_dots3(vocab, text, out);
         return;
     }
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP ||
+    if (ds4_model_is_qwen4_family() ||
         ds4_model_is_qwen35()) {
         bpe_tokenize_text_dots3(vocab, text, out);
         return;
@@ -40020,7 +40095,7 @@ static void vocab_load(ds4_vocab *vocab, const ds4_model *model) {
         vocab->dsml_id = -1;
         return;
     }
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP ||
+    if (ds4_model_is_qwen4_family() ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_NAIVE) {
         if (!model_get_token_id(model, "tokenizer.ggml.bos_token_id", &vocab->bos_id))
             vocab->bos_id = vocab_lookup(vocab, "<|endoftext|>");
@@ -40434,7 +40509,7 @@ static void encode_chat_prompt(
         encode_chat_prompt_exaone(vocab, system, prompt, think_mode, out);
         return;
     }
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP ||
+    if (ds4_model_is_qwen4_family() ||
         ds4_model_is_qwen35()) {
         encode_chat_prompt_qwen(vocab, system, prompt, think_mode, out);
         return;
@@ -40561,20 +40636,20 @@ static bool special_token_at(const ds4_vocab *vocab, const char *p, int *token, 
         {"<|system|>",              vocab->dots3_endofsystem_id >= 0 ? vocab->system_id : -1},
         {"<|user|>",                vocab->dots3_endofuser_id >= 0 ? vocab->user_id : -1},
         {"<|assistant|>",           vocab->dots3_endofuser_id >= 0 ? vocab->assistant_id : -1},
-        {"<|endoftext|>",           DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP ||
+        {"<|endoftext|>",           ds4_model_is_qwen4_family() ||
                                     ds4_model_is_qwen35()
                                       ? vocab->eot_id : -1},
-        {"<|im_start|>",            DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP ||
+        {"<|im_start|>",            ds4_model_is_qwen4_family() ||
                                     ds4_model_is_qwen35()
                                       ? vocab->im_start_id : -1},
-        {"<|im_end|>",              DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP ||
+        {"<|im_end|>",              ds4_model_is_qwen4_family() ||
                                     ds4_model_is_qwen35()
                                       ? vocab->im_end_id : -1},
-        {"<|vision_start|>",         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP
+        {"<|vision_start|>",         ds4_model_is_qwen4_family()
                                       ? DS4_QWEN_VISION_START_TOKEN_ID : -1},
-        {"<|vision_end|>",           DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP
+        {"<|vision_end|>",           ds4_model_is_qwen4_family()
                                       ? DS4_QWEN_VISION_END_TOKEN_ID : -1},
-        {"<|image_pad|>",            DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP
+        {"<|image_pad|>",            ds4_model_is_qwen4_family()
                                       ? DS4_QWEN_IMAGE_PAD_TOKEN_ID : -1},
         {"<|endoftext|>",           vocab->eos_id},
         {"<|beginoftext|>",         vocab->bos_id},
@@ -40696,7 +40771,7 @@ void ds4_chat_begin(ds4_engine *e, ds4_tokens *tokens) {
     /* Solar, dots3-note and the Qwen families emit no BOS. */
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_SOLAR_OPEN2 ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DOTS3_NOTE ||
-        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP ||
+        ds4_model_is_qwen4_family() ||
         ds4_model_is_qwen35()) return;
     chat_push_bos_sequence(&e->vocab, tokens);
 }
@@ -40722,7 +40797,7 @@ void ds4_chat_append_effort_prefix(ds4_engine *e, ds4_tokens *tokens, ds4_think_
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MOTIF3 ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_SOLAR_OPEN2 ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DOTS3_NOTE ||
-        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP ||
+        ds4_model_is_qwen4_family() ||
         ds4_model_is_qwen35()) return;
     const char *effort = ds4_think_effort_prefix(mode);
     if (effort[0]) bpe_tokenize_text(&e->vocab, effort, tokens);
@@ -40842,7 +40917,7 @@ void ds4_chat_append_message(ds4_engine *e, ds4_tokens *tokens, const char *role
         }
         return;
     }
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP ||
+    if (ds4_model_is_qwen4_family() ||
         ds4_model_is_qwen35()) {
         if (!strcmp(role, "system") || !strcmp(role, "developer")) {
             qwen_chat_open_role(vocab, "system", tokens);
@@ -40925,7 +41000,7 @@ void ds4_chat_append_assistant_prefix(ds4_engine *e, ds4_tokens *tokens, ds4_thi
         }
         return;
     }
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP ||
+    if (ds4_model_is_qwen4_family() ||
         ds4_model_is_qwen35()) {
         qwen_chat_open_role(&e->vocab, "assistant", tokens);
         token_vec_push(tokens, e->vocab.think_start_id);
@@ -41083,7 +41158,7 @@ static bool vocab_token_is_generation_stop(const ds4_vocab *vocab, int token) {
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_SOLAR_OPEN2 &&
         vocab->eot_id >= 0 && token == vocab->eot_id) return true;
-    if ((DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP ||
+    if ((ds4_model_is_qwen4_family() ||
          ds4_model_is_qwen35()) &&
         vocab->eot_id >= 0 && token == vocab->eot_id) return true;
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MIMO2) {
@@ -54271,7 +54346,7 @@ static DS4_MAYBE_UNUSED bool ds4_session_is_dots3(const ds4_session *s) {
 }
 
 static DS4_MAYBE_UNUSED bool ds4_session_is_qwen4exp(const ds4_session *s) {
-    return s && s->engine && DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP;
+    return s && s->engine && ds4_model_is_qwen4_family();
 }
 
 static DS4_MAYBE_UNUSED bool ds4_session_is_glm53(const ds4_session *s) {
@@ -55314,7 +55389,7 @@ bool ds4_engine_has_mtp(ds4_engine *e) {
         return e->backend == DS4_BACKEND_CUDA && enable && !strcmp(enable, "1") &&
             !getenv("DS4_MTP_SPEC_DISABLE");
     }
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP)
+    if (ds4_model_is_qwen4_family())
         return e->backend == DS4_BACKEND_CUDA && e->mtp_draft_tokens > 1;
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_IQUEST) {
         const char *disable = getenv("DS4_MTP_SPEC_DISABLE");
@@ -55351,7 +55426,7 @@ int ds4_engine_mtp_draft_tokens(ds4_engine *e) {
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DOTS3_NOTE) {
         return e->mtp_draft_tokens < 3 ? e->mtp_draft_tokens : 3;
     }
-    return DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP
+    return ds4_model_is_qwen4_family()
         ? 2 : e->mtp_draft_tokens;
 }
 
@@ -61537,7 +61612,7 @@ uint64_t ds4_engine_session_graph_bytes_estimate(ds4_engine *e, int ctx) {
         return (e->mtp_ready ? inkling_mtp_memory((uint32_t)ctx, cap)
                              : inkling_context_memory((uint32_t)ctx, cap)).total_bytes;
     }
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP) {
+    if (ds4_model_is_qwen4_family()) {
         const uint32_t prefill_cap =
             qwen4exp_graph_prefill_cap_for_context((uint32_t)ctx);
         return qwen4exp_graph_bytes_estimate((uint32_t)ctx, prefill_cap);
@@ -63784,7 +63859,7 @@ static int ds4_batch_ctx_create_impl(ds4_engine *e, int ctx_size, int max_seq, i
         return glm53_batch_ctx_create(e, ctx_size, max_seq,
             fit ? GLM53_FIT_BANKS : GLM53_STRICT_BANKS, out, err, errlen);
     }
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP) {
+    if (ds4_model_is_qwen4_family()) {
         return qwen_batch_ctx_create_impl(
             e, ctx_size, max_seq, out, err, errlen);
     }
@@ -65011,7 +65086,7 @@ int ds4_batch_ctx_raw_cap(const ds4_batch_ctx *ctx) {
  * it shaped instead of presenting an env-dependent raw_ring as zero-config
  * output. */
 uint32_t ds4_cont_prefill_chunk_tokens(void) {
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP)
+    if (ds4_model_is_qwen4_family())
         return qwen4exp_graph_prefill_cap_for_context(DS4_ROPE_ORIG_CTX);
     return bg_prefill_chunk_tokens();
 }
@@ -74698,7 +74773,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
         return 1;
     }
 #endif
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP &&
+    if (ds4_model_is_qwen4_family() &&
         (e->backend != DS4_BACKEND_CUDA ||
          opt->distributed.role != DS4_DISTRIBUTED_NONE || load_slice ||
          e->directional_steering_attn_scale != 0.0f ||
@@ -75265,7 +75340,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
                 return 1;
             }
         }
-        if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP &&
+        if (ds4_model_is_qwen4_family() &&
             !qwen4exp_engine_open_ple(e, opt->model_path)) {
             ds4_engine_close(e);
             *out = NULL;
@@ -75829,7 +75904,7 @@ ds4_chat_format ds4_engine_chat_format(ds4_engine *e) {
         return DS4_CHAT_FORMAT_SOLAR_OPEN2;
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_EXAONE_MOE)
         return DS4_CHAT_FORMAT_EXAONE;
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP)
+    if (ds4_model_is_qwen4_family())
         return DS4_CHAT_FORMAT_QWEN4EXP;
     return DS4_CHAT_FORMAT_DSML;
 }
@@ -75852,7 +75927,7 @@ uint64_t ds4_engine_hidden_f32_values(ds4_engine *e) {
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_SOLAR_OPEN2 ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_EXAONE_MOE ||
-        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP ||
+        ds4_model_is_qwen4_family() ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_STEP37 ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LING3VL ||
@@ -75876,7 +75951,7 @@ int ds4_engine_n_hc(ds4_engine *e) {
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_SOLAR_OPEN2 ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_EXAONE_MOE ||
-        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP ||
+        ds4_model_is_qwen4_family() ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_STEP37 ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LING3VL ||
@@ -75960,7 +76035,7 @@ bool ds4_engine_supports_batching(ds4_engine *e) {
      * and there is no multi-sequence graph for it, so the DeepSeek slab body
      * would read a layout this family does not have. */
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN35) return false;
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP) {
+    if (ds4_model_is_qwen4_family()) {
         const char *enabled = getenv("DS4_QWEN_BATCH");
         return enabled && enabled[0] == '1' && enabled[1] == '\0';
     }
@@ -77413,7 +77488,7 @@ int ds4_engine_session_graph_fit_quote(ds4_engine *e, int ctx_size,
             e->glm53_mtp ? GLM53_MTP_ON : GLM53_MTP_OFF, false, q) ? 1 : 0;
         return q->fits;
     }
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP) {
+    if (ds4_model_is_qwen4_family()) {
         const uint32_t prefill_cap =
             qwen4exp_graph_prefill_cap_for_context((uint32_t)ctx_size);
         q->fits = qwen4exp_graph_session_fit_check(
@@ -77719,7 +77794,7 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         return 0;
 #endif
     }
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP) {
+    if (ds4_model_is_qwen4_family()) {
 #ifdef DS4_NO_GPU
         fprintf(stderr, "ds4: Qwen4Exp sessions require the CUDA backend\n");
         return 1;
