@@ -43,8 +43,8 @@ Verified on the reference card, the host this build came from.
 |---|---|---|
 | GPU | NVIDIA Ada, compute capability **8.9 only** for the bundled binary; 12 GiB or more for 128K | RTX 4070 SUPER, 12,282 MiB, sm_89 |
 | Driver | >= 580 for the CUDA 13.x runtime | 610.43.03 |
-| CUDA runtime | CUDA 13.x libraries on the loader path (libcudart.so.13, libcublas.so.13, libcublasLt.so.13) | CUDA 13.3.73 |
-| OS, CPU and libc | Linux x86-64 (x64/amd64) only, glibc >= 2.39 | LMDE 7, glibc 2.39 |
+| CUDA runtime | CUDA 13.x libraries on the loader path (libcudart.so.13, libcublas.so.13, libcublasLt.so.13) | CUDA 13.3, 13.3.20260623 |
+| OS, CPU and libc | Linux x86-64 (x64/amd64) only, glibc >= 2.39 (the binary's highest symbol) | Debian 13, glibc 2.41 |
 | RAM | 8 GiB of system RAM; the backbone is mmap-backed and read on demand | 64 GiB |
 | Disk | 63 GB for the repository, of which 40.96 GB is the PLE sidecar; **NVMe strongly advised** | NVMe |
 | Python | 3.8 or newer for `status`, `chat` and `plan` (JSON parsing only) | 3.13 |
