@@ -123,3 +123,34 @@ The engine registers the whole 20.53 GiB map read-only at open
 (`CUDA registered 20.53 GiB model mapping for device access`), so the
 cache fills already move at the pinned rate; the measured 18.7 GB/s
 matches. Faster copies are not available on this link.
+
+## Prefill chunk at 128K
+
+Prefill is expert-read bound: a chunk touches all 256 experts of every
+layer (256 rows x 8 routes over 256 experts), 432 MiB per layer, so the
+cost per token is inversely proportional to the chunk width. Two knobs
+decide the width at 128K, both now in the launcher:
+
+- The floor. `DS4_MEM_FLOOR_GB=1` is a host-RAM reserve charged to the
+  device budget; on a discrete card it cost 0.7 GB of pool/bank. The
+  launcher now passes 0, and the quote keeps the 256 MiB session
+  headroom.
+- The pool. `--check-config` admits more than a 128K session's lazy graph
+  can take. 4096 MiB passes the quote but the first request is refused:
+  "need 3.11 GiB + 256 MiB headroom, free 3.15 GiB". The launcher caps the
+  128K search at 3584 MiB (`QWEN4_POOL_CAP`). 2048 rows with a 3072 MiB
+  pool fails the same way.
+
+Measured at ctx 131072, q8_0 K/V, pool 3584, three greedy requests each,
+2,969-token prompt:
+
+| chunk | prefill tok/s (cold / warm) | decode tok/s | answer |
+|---|---|---|---|
+| 256 | 548.3 / -- | 39.4-42.6 | fb8c |
+| 512 | 771.6 / 670.8 | 42.4 / 47.2 | fb8c |
+| 1024 | 950.7 / 873.1 | 42.6 / 47.0 | fb8c |
+
+Launcher end to end at 128K: pool 3584, chunk 1024, 950.7 cold and 873
+warm prefill, 47.0 decode, 9,451 MiB peak. The next width needs 0.42 GB
+of session bank (2048 rows costs 4.37 GB against 3.95 available), which
+is the 5e.2 tiling target.
