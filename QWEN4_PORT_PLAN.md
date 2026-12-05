@@ -437,6 +437,28 @@ acceptance decides). Gate: the Phase 5d correctness contract
 cache invariance, N>1 frontier), zero quench events, spec_hits/drafts
 logged, no admission regression. Rollback: `--mtp-mode off`.
 
+First measured run (4070, 8K, pool 4096, chunk 2048). Two findings
+before any tuning. The caps declared `spec_lane = Serial`, but the
+verify pair runs in `qwen_batch_runtime_decode` (ds4.c:48233), so
+`--mtp-mode on` was rejected as "runs only on the serial lane"; Qwen4
+now declares `SpecLane::Bank`, matching the code. The bank lane itself
+is the existing opt-in `DS4_QWEN_BATCH=1` and is unchanged for every
+other family. With it:
+
+| arm | decode tok/s | tok/step | greedy hash |
+|---|---:|---:|---|
+| off | 39.4 / 47.7 / 45.9 | 1.03 | fb8c (all three) |
+| on, draft 2 | 24.7 / 27.9 / 33.6 | 1.88 / 1.48 / 1.32 | 11da / fb8c / c21f |
+
+MTP executes and drafts are accepted, but it is 30-45% slower because
+the 2-row verify bypasses the expert cache (`n_tokens == 1` gate) and
+the stream is not yet token-lossless: three greedy runs produced three
+hashes. The off arm in the bank lane also lost the identical-resend
+reuse (TTFT 4.57 s versus 1.82 s on the serial lane). So the next step
+is the cache guard plus pin-first eviction, then the losslessness
+bisect; the serial lane stays the default serving shape until the bank
+lane's reuse and MTP gates pass.
+
 ### 5e.7 Remaining, only if the previous rows fall short
 
 True multi-token draft (needs a trained multi-step head; not recommended

@@ -947,7 +947,11 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             snapshot: Support::Present,
             mtp: MtpKind::Embedded,
             mtp_support: Support::Present,
-            spec_lane: SpecLane::Serial,
+            // The verify pair runs in qwen_batch_runtime_decode
+            // (ds4.c:48233 -> qwen4exp_graph_forward_decode_rows), i.e. the
+            // bank driver, not NativeDecode. Declaring Serial refused
+            // --mtp-mode on with "runs only on the serial lane".
+            spec_lane: SpecLane::Bank,
             spec_draft_min: 2,
             host: HostNeed::Cuda,
             // rope_type "default": the 1M trained context stands alone.
