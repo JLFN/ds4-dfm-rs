@@ -48,7 +48,11 @@ const QWEN_NATIVE_MAX: u32 = 16384;
 // Qwen4-35B keeps the 3.8 trunk width but its own prefill default; both
 // artifacts are served by the same native knob (`DS4_QWEN_PREFILL_CHUNK`,
 // ds4.c:76890), so the env name is shared and only the default differs.
-const QWEN4_NATIVE_DEFAULT: u32 = 256;
+// Measured on the 2.8K prompt at 8K context (4070 SUPER): 256 rows 419
+// tok/s, 512 531, 1024 608, 2048 648, 4096 690. 2048 takes the linear part
+// without the extra 0.55 GiB bank a 4096-row graph costs; a small-context
+// card can still pin the env to 4096.
+const QWEN4_NATIVE_DEFAULT: u32 = 2048;
 // Bonsai's native chunk knob: DS4_QWEN35_PREFILL_CHUNK, 512 by default and
 // capped at 1024 by the native prefill arena.
 const QWEN35_PREFILL_CHUNK_ENV: &str = "DS4_QWEN35_PREFILL_CHUNK";

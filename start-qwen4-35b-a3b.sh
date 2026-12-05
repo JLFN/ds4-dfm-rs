@@ -15,7 +15,11 @@ MODEL="${MODEL:-${ART}/Qwen4-35B-A3B-MQ-Q4K-SSD-PLE-BF16.gguf}"
 PORT="${PORT:-8096}"
 HOST="${HOST:-127.0.0.1}"
 MODEL_ID="${MODEL_ID:-qwen4-35b-a3b}"
+# The artifact's contract is 1,048,576 tokens; this 12 GiB card runs 131072.
+# The 2048-row default chunk leaves only a 1536 MiB pool at 131072, so this
+# shape pins 256 rows. DS4_QWEN_PREFILL_CHUNK overrides it.
 CTX="${CTX:-131072}"
+PREFILL_CHUNK="${DS4_QWEN_PREFILL_CHUNK:-256}"
 THREADS="${THREADS:-10}"
 PARALLEL="${PARALLEL:-1}"
 PLE_CACHE_MIB="${DS4_QWEN_PLE_CACHE_MB:-512}"
@@ -25,6 +29,7 @@ export DS4_MEM_FLOOR_GB="${DS4_MEM_FLOOR_GB:-1}"
 export DS4_SESSION_GRAPH_HEADROOM_MB="${DS4_SESSION_GRAPH_HEADROOM_MB:-256}"
 export DS4_QWEN4_KV="$KVD"
 export DS4_QWEN_PLE_CACHE_MB="$PLE_CACHE_MIB"
+export DS4_QWEN_PREFILL_CHUNK="$PREFILL_CHUNK"
 
 for f in "$SERVER" "$MODEL" "$ART/ple/ple-manifest.json"; do
     if [ ! -e "$f" ]; then
@@ -64,11 +69,11 @@ if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | awk '{print $4}' | gre
 fi
 
 if [ "${DRY_RUN:-0}" = 1 ]; then
-    echo "qwen4-35b-a3b: ctx=$CTX pool=${POOL}MiB ple=${PLE_CACHE_MIB}MiB kv=$KVD (dry run)"
+    echo "qwen4-35b-a3b: ctx=$CTX pool=${POOL}MiB ple=${PLE_CACHE_MIB}MiB kv=$KVD chunk=$PREFILL_CHUNK (dry run)"
     exit 0
 fi
 
-echo "qwen4-35b-a3b: ctx=$CTX pool=${POOL}MiB ple=${PLE_CACHE_MIB}MiB kv=$KVD"
+echo "qwen4-35b-a3b: ctx=$CTX pool=${POOL}MiB ple=${PLE_CACHE_MIB}MiB kv=$KVD chunk=$PREFILL_CHUNK"
 export DS4_QWEN4_MOE_CACHE_MIB="$POOL"
 exec "$SERVER" -m "$MODEL" --cuda -c "$CTX" --max-seqs "$PARALLEL" \
     -t "$THREADS" --host "$HOST" --port "$PORT" --model-id "$MODEL_ID"

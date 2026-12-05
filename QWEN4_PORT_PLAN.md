@@ -282,13 +282,15 @@ config. Each step lands alone, is measured, and is kept or reverted on
 its own numbers. An expected gain below is a projection until its row is
 filled; only measured rows are evidence.
 
-Execution order by measured gain per unit of risk: 5e.0 (prerequisite),
-5e.1, 5e.3, 5e.2, 5e.5, 5e.4, 5e.6. Every step uses the same protocol:
-fresh process, the 2.8K prompt and a 128-token short prompt, greedy, three
-runs per arm, 128K context, q8_0 KV, PLE 512 MiB; report prefill tok/s,
-decode cold and warm, peak VRAM, and the expert-cache hit/upload counters.
-A step is kept only when the greedy stream matches the previous step's
-run on both prompts.
+Execution order by measured gain per unit of risk: 5e.0 (done),
+5e.1 (done), 5e.3 (quote, gates the 6 GiB pool), 5e.2 (prefill read
+path), 5e.5 (decode upload), 5e.4 (KV format and attention), 5e.6
+(MTP). Every step uses the same protocol: fresh process, the 2.8K prompt
+and a 128-token short prompt, greedy, three runs per arm, 128K context
+for decode rows and 8K for the prefill sweep, q8_0 KV, PLE 512 MiB;
+report prefill tok/s, decode cold and warm, peak VRAM, and the
+expert-cache hit/upload counters. A step is kept only when the greedy
+stream matches the previous step's run on both prompts.
 
 ### 5e.0 Quote from Shape data, one knob per engine (prerequisite)
 
@@ -303,43 +305,71 @@ No speed claim; the gate is that `--check-config` prices the 35B bank at
 the same figure the native estimate prints and that a 1024-row chunk
 reaches the engine.
 
-### 5e.1 Prefill chunk width 256 -> 1024 or 2048 (biggest prefill lever)
+### 5e.1 Prefill chunk width 256 -> 2048 (measured, default landed)
 
 Every 256-row chunk touches all 256 experts and re-reads the full routed
 set, about 18.1 GB, so the chunk pays that read once for only 256 tokens.
 Wider chunks pay it once for more tokens. `DS4_QWEN_PREFILL_CHUNK` now
-reaches the native open (5e.0), so the sweep runs on the env knob first;
-the code change only raises `QWEN4_NATIVE_DEFAULT` once the sweep shows
-the widest width that still admits 128K at the PLE-sized pool. If the QSA
-workspace cannot fit the winner at 128K, tile that workspace at 256 rows
-instead of lowering the chunk.
-Gain: expected 2-4x prefill (416 -> 1,000-1,500); decode unchanged.
-Gate: greedy tokens identical to the 256-row run on the 2.8K prompt;
-prefill at 2.8K, 8K, 32K; 128K admission unchanged; QSA/GDN scratch in
-the quote. Rollback: set the env back to 256.
+reaches the native open (5e.0), so the sweep ran on the env knob before
+the default moved. Measured on the 4070 SUPER, 2.8K prompt, 8K context,
+pool 4096 (4096-row arm at pool 2560, the only admission):
 
-### 5e.2 Prefill reads resident slots read-only
+| chunk | first TTFT | prefill tok/s | resend TTFT | resend cached / re-prefilled |
+|---:|---:|---:|---:|---|
+| 256 | 7.15 s | 419 | 0.56 s | 2,816 / 157 |
+| 512 | 5.65 s | 531 | 0.98 s | 2,560 / 437 |
+| 1024 | 4.96 s | 608 | 1.82 s | 2,048 / 925 |
+| 2048 | 4.66 s | 648 | 1.83 s | 2,048 / 925 |
+| 4096 | 4.33-4.54 s | 666-693 | 4.3-4.5 s | 0 / 2,973 |
 
-A prefill chunk cannot fill or evict the expert pool (256 rows need more
-distinct experts than the pool holds; slicing would multiply PCIe
-traffic). It can read the experts already resident from VRAM and fetch
-only the misses, without touching the LRU. Pass the slot map to the
-routed kernels on the mapped path and fetch misses through the upload
-stream. Gain: expected up to 35% less PCIe per chunk at a 6 GiB pool
-(projection from the slot coverage). Gate: logits and greedy tokens
-within the chunk-frontier noise floor against 5e.1; zero evictions and
-zero uploads on the resident hits (stats). Rollback: env kill switch.
+The 2.8K prompt needs one 4096-row pass and two 2048-row passes, so the
+cold-expert model predicts about 2x from 2048 to 4096; measured is 7%.
+Chunk width is therefore nearly exhausted: the single-pass arm lands at
+llama.cpp's 678 tok/s, and the remaining prefill gap is the read path
+(below), not more rows per chunk. Answer hash: 256, 1024, 2048 and 4096
+agree; 512 differs, so 512 is not a default until the chunk-frontier
+noise gate passes. The reuse boundary is the chunk (resend caches
+`floor(prompt/chunk) * chunk`), so a wide chunk trades first-turn TTFT
+for multi-turn reuse; the launcher keeps 256 for its 128K shape.
+Default is now `QWEN4_NATIVE_DEFAULT = 2048`; the 128K graph cost is
+0.55 GiB more bank than 256, which is why the launcher pins 256 there.
+Gate (met): the 2048 arm matches the 256 arm's answer hash on the 2.8K
+prompt; admission at 8K with pool 4096.
+
+### 5e.2 Tiled sub-layers + hybrid cached/warmed MoE prefill
+
+Blueprint step 1 (QWEN4_GEMMA4_BLUEPRINT.md): run HC/PLE/GDN/QSA in
+256-row causal sub-tiles so their scratch stays at the 256-row footprint,
+then run one grouped MoE pass over the full chunk (2048 rows), reading
+resident experts from VRAM and streaming only the misses through an
+open-warmed pinned double buffer. The measured 5e.1 result changes the
+priority inside this step: with 2048/4096 rows every expert is touched,
+so the hit path can save at most the resident fraction (35-40% at a
+6 GiB pool), while the 4.3 s single-pass TTFT says the miss read runs at
+about 3.5 GB/s effective, far under PCIe's 25 GB/s. Warm the mmap at
+open (`gemma4_stream_warm`, ds4_gemma4_stream.inc:501-531), stage misses
+in a pinned ring via `ds4_gpu_upload`, and read slot-resident experts
+directly. Tiling is what makes a 2048-row MoE pass coexist with a 6 GiB
+pool at 128K; it is not by itself a bandwidth win.
+Gain: target 1.5-2.5x over the 648 tok/s row (projection; the 2,700
+tok/s figure in the blueprint assumes a 27.5 GB/s cold read and is
+unverified). Gate: greedy hash against the 2048-row run; zero evictions
+and zero uploads on resident hits; TTFT at 2.8K, 8K, 32K; 128K admits
+2048 rows with a 6 GiB pool; nsys shows one H2D per miss. Rollback: env
+kill switch per sub-step (warm off, hybrid off, tiling off).
 
 ### 5e.3 128K quote reclaim: admit a 6 GiB pool
 
-At 128K the quote leaves 3.03 GB for the pool. Four charges are wrong on
-a discrete card: PLE is 0.54 GB of host pinned memory (`ds4_ple.c:1759`
-`posix_memalign`, `cuda/qwen4_ple.cu:303` `cudaHostRegister`), the 1.07 GB
-floor is a unified-memory reserve, `qwen4_cache_promote_dense` pulls
-`token_embd` (0.54 GB) into VRAM although a token reads about 2 KiB of it,
-and the QSA `raw_index`/`pooled_index` caches stay F32 (about 0.84 GB at
-128K; Q8_0 is about 0.22 GB). Split the discrete headroom (320 MiB) from
-the unified floor, keep `token_embd` host-registered, and quantize the
+At 128K the quote leaves 3.05 GB for the pool after 5e.0
+(shared 3.47 GB + bank 2.79 GB + PLE 0.54 GB + floor 1.07 GB). Four
+charges are wrong on a discrete card: PLE is 0.54 GB of host pinned
+memory (`ds4_ple.c:1759` `posix_memalign`, `cuda/qwen4_ple.cu:303`
+`cudaHostRegister`), the 1.07 GB floor is a unified-memory reserve,
+`qwen4_cache_promote_dense` pulls `token_embd` (0.54 GB) into VRAM
+although a token reads about 2 KiB of it, and the QSA
+`raw_index`/`pooled_index` caches stay F32 (about 0.84 GB at 128K; Q8_0
+is about 0.22 GB). Split the discrete headroom (320 MiB) from the
+unified floor, keep `token_embd` host-registered, and quantize the
 index caches to Q8_0. Gain: 3072 -> 6144 pool at 128K, about 45 -> 91
 slots/layer, expected decode 41.9 -> 55-60 before the other steps.
 Gate: `--check-config -c 131072` admits `DS4_QWEN4_MOE_CACHE_MIB=6144`;
@@ -347,36 +377,57 @@ peak device under 11.9 GiB; index-cache KL/top-1 against F32 within the
 Phase 5b noise floor; 128K needle. Rollback: `DS4_QWEN4_KV=f32` and the
 old floor.
 
-### 5e.4 Async slot upload, overlap and fast greedy readback
+### 5e.4 BF16 / FP8 E4M3 context and tensor-core GQA-8 QSA
 
-The decode makes 40 blocking 32-byte D2H routing reads and, per miss,
-three blocking pageable 576 KiB copies (`ds4_gpu_tensor_write`,
-`ds4_cuda.cu:5405`), plus a 993 KiB logits readback per token. Pack a
-slot as one contiguous `[gate,up,down]` 1.69 MiB record, stage through a
-pinned ring and `ds4_gpu_upload` events, warm the mmap at open, launch
-the independent shared-expert projections before the routing readback,
-and use the GPU argmax when the request is greedy without logprobs.
+Blueprint step 3: the 35B QSA is 16 query heads over 2 KV heads (group
+8, the Gemma-4 full-attention geometry) at head_dim 256 with top-2048
+selection, so it misses the 24-head `gqa12` fast path
+(ds4_cuda.cu:28994-29003) and runs scalar kernels with F32-only indexer
+caches. Port the Gemma-4 row formats and `m16n8k16` kernels: BF16 K/V and
+indexer at 32K (0.80 GB), FP8 E4M3 at 128K (1.63 GB total across the ten
+QSA layers including a quantized indexer), reusing
+cuda/gemma4_attn_mma.cuh:134-152 and cuda/gemma4_attn_split_mma.cuh:63.
+Keep `DS4_QWEN4_KV=f32|q8_0|bf16|fp8` explicit and fall back on refusal.
+Gain: 128K QSA+indexer state 6.61 -> 1.63 GB (F32 -> FP8), which is the
+room for both the 6 GiB pool and a 2048-row prefill graph; attention
+throughput gain is unmeasured. Gate: top-1/KL against F32 on 8K and 128K
+within the noise floor; needle at 128K; admission table per format.
+Rollback: `DS4_QWEN4_KV=q8_0` or `f32`.
+
+### 5e.5 Pinned/queued upload, overlap and fast greedy readback
+
+Blueprint step 4 (upload half): the decode makes 40 blocking 32-byte D2H
+routing reads and, per miss, three blocking pageable 576 KiB copies
+(`ds4_gpu_tensor_write`, ds4_cuda.cu:5405), plus a 993 KiB logits
+readback per token. Pack a slot as one contiguous `[gate,up,down]`
+1.69 MiB record, stage through a pinned ring and `ds4_gpu_upload` events,
+launch the independent shared-expert projections before the routing
+readback, and use the GPU argmax when the request is greedy without
+logprobs. These are the mechanisms that make 5e.2's prefill streaming
+usable; land them before the tiling if the warm/hybrid path needs them.
 Gain: fixed 15.9 -> about 12.5 ms, +12-18% at equal cache. Gate:
 bit-identical greedy tokens with the queued path, a kill switch for the
 blocking path, nsys shows one H2D per miss and no host-func in decode.
 
-### 5e.5 Cached MTP verify width 2 and blk.40 in the pool
+### 5e.6 Cached MTP verify width 2, blk.40 and pin-first slots
 
-Native has one draft (2-row verify); `--mtp-draft 3` runs the same code.
-Relax the cache guard from `n_tokens == 1` to `n_tokens <= 2` with
-pin-first eviction, include `blk.40` (`n_layer = 41`), loop the pair
-kernel over the two rows, then qualify and promote `mtp_support`.
-Gain: expected 85-92 tok/s at draft 2 (projection; acceptance decides).
-Gate: the Phase 5d correctness contract (token-level lossless against
-off at greedy and seeded sampled, N=1 cache invariance, N>1 frontier),
-zero quench events, spec_hits/drafts logged, no admission regression.
-Rollback: `--mtp-mode off`.
+Blueprint step 4 (draft half): native has one draft (2-row verify);
+`--mtp-draft 3` runs the same code. Relax the cache guard from
+`n_tokens == 1` to `n_tokens <= 2` with pin-first multi-row eviction,
+include `blk.40` (`n_layer = 41`), loop the pair kernel over the two
+rows, add the device-side draft argmax, then qualify and promote
+`mtp_support`. Gain: expected 85-100 tok/s at draft 2 (projection;
+acceptance decides). Gate: the Phase 5d correctness contract
+(token-level lossless against off at greedy and seeded sampled, N=1
+cache invariance, N>1 frontier), zero quench events, spec_hits/drafts
+logged, no admission regression. Rollback: `--mtp-mode off`.
 
-### 5e.6 Remaining, only if the previous rows fall short
+### 5e.7 Remaining, only if the previous rows fall short
 
 True multi-token draft (needs a trained multi-step head; not recommended
 for this single nextn block), PLE per-token host-function removal beyond
-5e.4, and index cache density past Q8_0. Each needs its own measurement.
+5e.5, and index cache density past the 5e.4 format. Each needs its own
+measurement.
 
 ## Phase 6: open-grok integration
 
