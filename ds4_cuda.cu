@@ -11213,12 +11213,12 @@ static int qwen4exp_qsa_gqa8_enabled(void) {
 #include "cuda/qwen4_qsa_mma.cuh"
 
 static int qwen4exp_qsa_mma_enabled(void) {
-    /* Opt-in until the answer-level gate passes: the score tile rounds the
-     * operands to f16, which moves the scores by at most 3.4e-3 on the 8K
-     * shape (ds4: QSA MMA diff rows=256 cap=2051). DS4_QWEN4_QSA_MMA=0 or
-     * unset keeps the scalar gqa8 kernel. */
+    /* Default on: the score tile rounds the operands to f16, which moves the
+     * scores by at most 3.4e-3 on the 8K shape (ds4: QSA MMA diff rows=256
+     * cap=2051) and saved 1,183 -> 1,302 tok/s there (phase5e-qsa-mma.md:89).
+     * DS4_QWEN4_QSA_MMA=0 keeps the scalar gqa8 kernel for an A/B. */
     const char *v = getenv("DS4_QWEN4_QSA_MMA");
-    return v && v[0] == '1' && v[1] == '\0' ? 1 : 0;
+    return !(v && v[0] == '0' && v[1] == '\0');
 }
 
 __global__ static void qwen4exp_qsa_attention_reduce_kernel(

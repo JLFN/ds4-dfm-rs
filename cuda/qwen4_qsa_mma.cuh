@@ -21,8 +21,8 @@
  * score error is the rounding of a 256-term dot, not a change of the dot:
  * measured at 2.4e-3 to 3.4e-3 on the 8K shape, against a score scale of
  * about 1 (DS4_QWEN4_QSA_MMA=2 prints the per-launch diff). The kernel is
- * opt-in until its answer-level gate passes; =1 enables it, unset or =0
- * keeps the scalar gqa8 kernel.
+ * on by default; DS4_QWEN4_QSA_MMA=0 restores the scalar gqa8 kernel for an
+ * A/B.
  *
  * Measured on the RTX 4070 SUPER, ctx 8192, chunk 4096, pool 2560, three
  * greedy requests: 1,302 / 1,324 / 1,280 tok/s prefill against the scalar
@@ -188,7 +188,11 @@ qwen4exp_qsa_scores_mma_kernel(
             q4_qsa_mma(acc, a, qb[k][0], qb[k][1]);
         }
 
-        /* D = 16 slots x 8 heads: lane holds rows g and g+8, two columns. */
+        /* D = 16 slots x 8 heads: lane holds rows g and g+8, two columns.
+         * A partial last tile runs past count, and with count within 15 of
+         * selected_cap the tail rows of the slice are past its end: writing
+         * them would land in the next head's slice (or past the tensor), so
+         * the write is bounded to this head's own row. */
         const uint32_t slot_a = base + (lane >> 2);
         const uint32_t slot_b = slot_a + 8u;
         const uint32_t head_a = kv_head * 8u + (lane & 3u) * 2u;
@@ -198,11 +202,11 @@ qwen4exp_qsa_scores_mma_kernel(
         const float lo_b = slot_b < count ? acc[2] * scale : -INFINITY;
         const float hi_b = slot_b < count ? acc[3] * scale : -INFINITY;
         float *out = scores + ((uint64_t)row * 16u + head_a) * selected_cap;
-        out[slot_a] = lo_a;
-        out[slot_b] = lo_b;
+        if (slot_a < selected_cap) { out[slot_a] = lo_a; }
+        if (slot_b < selected_cap) { out[slot_b] = lo_b; }
         out = scores + ((uint64_t)row * 16u + head_a + 1u) * selected_cap;
-        out[slot_a] = hi_a;
-        out[slot_b] = hi_b;
+        if (slot_a < selected_cap) { out[slot_a] = hi_a; }
+        if (slot_b < selected_cap) { out[slot_b] = hi_b; }
         __syncwarp();
     }
 }
