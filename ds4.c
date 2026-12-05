@@ -27014,9 +27014,10 @@ static bool qwen4exp_moe_prepare(
      * shared with another bank, keeps the resident map path -- the same
      * small-batch rule llama.cpp applies (docs/moe-cache.md). */
     bool slot_weights = false;
-    if (ws->cache && n_tokens == 1u && !route_ready && !defer_main &&
-        il < ws->cache->n_layer) {
-        slot_weights = qwen4_cache_route(ws->cache, il, ws->selected);
+    if (ws->cache && n_tokens <= ws->cache->max_rows && !route_ready &&
+        !defer_main && il < ws->cache->n_layer) {
+        slot_weights =
+            qwen4_cache_route(ws->cache, il, ws->selected, n_tokens);
         if (!slot_weights) {
             static bool warned = false;
             if (!warned) {

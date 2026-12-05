@@ -29,6 +29,7 @@
 enum {
     QWEN4_CACHE_MAX_MIB = 1 << 20, /* 1 TiB: past any card, never a wrap */
     QWEN4_CACHE_MAX_IDS = 32,      /* every routed family's top-k fits */
+    QWEN4_CACHE_MAX_ROWS = 2,      /* one decode row plus one MTP draft row */
 };
 
 typedef struct {
@@ -57,7 +58,10 @@ typedef struct ds4_qwen4_cache {
     uint32_t free_slots;     /* never-used slots left, over the whole pool */
     uint64_t clock;
     ds4_gpu_tensor *gate, *up, *down; /* [slots][stride] */
-    ds4_gpu_tensor *slot_ids;         /* [n_used] int32, uploaded per layer */
+    /* [max_rows][n_used] int32, uploaded per layer. A two-row MTP verify
+     * routes both rows through the same pool; decode uses row 0 only. */
+    ds4_gpu_tensor *slot_ids;
+    uint32_t max_rows;
     ds4_qwen4_cache_stats stats;
 } ds4_qwen4_cache;
 
@@ -193,7 +197,9 @@ static ds4_qwen4_cache *qwen4_cache_create(const ds4_model *m,
     c->gate = ds4_gpu_tensor_alloc(table_bytes);
     c->up = ds4_gpu_tensor_alloc(table_bytes);
     c->down = ds4_gpu_tensor_alloc(table_bytes);
-    c->slot_ids = ds4_gpu_tensor_alloc((uint64_t)c->n_used * sizeof(int32_t));
+    c->max_rows = 2u;
+    c->slot_ids = ds4_gpu_tensor_alloc(
+        (uint64_t)c->max_rows * c->n_used * sizeof(int32_t));
     if (!c->gate || !c->up || !c->down || !c->slot_ids) {
         fprintf(stderr,
                 "ds4: Qwen4 expert cache: device allocation of %.0f MiB "
@@ -228,14 +234,21 @@ static int32_t qwen4_cache_evict(ds4_qwen4_cache *c) {
 
 /* Resolve one layer's selected experts into local slots, filling what is
  * missing from the host map and uploading the id array the kernels read. */
+/* Translates the selected experts of `n_rows` rows into pool slots and
+ * uploads the slot ids for the slot GEMMs. n_rows is 1 for an ordinary decode
+ * token and 2 for the MTP verify, which routes the draft row beside the
+ * committed one instead of falling back to the resident map. */
 static bool qwen4_cache_route(ds4_qwen4_cache *c,
                               uint32_t il,
-                              const ds4_gpu_tensor *selected) {
+                              const ds4_gpu_tensor *selected,
+                              uint32_t n_rows) {
 #ifdef DS4_NO_GPU
     (void)c; (void)il; (void)selected;
     return false;
 #else
-    if (!c || !selected || il >= c->n_layer || c->n_used > QWEN4_CACHE_MAX_IDS) {
+    if (!c || !selected || il >= c->n_layer ||
+        c->n_used > QWEN4_CACHE_MAX_IDS / QWEN4_CACHE_MAX_ROWS ||
+        n_rows == 0u || n_rows > c->max_rows) {
         return false;
     }
     /* Diagnostic only: the readback and the fills are host-serialized, so
@@ -252,7 +265,8 @@ static bool qwen4_cache_route(ds4_qwen4_cache *c,
     const uint64_t misses_before = c->stats.misses;
     int32_t ids[QWEN4_CACHE_MAX_IDS];
     int32_t slots[QWEN4_CACHE_MAX_IDS];
-    const uint64_t id_bytes = (uint64_t)c->n_used * sizeof(int32_t);
+    const uint64_t id_bytes =
+        (uint64_t)n_rows * c->n_used * sizeof(int32_t);
     if (!ds4_gpu_tensor_read(selected, 0, ids, id_bytes)) { return false; }
     if (probe) {
         clock_gettime(CLOCK_MONOTONIC, &probe_t1);
@@ -260,8 +274,9 @@ static bool qwen4_cache_route(ds4_qwen4_cache *c,
                          (uint64_t)(probe_t1.tv_nsec - probe_t0.tv_nsec);
     }
     const uint8_t *map = (const uint8_t *)c->model->map;
-    for (uint32_t i = 0; i < c->n_used; i++) {
-        const int32_t e = ids[i];
+    for (uint32_t row = 0; row < n_rows; row++) {
+      for (uint32_t i = 0; i < c->n_used; i++) {
+        const int32_t e = ids[row * c->n_used + i];
         if (e < 0 || (uint32_t)e >= c->n_expert) { return false; }
         int32_t s = c->slot_of[(size_t)il * c->n_expert + (uint32_t)e];
         if (s < 0) {
@@ -288,7 +303,8 @@ static bool qwen4_cache_route(ds4_qwen4_cache *c,
             c->stats.hits++;
         }
         c->used[(size_t)s] = ++c->clock;
-        slots[i] = s;
+        slots[row * c->n_used + i] = s;
+      }
     }
     const bool ok = ds4_gpu_tensor_write(c->slot_ids, 0, slots, id_bytes) != 0;
     if (probe) {
