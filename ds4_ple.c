@@ -39,6 +39,8 @@
 #define DS4_PLE_USABLE_ROWS_35B UINT64_C(160003086)
 #define DS4_PLE_PADDED_ROWS_35B UINT64_C(160003584)
 #define DS4_PLE_FILE_BYTES_35B UINT64_C(40961048576)
+/* The FP8 twin: one byte per column, 128 parts of 160,005,120 aligned bytes. */
+#define DS4_PLE_FP8_FILE_BYTES_35B UINT64_C(20480786432)
 
 typedef struct {
     uint32_t logical_part;
@@ -1061,7 +1063,8 @@ static bool manifest_validate_layout(ds4_ple_store *store,
         if (store->layout.usable_vocabulary_rows != DS4_PLE_USABLE_ROWS_35B ||
             store->layout.padded_vocabulary_rows != DS4_PLE_PADDED_ROWS_35B ||
             store->layout.total_payload_bytes != DS4_PLE_PADDED_ROWS_35B * stride ||
-            store->layout.total_file_bytes != DS4_PLE_FILE_BYTES_35B)
+            store->layout.total_file_bytes !=
+                (fp8 ? DS4_PLE_FP8_FILE_BYTES_35B : DS4_PLE_FILE_BYTES_35B))
             return ple_error(error, error_size,
                              "PLE 35B manifest aggregate sizes do not match the checkpoint");
     } else {

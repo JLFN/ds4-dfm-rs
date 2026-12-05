@@ -50,6 +50,12 @@ const QWEN4_ROWS_PER_PART: u64 = 1_250_028;
 const QWEN4_USABLE_ROWS: u64 = 160_003_086;
 const QWEN4_PADDED_ROWS: u64 = 160_003_584;
 const QWEN4_FILE_BYTES: u64 = 40_961_048_576;
+/// The FP8 twin of the same table: one byte per column. Every logical part is
+/// padded to a 4096-byte boundary the way the published packages are, so the
+/// file total is 128 aligned parts, not the raw payload.
+const QWEN4_FP8_STRIDE: u32 = 128;
+const QWEN4_FP8_PART_BYTES: u64 = 160_006_144;
+const QWEN4_FP8_FILE_BYTES: u64 = 128 * QWEN4_FP8_PART_BYTES;
 const NGRAM: u64 = 3;
 const HEADS_PER_NGRAM: u64 = 8;
 const HEADS: usize = 16;
@@ -94,6 +100,7 @@ enum Release {
     Qwen38Bf16,
     Qwen38Fp8,
     Qwen4Bf16,
+    Qwen4Fp8,
 }
 
 impl Release {
@@ -102,6 +109,7 @@ impl Release {
             (1, ROW_DIM) => Ok(Self::Qwen38Bf16),
             (2, ROW_DIM) => Ok(Self::Qwen38Fp8),
             (1, QWEN4_ROW_DIM) => Ok(Self::Qwen4Bf16),
+            (2, QWEN4_ROW_DIM) => Ok(Self::Qwen4Fp8),
             _ => Err(format!(
                 "embedding_row_dimension must be {ROW_DIM} or {QWEN4_ROW_DIM} for this format"
             )),
@@ -113,12 +121,13 @@ impl Release {
             Self::Qwen38Bf16 => &["MQ-Q5-SSD-PLE-BF16", "MQ-Q6-SSD-PLE-BF16"],
             Self::Qwen38Fp8 => &["PLE-FP8"],
             Self::Qwen4Bf16 => &["MQ-Q4K-SSD-PLE-BF16"],
+            Self::Qwen4Fp8 => &["PLE-FP8"],
         }
     }
 
     fn dtype(self) -> &'static str {
         match self {
-            Self::Qwen38Fp8 => "FP8_E4M3FN",
+            Self::Qwen38Fp8 | Self::Qwen4Fp8 => "FP8_E4M3FN",
             _ => "BF16",
         }
     }
@@ -128,19 +137,20 @@ impl Release {
             Self::Qwen38Bf16 => BF16_STRIDE,
             Self::Qwen38Fp8 => FP8_STRIDE,
             Self::Qwen4Bf16 => QWEN4_STRIDE,
+            Self::Qwen4Fp8 => QWEN4_FP8_STRIDE,
         }
     }
 
     fn usable_rows(self) -> u64 {
         match self {
-            Self::Qwen4Bf16 => QWEN4_USABLE_ROWS,
+            Self::Qwen4Bf16 | Self::Qwen4Fp8 => QWEN4_USABLE_ROWS,
             _ => USABLE_ROWS,
         }
     }
 
     fn padded_rows(self) -> u64 {
         match self {
-            Self::Qwen4Bf16 => QWEN4_PADDED_ROWS,
+            Self::Qwen4Bf16 | Self::Qwen4Fp8 => QWEN4_PADDED_ROWS,
             _ => PADDED_ROWS,
         }
     }
@@ -150,6 +160,7 @@ impl Release {
             Self::Qwen38Bf16 => BF16_FILE_BYTES,
             Self::Qwen38Fp8 => FP8_FILE_BYTES,
             Self::Qwen4Bf16 => QWEN4_FILE_BYTES,
+            Self::Qwen4Fp8 => QWEN4_FP8_FILE_BYTES,
         }
     }
 
@@ -158,7 +169,9 @@ impl Release {
     fn controls(self) -> Option<([u64; 3], [u64; HEADS])> {
         match self {
             Self::Qwen38Fp8 => Some((FP8_MULTIPLIERS, FP8_HEAD_VOCAB)),
-            Self::Qwen4Bf16 => Some((QWEN4_MULTIPLIERS, QWEN4_HEAD_VOCAB)),
+            Self::Qwen4Bf16 | Self::Qwen4Fp8 => {
+                Some((QWEN4_MULTIPLIERS, QWEN4_HEAD_VOCAB))
+            }
             Self::Qwen38Bf16 => None,
         }
     }
@@ -167,7 +180,7 @@ impl Release {
     fn rows_per_part(self) -> Option<u64> {
         match self {
             Self::Qwen38Fp8 => Some(FP8_ROWS_PER_PART),
-            Self::Qwen4Bf16 => Some(QWEN4_ROWS_PER_PART),
+            Self::Qwen4Bf16 | Self::Qwen4Fp8 => Some(QWEN4_ROWS_PER_PART),
             Self::Qwen38Bf16 => None,
         }
     }
@@ -483,10 +496,11 @@ fn check(m: &Manifest) -> Result<(), String> {
             sha == HASH_IMPLEMENTATION_SHA256,
             "hash implementation differs from the reference",
         )?,
-        // Only the 35B manifest may omit the source hash; its checkpoint
-        // controls are pinned by `check_layout` instead.
+        // Only the 35B manifests may omit the source hash; their checkpoint
+        // controls are pinned by `check_layout` instead, in either storage
+        // dtype.
         None => require(
-            release == Release::Qwen4Bf16,
+            matches!(release, Release::Qwen4Bf16 | Release::Qwen4Fp8),
             "hash implementation differs from the reference",
         )?,
     }
