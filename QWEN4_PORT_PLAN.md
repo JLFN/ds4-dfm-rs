@@ -358,6 +358,16 @@ and zero uploads on resident hits; TTFT at 2.8K, 8K, 32K; 128K admits
 2048 rows with a 6 GiB pool; nsys shows one H2D per miss. Rollback: env
 kill switch per sub-step (warm off, hybrid off, tiling off).
 
+First GX10 contact (evidence: qwen4-35b-phase5e-gb10.md) found a
+blocking default-path defect before any speed work: the unified eager
+skip left the map unpinned and unflagged, so the routed-expert range copy
+failed with EINVAL and the fallback returned NULL; every prefill 500'd.
+Recording the coherent direct map in that branch makes the failure
+degrade to mapped-serve. With all 256 experts resident on the GB10 the
+lane measured 552 tok/s prefill and 29 tok/s decode at 8K, below the
+4070's 690/53, so the GB10 must be profiled before it is used as a speed
+reference.
+
 ### 5e.3 128K quote reclaim: admit a 6 GiB pool
 
 At 128K the quote leaves 3.05 GB for the pool after 5e.0

@@ -5760,6 +5760,13 @@ extern "C" int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size)
                     "ds4: CUDA unified eager copy: skipping full host registration "
                     "(%.2f GiB mmap staged within the existing cache budget)\n",
                     (double)model_size / 1073741824.0);
+            /* The map stays unpinned and coherent, so a range copy whose
+             * source intersects an earlier registration can fail with
+             * invalid argument (the straddle case documented at
+             * cuda_model_range_ptr). Record the coherent direct map so
+             * the failure degrades to mapped-serve instead of NULL:
+             * GB10 Qwen4-35B prefill hit exactly this at layer 0. */
+            g_model_coherent_direct_map = model_map;
             return 1;
         }
     }
