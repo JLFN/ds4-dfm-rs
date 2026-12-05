@@ -1,12 +1,18 @@
 # Qwen4-35B-A3B port to ds4-dfm-rs
 
 Status: Phases 1-4 complete; Phase 5 complete for text (bounded device
-expert pool, device-resident dense weights, and a q8_0 QSA KV). 4K
-serves 6.2x faster and byte-identical to the mapped lane; 32K keeps the
-6,144 MiB pool; 128K admits with a 4,608 MiB pool and q8_0 KV at 9,619
-MiB peak. The index caches and long-prompt prefill are the remaining
-Phase 5 measurements. The multimodal phases below are open, deferred by
-operator instruction.
+expert pool, device-resident dense weights, and a q8_0 QSA KV). Phase 5c
+puts the SSD PLE on the Rust host path: the sidecar is resolved from the
+shape, installed for native, priced in the quote and served from the
+/app package. 4K serves 6.2x faster and byte-identical to the mapped
+lane; 32K keeps the 6,144 MiB pool. The context contract is the native
+1,048,576; the 12 GiB card admits 128K because the q8_0 QSA K/V costs
+about 10.6 KiB per token (11.4 GB at 1M), which is a card limit and not a
+serving cap. Phase 5e is now the active series: speed parity with
+llama.cpp, one measured change per step (prefill width, read-only slot
+hits, quote reclaim, async upload, cached MTP verify). Phase 5d
+(embedded MTP draft) is folded into 5e.5. The multimodal phases below
+are open, deferred by operator instruction.
 Branch Qwen4, worktree /data/ds4-dfm-rs-qwen4
 Base: origin/main 8ae78ebc (Merge PR #163, Gemma4-Hvq)
 Owner: the open-grok session receiving this file
@@ -14,8 +20,9 @@ Owner: the open-grok session receiving this file
 ## Mission
 
 Serve Qwen4-35B-A3B (Unsloth/official checkpoint, architecture `qwen4exp`)
-with ds4, with a 128K working context, text/tools/reasoning effort, and image
-input. Two deployment targets share one port:
+with ds4 at the artifact's native context of 1,048,576 tokens, with
+text/tools/reasoning effort, and image input. Two deployment targets share
+one port:
 
 1. Large-memory target: the main weights are resident. This is the first
    bring-up and the correctness target.
@@ -212,6 +219,164 @@ The main K/V pair is q8_0; the index caches stay F32 (0.78 GiB at 128K)
 and are the next term. Evidence:
 docs/evidence/campaigns/2026-12/qwen4-35b-phase5-expert-cache.md and
 qwen4-35b-phase5b-q8-kv.md.
+
+## Phase 5d: embedded MTP draft (speed, 2-4 days)
+
+The artifact already carries the predictor: `blk.40.nextn.*` with
+eh_proj, enorm, hnorm, the head mixer and a full routed MoE
+(`crates/ds4-core/src/qwen4_35b/{bind,layout}.rs`). Native binds and
+validates it (`ds4.c` weights_bind_qwen4_35b_mtp) and the serial decode
+path has the draft and verify code (`qwen_mtp_pick`,
+`qwen4exp_graph_mtp_disable`). Serving declares `mtp=Embedded`,
+`spec_lane=Serial`, `spec_draft_min=2`, support `Present`, so `auto`
+still leaves drafting off until this phase qualifies it. The quote
+already prices the draft state (`qwen_mtp_enable_bytes`: one extra QSA
+state, capacity hidden rows and the pending HC row per graph).
+
+1. Run the server with `--mtp-mode on` and an explicit `--mtp-draft 2`
+   (then 3) at 4K and 32K; the serial lane is the only lane the 12 GiB
+   shape uses.
+2. Correctness gate, per docs/serving/speculative-sampling.md: the off
+   and on runs must produce the same greedy token stream, and a sampled
+   run (fixed seed) must draw through the request sampler. A trial draws
+   its verify rows with `spec_sample_rows`; a rejected draft must leave
+   the committed rows and the GDN state at the accepted prefix. At N=1
+   the committed QSA K/V must be bit-identical to the width-1 decode
+   with varying rejected-draft values; at N>1 gate the committed-row
+   frontier and the token stream, not cache values (rule in AGENTS.md).
+3. Measure decode against the non-speculative baseline at draft 2 and 3:
+   accepted drafts per step, tok/s, TTFT, peak VRAM. Report the draft
+   forward cost separately from the verify width.
+4. On the operator's llama.cpp comparison the same artifact drafts at
+   this shape, so a gain here is expected rather than speculative. A
+   speed claim needs fresh processes and repeated runs; keep `off` as
+   the fallback.
+5. On pass, raise `mtp_support` to `Qualified` so `auto` drafts, and add
+   `--mtp-mode on`/`--mtp-draft` to `start-qwen4-35b-a3b.sh`.
+6. Acceptance: token-level lossless against off at greedy and sampled;
+   measured decode gain; no admission regression from the draft state.
+   Evidence in `docs/evidence/campaigns/2026-12/qwen4-35b-phase6-mtp.md`.
+
+## Phase 5e: speed parity with llama.cpp (measured, one change per step)
+
+Baseline measured 2026-12-05 on the RTX 4070 SUPER, same 2.8K prompt,
+greedy, one fresh process per arm, `/app` artifact:
+
+| arm | context / pool | prefill | decode cold | decode warm | peak VRAM |
+|---|---|---:|---:|---:|---:|
+| llama.cpp b12992, UD-IQ4_XS + IQ4_NL engram | 128K / 6144 | 678.5 | 46.6 | 96.8 | 11,713 MiB |
+| ds4, Q4_K + BF16 PLE | 128K / 3072 | 416.6 | 40.7 | 41.9 | 8,123 MiB |
+| ds4, Q4_K + BF16 PLE | 32K / 5120 | 414.0 | 47.7 | 53.7 | 9,655 MiB |
+
+Short prompt (`Write a short paragraph...`, 128 greedy tokens): llama.cpp
+70.1 cold / 87.7-89.0 warm; ds4 128K 51.0 / 52.8; ds4 32K 55.8 / 60.8.
+Pool sweep at 8K: 2560 MiB 39.6, 3072 41.8, 4096 47.5, 4608 50.4, 5632
+53.0. Fit over the sweep: `t_ms = 15.9 + 0.090 * misses_per_token`, so the
+fixed decode cost is 15.9 ms (62.8 tok/s at a perfect cache) and each
+expert miss costs about 90 us. Prefill is flat at 410-416 tok/s across
+every pool, which proves prefill bypasses the expert cache.
+
+Target: prefill above llama.cpp's 678.5 and decode at 128K above its
+96.8 warm, with token-level lossless greedy output against the current
+config. Each step lands alone, is measured, and is kept or reverted on
+its own numbers. An expected gain below is a projection until its row is
+filled; only measured rows are evidence.
+
+Execution order by measured gain per unit of risk: 5e.0 (prerequisite),
+5e.1, 5e.3, 5e.2, 5e.5, 5e.4, 5e.6. Every step uses the same protocol:
+fresh process, the 2.8K prompt and a 128-token short prompt, greedy, three
+runs per arm, 128K context, q8_0 KV, PLE 512 MiB; report prefill tok/s,
+decode cold and warm, peak VRAM, and the expert-cache hit/upload counters.
+A step is kept only when the greedy stream matches the previous step's
+run on both prompts.
+
+### 5e.0 Quote from Shape data, one knob per engine (prerequisite)
+
+The quote read Qwen3.8 literals (`QWEN_GDN_VALUE_HEADS = 48`,
+`QWEN_GRAPH_LOWRANK = 320`) and published a duplicate
+`DS4_QWEN4_PREFILL_CHUNK` that no engine reads (native reads
+`DS4_QWEN_PREFILL_CHUNK`, ds4.c:76890). Both over-priced the 35B bank and
+made the env knob inert. The trunk terms now come from Shape
+(`linear_value_head_count`, `linear_key_head_count`, `hc_lowrank`,
+`n_kda_head_dim`, `n_swa_period`), and Qwen4 shares the upstream env.
+No speed claim; the gate is that `--check-config` prices the 35B bank at
+the same figure the native estimate prints and that a 1024-row chunk
+reaches the engine.
+
+### 5e.1 Prefill chunk width 256 -> 1024 or 2048 (biggest prefill lever)
+
+Every 256-row chunk touches all 256 experts and re-reads the full routed
+set, about 18.1 GB, so the chunk pays that read once for only 256 tokens.
+Wider chunks pay it once for more tokens. `DS4_QWEN_PREFILL_CHUNK` now
+reaches the native open (5e.0), so the sweep runs on the env knob first;
+the code change only raises `QWEN4_NATIVE_DEFAULT` once the sweep shows
+the widest width that still admits 128K at the PLE-sized pool. If the QSA
+workspace cannot fit the winner at 128K, tile that workspace at 256 rows
+instead of lowering the chunk.
+Gain: expected 2-4x prefill (416 -> 1,000-1,500); decode unchanged.
+Gate: greedy tokens identical to the 256-row run on the 2.8K prompt;
+prefill at 2.8K, 8K, 32K; 128K admission unchanged; QSA/GDN scratch in
+the quote. Rollback: set the env back to 256.
+
+### 5e.2 Prefill reads resident slots read-only
+
+A prefill chunk cannot fill or evict the expert pool (256 rows need more
+distinct experts than the pool holds; slicing would multiply PCIe
+traffic). It can read the experts already resident from VRAM and fetch
+only the misses, without touching the LRU. Pass the slot map to the
+routed kernels on the mapped path and fetch misses through the upload
+stream. Gain: expected up to 35% less PCIe per chunk at a 6 GiB pool
+(projection from the slot coverage). Gate: logits and greedy tokens
+within the chunk-frontier noise floor against 5e.1; zero evictions and
+zero uploads on the resident hits (stats). Rollback: env kill switch.
+
+### 5e.3 128K quote reclaim: admit a 6 GiB pool
+
+At 128K the quote leaves 3.03 GB for the pool. Four charges are wrong on
+a discrete card: PLE is 0.54 GB of host pinned memory (`ds4_ple.c:1759`
+`posix_memalign`, `cuda/qwen4_ple.cu:303` `cudaHostRegister`), the 1.07 GB
+floor is a unified-memory reserve, `qwen4_cache_promote_dense` pulls
+`token_embd` (0.54 GB) into VRAM although a token reads about 2 KiB of it,
+and the QSA `raw_index`/`pooled_index` caches stay F32 (about 0.84 GB at
+128K; Q8_0 is about 0.22 GB). Split the discrete headroom (320 MiB) from
+the unified floor, keep `token_embd` host-registered, and quantize the
+index caches to Q8_0. Gain: 3072 -> 6144 pool at 128K, about 45 -> 91
+slots/layer, expected decode 41.9 -> 55-60 before the other steps.
+Gate: `--check-config -c 131072` admits `DS4_QWEN4_MOE_CACHE_MIB=6144`;
+peak device under 11.9 GiB; index-cache KL/top-1 against F32 within the
+Phase 5b noise floor; 128K needle. Rollback: `DS4_QWEN4_KV=f32` and the
+old floor.
+
+### 5e.4 Async slot upload, overlap and fast greedy readback
+
+The decode makes 40 blocking 32-byte D2H routing reads and, per miss,
+three blocking pageable 576 KiB copies (`ds4_gpu_tensor_write`,
+`ds4_cuda.cu:5405`), plus a 993 KiB logits readback per token. Pack a
+slot as one contiguous `[gate,up,down]` 1.69 MiB record, stage through a
+pinned ring and `ds4_gpu_upload` events, warm the mmap at open, launch
+the independent shared-expert projections before the routing readback,
+and use the GPU argmax when the request is greedy without logprobs.
+Gain: fixed 15.9 -> about 12.5 ms, +12-18% at equal cache. Gate:
+bit-identical greedy tokens with the queued path, a kill switch for the
+blocking path, nsys shows one H2D per miss and no host-func in decode.
+
+### 5e.5 Cached MTP verify width 2 and blk.40 in the pool
+
+Native has one draft (2-row verify); `--mtp-draft 3` runs the same code.
+Relax the cache guard from `n_tokens == 1` to `n_tokens <= 2` with
+pin-first eviction, include `blk.40` (`n_layer = 41`), loop the pair
+kernel over the two rows, then qualify and promote `mtp_support`.
+Gain: expected 85-92 tok/s at draft 2 (projection; acceptance decides).
+Gate: the Phase 5d correctness contract (token-level lossless against
+off at greedy and seeded sampled, N=1 cache invariance, N>1 frontier),
+zero quench events, spec_hits/drafts logged, no admission regression.
+Rollback: `--mtp-mode off`.
+
+### 5e.6 Remaining, only if the previous rows fall short
+
+True multi-token draft (needs a trained multi-step head; not recommended
+for this single nextn block), PLE per-token host-function removal beyond
+5e.4, and index cache density past Q8_0. Each needs its own measurement.
 
 ## Phase 6: open-grok integration
 

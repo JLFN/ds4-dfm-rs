@@ -16,7 +16,14 @@ the mapped lane (6.2x, byte-identical text, 93.2% hit). A q8_0 QSA KV
 a validated host descriptor and priced in the server quote: with the
 default 2,048 MiB cache the server admits 128K at 1,536 MiB of experts,
 or 3,072 MiB at `DS4_QWEN_PLE_CACHE_MB=512`. The index caches are still
-F32.
+F32. The context contract is the artifact's native 1,048,576 tokens:
+`--check-config -c 1048576` accepts it and the quote prices it. On this
+card 128K is the admission ceiling, set by the q8_0 QSA K/V (about
+10.6 KiB per token, 11.4 GB at 1M) beside the dense weights; it is not a
+serving limit and no code caps context at 128K. The artifact also carries
+the nextn predictor and native binds it; serving keeps MTP off until the
+serial-lane draft gate in
+[the plan](../../QWEN4_PORT_PLAN.md) passes.
 Vision, video and audio are deferred by operator instruction; the vision
 tower is inventoried but not converted, and this checkpoint has no audio
 tower.
@@ -127,6 +134,11 @@ cache.
 3. Serving API qualification: tools, streaming, reasoning efforts (the
    template accepts `off`/`xhigh`, not the server's `none`/`max`) and
    long-prompt prefill.
+4. MTP draft qualification: the nextn weights are bound and serving
+   declares embedded MTP on the serial lane, but drafting stays off until
+   the token-level gate in plan Phase 5d passes. `--mtp-mode on` is the
+   experiment; `auto` starts drafting only after the support flag is
+   raised.
 
 Evidence: [Phase 0/1](../evidence/campaigns/2026-12/qwen4-35b-phase1.md),
 [Phase 2](../evidence/campaigns/2026-12/qwen4-35b-phase2-ple.md),

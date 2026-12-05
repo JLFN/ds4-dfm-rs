@@ -45,11 +45,10 @@ const INKLING_PREFILL_CHUNK_ENV: &str = "DS4_INKLING_PREFILL_CHUNK";
 const LING_PREFILL_CHUNK_ENV: &str = "DS4_LING3VL_PREFILL_CHUNK";
 const QWEN_NATIVE_DEFAULT: u32 = 256;
 const QWEN_NATIVE_MAX: u32 = 16384;
-// Qwen4-35B keeps the 3.8 trunk width but its own native knobs, so the two
-// engines tune independently.
-const QWEN4_PREFILL_CHUNK_ENV: &str = "DS4_QWEN4_PREFILL_CHUNK";
+// Qwen4-35B keeps the 3.8 trunk width but its own prefill default; both
+// artifacts are served by the same native knob (`DS4_QWEN_PREFILL_CHUNK`,
+// ds4.c:76890), so the env name is shared and only the default differs.
 const QWEN4_NATIVE_DEFAULT: u32 = 256;
-const QWEN4_NATIVE_MAX: u32 = 16384;
 // Bonsai's native chunk knob: DS4_QWEN35_PREFILL_CHUNK, 512 by default and
 // capped at 1024 by the native prefill arena.
 const QWEN35_PREFILL_CHUNK_ENV: &str = "DS4_QWEN35_PREFILL_CHUNK";
@@ -315,14 +314,19 @@ const FAMILY_NATIVE_MAX: u32 = 16384;
 const QWEN_QSA_NO_FUSED_ENV: &str = "DS4_QWEN_QSA_NO_FUSED";
 const WEIGHT_IPC_MANIFEST_ENV: &str = "DS4_CUDA_WEIGHT_IPC_MANIFEST";
 const WEIGHT_IPC_SCOPE_ENV: &str = "DS4_CUDA_WEIGHT_IPC_SCOPE";
-const QWEN_GRAPH_LOWRANK: u64 = 320;
-const QWEN_GRAPH_RATIO: u64 = 4;
 const QWEN_GRAPH_SELECTED_BLOCKS_MAX: u64 = 512;
-const QWEN_GDN_KEY_HEADS: u64 = 16;
-const QWEN_GDN_VALUE_HEADS: u64 = 48;
-const QWEN_GDN_HEAD: u64 = 128;
+/// Q4_K packs 256 values into one 144-byte block. The cold-expert count
+/// prices the artifact with it, as `qwen4exp_expert_bytes` does natively.
+const Q4_K_BLOCK_VALUES: u64 = 256;
+const Q4_K_BLOCK_BYTES: u64 = 144;
+// The trunk geometry is Shape data, not a constant: Qwen3.8 and Qwen4-35B
+// differ in linear value heads, HC low-rank width and QSA interval, and the
+// C estimate (`qwen4exp_graph_bytes_estimate`) reads the same DS4_N_*
+// runtime fields. A 3.8 literal here over-prices every 35B bank.
 const QWEN_QSA_SCORE_ROWS: u32 = 8;
 const QWEN_PLE_HOST_ID_LANES: u64 = 16;
+/// `width * 9u` in `qwen4exp_graph_bytes_estimate`: the PLE conv state,
+/// which is not the SSM conv width the shape carries.
 const QWEN_PLE_CONV_TAPS: u64 = 9;
 const CHECKPOINT_SLOTS: u64 = 32;
 // C LING3VL_MEDIA_ROWS, and L3V_VIT_MAX_PATCHES = 4 * ROWS / INPUTS = the same
@@ -1712,7 +1716,7 @@ fn family_native_limit(caps: ServingCaps) -> u32 {
         ModelFamily::Mimo2 => MIMO_NATIVE_MAX,
         ModelFamily::NaiveN05 => crate::naive::PREFILL_MAX,
         ModelFamily::Qwen4Exp => QWEN_NATIVE_MAX,
-        ModelFamily::Qwen4 => QWEN4_NATIVE_MAX,
+        ModelFamily::Qwen4 => QWEN_NATIVE_MAX,
         ModelFamily::Qwen35 => QWEN35_NATIVE_MAX,
         ModelFamily::Step37 => STEP_NATIVE_MAX,
         ModelFamily::Ling3Vl => LING_NATIVE_MAX,
@@ -1782,10 +1786,10 @@ fn family_native_chunk(caps: ServingCaps, ctx: u32) -> u32 {
             QWEN_NATIVE_MAX,
         ),
         ModelFamily::Qwen4 => env_u32(
-            QWEN4_PREFILL_CHUNK_ENV,
+            QWEN_PREFILL_CHUNK_ENV,
             QWEN4_NATIVE_DEFAULT,
             1,
-            QWEN4_NATIVE_MAX,
+            QWEN_NATIVE_MAX,
         ),
         ModelFamily::Qwen35 => env_u32(
             QWEN35_PREFILL_CHUNK_ENV,
@@ -1937,6 +1941,12 @@ fn qwen_qsa_score_rows(capacity: u32) -> u32 {
     capacity.min(QWEN_QSA_SCORE_ROWS)
 }
 
+/// C `qwen4exp_graph_bytes_estimate`: `ratio` is the interval between QSA
+/// blocks, declared by the shape (every fourth block on both artifacts).
+fn qwen_qsa_stride(shape: Shape) -> u64 {
+    u64::from(shape.n_swa_period.max(1))
+}
+
 // C `qwen4exp_graph_bytes_estimate`. Each continuous bank owns one copy.
 fn qwen_graph_bytes(shape: Shape, ctx: u32, cap: u32, kv_q8: bool) -> u64 {
     if ctx < 4 || cap == 0 || cap > ctx {
@@ -1947,16 +1957,19 @@ fn qwen_graph_bytes(shape: Shape, ctx: u32, cap: u32, kv_q8: bool) -> u64 {
     let hidden = u64::from(shape.n_embd);
     let hc = u64::from(shape.n_hc);
     let width = hidden.saturating_mul(hc);
-    let blocks = ctx / QWEN_GRAPH_RATIO;
+    let stride = qwen_qsa_stride(shape);
+    let blocks = ctx / stride;
     let selected_blocks = blocks.min(QWEN_GRAPH_SELECTED_BLOCKS_MAX);
-    let selected_tokens = u64::from(shape.n_indexer_top_k).saturating_add(QWEN_GRAPH_RATIO - 1);
+    let selected_tokens = u64::from(shape.n_indexer_top_k).saturating_add(stride - 1);
     let index_q =
         u64::from(shape.n_indexer_head).saturating_mul(u64::from(shape.n_indexer_head_dim));
     let index_qk = index_q.saturating_add(u64::from(shape.n_indexer_head_dim));
     let q = u64::from(shape.n_head).saturating_mul(u64::from(shape.n_head_dim));
     let kv = u64::from(shape.n_head_kv).saturating_mul(u64::from(shape.n_head_dim));
-    let key_dim = QWEN_GDN_KEY_HEADS.saturating_mul(QWEN_GDN_HEAD);
-    let value_dim = QWEN_GDN_VALUE_HEADS.saturating_mul(QWEN_GDN_HEAD);
+    let gdn_head = u64::from(shape.n_kda_head_dim);
+    let value_heads = u64::from(shape.linear_value_head_count);
+    let key_dim = u64::from(shape.linear_key_head_count).saturating_mul(gdn_head);
+    let value_dim = value_heads.saturating_mul(gdn_head);
     let conv_dim = key_dim.saturating_mul(2).saturating_add(value_dim);
     let qsa_layers = u64::from(shape.n_full_attn_count);
     let gdn_layers = u64::from(shape.n_layer).saturating_sub(qsa_layers);
@@ -1980,7 +1993,7 @@ fn qwen_graph_bytes(shape: Shape, ctx: u32, cap: u32, kv_q8: bool) -> u64 {
         p.saturating_mul(
             width
                 .saturating_mul(2)
-                .saturating_add(QWEN_GRAPH_LOWRANK)
+                .saturating_add(u64::from(shape.hc_lowrank))
                 .saturating_add(hidden)
                 .saturating_add(hc.saturating_mul(2)),
         )
@@ -2005,18 +2018,16 @@ fn qwen_graph_bytes(shape: Shape, ctx: u32, cap: u32, kv_q8: bool) -> u64 {
             conv_dim
                 .saturating_mul(2)
                 .saturating_add(value_dim.saturating_mul(3))
-                .saturating_add(QWEN_GDN_VALUE_HEADS.saturating_mul(4)),
+                .saturating_add(value_heads.saturating_mul(4)),
         )
         .saturating_mul(SIZEOF_F32),
     );
     bytes = bytes.saturating_add(
         gdn_layers
             .saturating_mul(
-                conv_dim.saturating_mul(4).saturating_add(
-                    QWEN_GDN_VALUE_HEADS
-                        .saturating_mul(QWEN_GDN_HEAD)
-                        .saturating_mul(QWEN_GDN_HEAD),
-                ),
+                conv_dim
+                    .saturating_mul(4)
+                    .saturating_add(value_dim.saturating_mul(gdn_head)),
             )
             .saturating_mul(SIZEOF_F32),
     );
@@ -2090,7 +2101,7 @@ fn qwen_qsa_state_bytes(shape: Shape, ctx: u32, kv_q8: bool) -> u64 {
     let ctx = u64::from(ctx);
     let index = u64::from(shape.n_indexer_head_dim);
     let kv = u64::from(shape.n_head_kv).saturating_mul(u64::from(shape.n_head_dim));
-    let blocks = ctx / QWEN_GRAPH_RATIO;
+    let blocks = ctx / qwen_qsa_stride(shape);
     let kv_row = if kv_q8 {
         kv / 32 * 34
     } else {
@@ -2119,15 +2130,15 @@ fn qwen_checkpoint_slot_bytes(shape: Shape) -> u64 {
     let ple = width
         .saturating_mul(QWEN_PLE_CONV_TAPS)
         .saturating_mul(SIZEOF_F32);
-    let key_dim = QWEN_GDN_KEY_HEADS.saturating_mul(QWEN_GDN_HEAD);
-    let value_dim = QWEN_GDN_VALUE_HEADS.saturating_mul(QWEN_GDN_HEAD);
+    let gdn_head = u64::from(shape.n_kda_head_dim);
+    let key_dim = u64::from(shape.linear_key_head_count).saturating_mul(gdn_head);
+    let value_dim = u64::from(shape.linear_value_head_count).saturating_mul(gdn_head);
     let conv_dim = key_dim.saturating_mul(2).saturating_add(value_dim);
     let conv = conv_dim
         .saturating_mul(u64::from(shape.n_ssm_conv.max(1)))
         .saturating_mul(SIZEOF_F32);
-    let recurrent = QWEN_GDN_VALUE_HEADS
-        .saturating_mul(QWEN_GDN_HEAD)
-        .saturating_mul(QWEN_GDN_HEAD)
+    let recurrent = value_dim
+        .saturating_mul(gdn_head)
         .saturating_mul(SIZEOF_F32);
     let gdn_layers = u64::from(shape.n_layer.saturating_sub(shape.n_full_attn_count));
     ple.saturating_add(gdn_layers.saturating_mul(conv.saturating_add(recurrent)))
@@ -3924,15 +3935,15 @@ fn qwen4_kv_q8() -> bool {
 /// the embedded nextn block, three Q4_K slices per expert. The 35B artifact
 /// contract (docs/models/qwen4-35b.md); the native open is the final check.
 fn qwen4_cold_expert_bytes(shape: Shape) -> u64 {
-    let blocks = u64::from(shape.n_layer).saturating_add(1);
+    let blocks = u64::from(shape.n_layer).saturating_add(u64::from(shape.n_nextn_predict));
     let values = 3u64
         .saturating_mul(u64::from(shape.n_embd))
         .saturating_mul(u64::from(shape.n_ff_exp));
     blocks
         .saturating_mul(u64::from(shape.n_expert))
         .saturating_mul(values)
-        .saturating_mul(144)
-        / 256
+        .saturating_mul(Q4_K_BLOCK_BYTES)
+        / Q4_K_BLOCK_VALUES
 }
 
 /// Peak shared split/softmax buffer. Match the native geometry and its strtol span.
@@ -8789,8 +8800,11 @@ exit 1
         assert_eq!(facts.ple_bytes, Some(DEFAULT_PLE_CACHE_MB * MIB));
         assert_eq!(facts.shared_weights_bytes, Some(weights - cold));
         // The q8 graph is the 2.41 GiB shape, not the 6.08 GiB F32 one.
+        // Pinned to C `qwen4exp_graph_bytes_estimate` at ctx 131072, cap 256:
+        // the 35B bank uses 32 linear value heads and a 256 HC low-rank,
+        // so the 3.8 literals (48/320) must not reappear here.
         let graph = facts.per_bank_bytes.expect("per-bank");
-        assert!(graph > 2 * GIB && graph < 3 * GIB, "graph {graph}");
+        assert_eq!(graph, 2_787_922_432);
         let plan = crate::serving::resolve_plan(&req, Some(caps), &facts);
         let quote = plan.quote.expect("quote");
         assert_eq!(quote.ple, DEFAULT_PLE_CACHE_MB * MIB);
@@ -8824,6 +8838,39 @@ exit 1
         let plan = crate::serving::resolve_plan(&req, Some(caps), &facts);
         let quote = plan.quote.expect("quote");
         assert!(quote.total > quote.available, "{quote:?}");
+    }
+
+    #[test]
+    fn qwen4_publishes_the_qwen_prefill_knob() {
+        let _env = lock_test_env();
+        let _chunk = EnvGuard::set(QWEN_PREFILL_CHUNK_ENV, "512");
+        let _pool = EnvGuard::set(QWEN4_CACHE_MIB_ENV, "3072");
+        let shape = crate::shape::SHAPE_QWEN4_35B;
+        let caps = serving_caps(ModelFamily::Qwen4, Variant::Qwen4_35B);
+        let host = QuoteHost {
+            weights_bytes: 22_041_303_840,
+            mtp_bytes: 0,
+            available_bytes: 12_282 * MIB,
+            native_chunk: None,
+            vision: false,
+        };
+        let req = ServingRequest {
+            ctx: 131_072,
+            mem_floor_gb: 1,
+            ..ServingRequest::default()
+        };
+        let mut facts = EngineFacts::default();
+        fill_quote_facts(&mut facts, &req, caps, Some(shape), host);
+        let plan = crate::serving::resolve_plan(&req, Some(caps), &facts);
+        // ds4.c:76890 reads DS4_QWEN_PREFILL_CHUNK for this family; a
+        // Qwen4-specific alias never reaches the engine.
+        assert!(
+            plan.env_overrides()
+                .iter()
+                .any(|(k, v)| k == QWEN_PREFILL_CHUNK_ENV && v == "512"),
+            "{:?}",
+            plan.env_overrides()
+        );
     }
 
     #[test]
