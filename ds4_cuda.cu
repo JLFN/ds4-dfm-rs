@@ -26607,14 +26607,21 @@ extern "C" int ds4_gpu_matmul_q8_0_pair_tensor(
         out0_dim == 10240u && out1_dim == 2560u;
     const bool qwen_qsa_kv_pair = in_dim == 2560u &&
         out0_dim == 512u && out1_dim == 512u;
+    /* Qwen4's shared-expert gate/up and QSA k/v pairs (2048 -> 512/512) and
+     * its PLE k/v pair (2048 -> 8192/2048) are the same shape of work as
+     * Qwen3.8's pairs: 51 launches per 2.9K prefill pass on the shared
+     * warp-per-row kernel cost 0.487 s (nsys). */
+    const bool qwen4_pair = in_dim == 2048u &&
+        ((out0_dim == 512u && out1_dim == 512u) ||
+         (out0_dim == 8192u && out1_dim == 2048u));
     const bool dots3_pair = in_dim == 5120u && out0_dim == out1_dim &&
         (out0_dim == 1536u || out0_dim == 13824u);
     if ((motif_dense || dots3_pair || qwen_shexp_pair || qwen_ple_pair ||
-         qwen_qsa_kv_pair) && n_tok >= 64u &&
+         qwen_qsa_kv_pair || qwen4_pair) && n_tok >= 64u &&
         getenv("DS4_CUDA_NO_Q8_PAIR_MMQ_SPLIT") == NULL) {
         size_t producer_q8_bytes = 0;
         const bool qwen_shared_quant =
-            qwen_shexp_pair || qwen_qsa_kv_pair;
+            qwen_shexp_pair || qwen_qsa_kv_pair || qwen4_pair;
         if (qwen_shared_quant &&
             getenv("DS4_CUDA_NO_Q8_PAIR_SHARED_QUANT") == NULL &&
             cuda_norm_q8_lookup(
