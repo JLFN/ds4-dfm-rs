@@ -5407,6 +5407,20 @@ extern "C" int ds4_gpu_tensor_write(ds4_gpu_tensor *tensor, uint64_t offset, con
     return cuda_ok(cudaMemcpy((char *)tensor->ptr + offset, data, (size_t)bytes, cudaMemcpyHostToDevice), "tensor write");
 }
 
+/* Same copy, submitted instead of drained: the driver stages the pageable
+ * source into its own pinned pool and the DMA runs in stream order behind
+ * the kernels already queued, so the next layer's command submission does
+ * not wait for the device to idle (llama-moe-cache.cpp:951 does this for
+ * every expert fill).  Callers must order a read of the destination after
+ * it on the same stream, which the cache route does. */
+extern "C" int ds4_gpu_tensor_write_async(ds4_gpu_tensor *tensor, uint64_t offset, const void *data, uint64_t bytes) {
+    if (!tensor || !data || offset > tensor->bytes || bytes > tensor->bytes - offset) return 0;
+    if (bytes == 0) { return 1; }
+    return cuda_ok(cudaMemcpyAsync((char *)tensor->ptr + offset, data, (size_t)bytes,
+                                   cudaMemcpyHostToDevice, ds4_current_stream()),
+                   "tensor write async");
+}
+
 struct ds4_gpu_upload {
     cudaStream_t stream;
     int device;
@@ -34699,9 +34713,11 @@ static int routed_matmul_tensor_impl(
             : use_bucket_bound
                 ? ds4_mmq_q4_K_moe_bounded(
                       weights, xp, idp, op, M, K, NT, NE, NU,
-                      (int)max_rows_per_expert, stream)
+                      (int)max_rows_per_expert,
+                      out_policy == DS4_ROUTED_OUT_SANITIZE, stream)
                 : ds4_mmq_q4_K_moe(
-                      weights, xp, idp, op, M, K, NT, NE, NU, stream);
+                      weights, xp, idp, op, M, K, NT, NE, NU,
+                      out_policy == DS4_ROUTED_OUT_SANITIZE, stream);
         if (use_bucket_bound) {
             static bool logged_q4_bound = false;
             if (!logged_q4_bound) {
@@ -34955,9 +34971,9 @@ extern "C" int ds4_gpu_qwen4_moe_down_slots_tensor(
 }
 
 /* Bounded routed matmul whose consumer skips non-finite values at read
- * (K2 routed down -> moe_sum with guard_nonfinite), so the IQ2_XXS /
- * IQ2_XS prefill schedule drops its standalone sanitize pass.
- * DS4_EXAONE_DOWN_SANITIZE=1 keeps the pass. */
+ * (K2 routed down -> moe_sum with guard_nonfinite; Qwen4 routed down ->
+ * qwen4exp_moe_sum_shared_kernel), so the routed prefill schedule drops its
+ * standalone sanitize pass. DS4_EXAONE_DOWN_SANITIZE=1 keeps the pass. */
 extern "C" int ds4_gpu_routed_matmul_guarded_tensor(
         ds4_gpu_tensor       *out,
         const ds4_gpu_tensor *x,
@@ -39497,6 +39513,7 @@ mmq_moe_path:
                                   (float *)down->ptr,
                                   (int)out_dim, (int)expert_mid_dim,
                                   (int)n_assignments, (int)n_experts_total, /*n_expert_used=*/1,
+                                  /*sanitize_out=*/true,
                                   /*stream=*/ds4_mmq_stream_for_call());
             if (rc != 0) {
                 fprintf(stderr, "ds4: ds4_mmq_q4_K_moe (down) returned %d; falling back\n", rc);
@@ -50100,7 +50117,8 @@ extern "C" int ds4_gpu_exaone_moe_matmul_tensor(
         break;
     case 12u: /* Q4_K */
         rc = vec ? ds4_mmq_q4_K_moe_vec(w, xp, idp, op, M, K, NT, NE, NU, st)
-                 : ds4_mmq_q4_K_moe(w, xp, idp, op, M, K, NT, NE, NU, st);
+                 : ds4_mmq_q4_K_moe(w, xp, idp, op, M, K, NT, NE, NU,
+                                    /*sanitize_out=*/true, st);
         break;
     case 10u: /* Q2_K */
         rc = vec ? ds4_mmq_q2_K_moe_vec(w, xp, idp, op, M, K, NT, NE, NU, st)

@@ -3116,8 +3116,9 @@ int ds4_gpu_routed_matmul_bounded_tensor(
         uint32_t                max_rows_per_expert);
 
 /* Same as the bounded entry for a caller whose consumer skips non-finite
- * values at read (moe_sum with guard_nonfinite): the routed IQ2 prefill
- * schedule then omits its standalone sanitize pass. */
+ * values at read (moe_sum with guard_nonfinite, or Qwen4's
+ * qwen4exp_moe_sum_shared_kernel): the routed prefill schedule then omits
+ * its standalone sanitize pass. */
 int ds4_gpu_routed_matmul_guarded_tensor(
         ds4_gpu_tensor       *out,
         const ds4_gpu_tensor *x,

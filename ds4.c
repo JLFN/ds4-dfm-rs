@@ -26860,15 +26860,25 @@ static bool qwen4exp_moe_down_main(
         ws->tail_fused = true;
         return true;
     }
-    if (!qwen4exp_moe_pack_main(ws, layer, n_tokens)) { return false; }
+    /* No tail tensor and expert_ff == main_dim (Qwen4: 512 == 512) makes the
+     * pack a same-width copy of routed_mid, so read it in place. */
+    const bool pack_identity = !layer->ffn_down_exps_tail &&
+                               expert_ff == main_dim;
+    if (!pack_identity && !qwen4exp_moe_pack_main(ws, layer, n_tokens)) {
+        return false;
+    }
+    ds4_gpu_tensor *const down_in =
+        pack_identity ? ws->routed_mid : ws->routed_gate;
     return slot_weights
         ? ds4_gpu_qwen4_moe_down_slots_tensor(
-              ws->routed_down, ws->routed_gate, ws->cache->slot_ids,
+              ws->routed_down, down_in, ws->cache->slot_ids,
               ws->cache->down, 0u, ws->cache->slots,
               layer->ffn_down_exps->type, main_dim, hidden,
               (uint32_t)assignments, n_tokens) != 0
-        : ds4_gpu_routed_matmul_bounded_tensor(
-              ws->routed_down, ws->routed_gate, ws->selected,
+        /* qwen4exp_moe_sum_shared_kernel drops non-finite values at read,
+         * so the standalone sanitize pass would only add DRAM traffic. */
+        : ds4_gpu_routed_matmul_guarded_tensor(
+              ws->routed_down, down_in, ws->selected,
               model->map, model->size,
               layer->ffn_down_exps->abs_offset,
               layer->ffn_down_exps->bytes,

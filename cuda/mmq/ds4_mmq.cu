@@ -3844,9 +3844,11 @@ extern "C" int ds4_mmq_q2_K_moe_soa(
 extern "C" int ds4_mmq_q4_K_moe(
         const void * W, const float * X, const int32_t * ids, float * out,
         int M, int K, int n_tokens, int n_experts, int n_expert_used,
-        cudaStream_t stream) {
+        bool sanitize_out, cudaStream_t stream) {
     return ds4_mmq_moe_impl<GGML_TYPE_Q4_K>("ds4_mmq_q4_K_moe", W, X, ids, out, M, K,
-                                            n_tokens, n_experts, n_expert_used, stream);
+                                            n_tokens, n_experts, n_expert_used, stream,
+                                            /*x_soa=*/NULL, /*soa_blocks=*/0,
+                                            sanitize_out);
 }
 
 extern "C" int ds4_mmq_q5_K_moe(
@@ -4047,7 +4049,7 @@ extern "C" int ds4_mmq_q8_0_dense_tail(
 extern "C" int ds4_mmq_q4_K_moe_bounded(
         const void * W, const float * X, const int32_t * ids, float * out,
         int M, int K, int n_tokens, int n_experts, int n_expert_used,
-        int max_rows_per_expert, cudaStream_t stream) {
+        int max_rows_per_expert, bool sanitize_out, cudaStream_t stream) {
     if (max_rows_per_expert <= 0) {
         fprintf(stderr, "ds4_mmq_q4_K_moe_bounded: invalid bound %d\n",
                 max_rows_per_expert);
@@ -4056,7 +4058,7 @@ extern "C" int ds4_mmq_q4_K_moe_bounded(
     return ds4_mmq_moe_impl<GGML_TYPE_Q4_K>(
         "ds4_mmq_q4_K_moe_bounded", W, X, ids, out, M, K,
         n_tokens, n_experts, n_expert_used, stream,
-        /*x_soa=*/NULL, /*soa_blocks=*/0, /*sanitize_out=*/true,
+        /*x_soa=*/NULL, /*soa_blocks=*/0, /*sanitize_out=*/sanitize_out,
         /*ncols_max_hint=*/max_rows_per_expert);
 }
 
