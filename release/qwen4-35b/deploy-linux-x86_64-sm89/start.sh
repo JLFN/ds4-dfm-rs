@@ -63,6 +63,13 @@ KNOBS=(
     DS4_QWEN_PREFILL_CHUNK="$PREFILL"
 )
 
+# The default sidecar sits at <artifact>/ple and the format-1 manifest
+# publishes paths relative to <artifact>; the engine probes that itself.
+# A sibling FP8 directory is self-contained, so point the engine at it.
+if [ "$PLE_DIR" != "$ART/ple" ]; then
+    KNOBS+=(DS4_QWEN_PLE_DIR="$PLE_DIR")
+fi
+
 # The pool ceiling is the session graph's, not the quote's: at 128K a 4096 MiB
 # pool passes --check-config and then the first request needs 3.11 GiB plus
 # 256 MiB headroom against the 3.15 GiB left. Measured on the reference card
@@ -135,7 +142,7 @@ check() {
     say "cuda libs: ok ($(ldd "$BIN" | awk '/libcudart/ {print $1}' | head -1))"
     [ -f "$MODEL" ] || die "missing backbone: $MODEL"
     [ -f "$PLE_DIR/ple-manifest.json" ] || die "missing PLE manifest: $PLE_DIR/ple-manifest.json"
-    local n; n="$(find "$PLE_DIR" -maxdepth 1 -name 'ple-bf16-*-of-0000*.bin' | wc -l)"
+    local n; n="$(find "$PLE_DIR" -maxdepth 1 -name 'ple-*-of-00004.bin' | wc -l)"
     [ "$n" -eq 4 ] || die "expected 4 PLE shards, found $n in $PLE_DIR"
     say "release:  $ART (backbone $(du -h "$MODEL" | cut -f1), PLE $(du -ch "$PLE_DIR"/ple-bf16-*.bin | tail -1 | cut -f1) on disk)"
     say "shape:    ctx $CTX, $KV K/V, chunk $PREFILL, PLE cache ${PLE_CACHE_MIB} MiB, pool $(pool) MiB"
