@@ -34635,10 +34635,8 @@ static int routed_matmul_tensor_impl(
      * batches into several launches, so decode-width top-10 routing
      * (ten single-row experts) stays on the warp-per-row tier instead
      * of ten mostly empty 128-wide MMQ tiles.  The bound covers the
-     * two-row MTP verify pass (2 x top-10) and Qwen4's three-row
-     * top-8 verify (24 assignments); llama.cpp keeps Q4_K on MMVQ up
-     * to MMVQ_MAX_BATCH_SIZE columns for the same reason
-     * (mmvq.cu:191-201). */
+     * two-row MTP verify pass (2 x top-10) so its rows keep the exact
+     * per-assignment arithmetic of one-row decode. */
     const char *bound_global = getenv("DS4_MMQ_EXPERT_BOUND");
     const char *bound_type = weight_type == 11u
         ? getenv("DS4_MMQ_Q3_BOUND")
