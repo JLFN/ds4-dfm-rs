@@ -29,6 +29,14 @@
 #define DS4_PLE_FP8_SCALE_BITS 0x3951u
 #define DS4_PLE_ROWS_PER_PART UINT64_C(2500012)
 #define DS4_PLE_PARTS_PER_FILE 32u
+/* Qwen4-35B-A3B: 128 BF16 values per row, 128 parts of 1,250,028 rows.
+ * Its hash controls come from the checkpoint's I64 tensors, so its
+ * manifest carries no implementation sha256; the controls below pin it. */
+#define DS4_PLE_ROW_DIM_35B 128u
+#define DS4_PLE_ROWS_PER_PART_35B UINT64_C(1250028)
+#define DS4_PLE_USABLE_ROWS_35B UINT64_C(160003086)
+#define DS4_PLE_PADDED_ROWS_35B UINT64_C(160003584)
+#define DS4_PLE_FILE_BYTES_35B UINT64_C(40961048576)
 
 typedef struct {
     uint32_t logical_part;
@@ -84,6 +92,9 @@ struct ds4_ple_store {
     char scale_path[DS4_PLE_PATH_CAP];
     uint16_t scale_bits;
     uint16_t decode_table[DS4_PLE_FP8_CODES];
+    /* The published 3.8 manifests carry the implementation sha256; the
+     * 35B one pins checkpoint controls instead. */
+    bool hash_sha_seen;
 
     void *cache_memory;
     ds4_ple_cache_slot *slots;
@@ -595,7 +606,8 @@ static bool manifest_parse_physical_files(ds4_ple_json *json, ds4_ple_store *sto
     return json_take(json, ']');
 }
 
-static bool manifest_parse_hash_reference(ds4_ple_json *json) {
+static bool manifest_parse_hash_reference(ds4_ple_json *json,
+                                          ds4_ple_store *store) {
     static const char *expected =
         "77fec77d87f2a0eb23b95fa04276fb5779698a7c7f523cf5061e49c118bcc459";
     bool saw_sha = false;
@@ -627,8 +639,10 @@ static bool manifest_parse_hash_reference(ds4_ple_json *json) {
         }
         if (!json_take(json, ',')) return false;
     }
-    if (!saw_sha) json_fail(json, "PLE manifest hash reference is missing its source SHA-256");
-    return saw_sha;
+    /* The sha is required only by the 160-row artifacts; validation knows
+     * the row width once every key has been read. */
+    store->hash_sha_seen = saw_sha;
+    return true;
 }
 
 enum {
@@ -914,7 +928,7 @@ static bool manifest_parse(ds4_ple_store *store, const char *data, size_t size,
             ok = manifest_parse_physical_files(&json, store);
         } else if (json_key_eq(key, key_len, "hash_reference")) {
             bit = TOP_HASH_REFERENCE;
-            ok = manifest_parse_hash_reference(&json);
+            ok = manifest_parse_hash_reference(&json, store);
         } else if (json_key_eq(key, key_len, "quantization")) {
             bit = TOP_QUANTIZATION;
             ok = parse_fp8_quant(&json, store);
@@ -943,9 +957,15 @@ static bool manifest_parse(ds4_ple_store *store, const char *data, size_t size,
         : (row_dim <= UINT32_MAX / 2u ? row_dim * 2u : 0u);
     const bool variant_ok = fp8
         ? strcmp(variant, "PLE-FP8") == 0 && strcmp(dtype, "FP8_E4M3FN") == 0
-        : (strcmp(variant, "MQ-Q5-SSD-PLE-BF16") == 0 ||
-           strcmp(variant, "MQ-Q6-SSD-PLE-BF16") == 0) &&
-              strcmp(dtype, "BF16") == 0;
+        : strcmp(dtype, "BF16") == 0 &&
+              ((row_dim == DS4_PLE_ROW_DIM &&
+                (strcmp(variant, "MQ-Q5-SSD-PLE-BF16") == 0 ||
+                 strcmp(variant, "MQ-Q6-SSD-PLE-BF16") == 0)) ||
+               (row_dim == DS4_PLE_ROW_DIM_35B &&
+                strcmp(variant, "MQ-Q4K-SSD-PLE-BF16") == 0));
+    if (!fp8 && row_dim != DS4_PLE_ROW_DIM_35B && !store->hash_sha_seen)
+        return ple_error(error, error_size,
+                         "PLE manifest hash reference is missing its source SHA-256");
     if (row_dim == 0u || store->layout.row_stride_bytes != row_bytes ||
         !variant_ok) {
         return ple_error(error, error_size, "PLE version, variant, dtype and stride disagree");
@@ -1034,6 +1054,14 @@ static bool manifest_validate_layout(ds4_ple_store *store,
             store->layout.total_file_bytes != (fp8 ? UINT64_C(51200393216) : UINT64_C(102400786432)))
             return ple_error(error, error_size,
                              "PLE manifest aggregate sizes do not match the storage reference");
+    } else if (store->layout.embedding_row_dimension == DS4_PLE_ROW_DIM_35B) {
+        /* Qwen4-35B-A3B: four BF16 files of 10,240,262,144 bytes. */
+        if (store->layout.usable_vocabulary_rows != DS4_PLE_USABLE_ROWS_35B ||
+            store->layout.padded_vocabulary_rows != DS4_PLE_PADDED_ROWS_35B ||
+            store->layout.total_payload_bytes != DS4_PLE_PADDED_ROWS_35B * stride ||
+            store->layout.total_file_bytes != DS4_PLE_FILE_BYTES_35B)
+            return ple_error(error, error_size,
+                             "PLE 35B manifest aggregate sizes do not match the checkpoint");
     } else {
         /* Other artifacts carry their own row count, but the aggregate
          * relations still have to hold. Phase 3 pins the 35B totals. */
@@ -1143,6 +1171,40 @@ static bool manifest_validate_layout(ds4_ple_store *store,
             if (store->physical[i].file_bytes != DS4_PLE_PARTS_PER_FILE * aligned ||
                 store->physical[i].payload_bytes != DS4_PLE_PARTS_PER_FILE * payload) {
                 return ple_error(error, error_size, "PLE FP8 file %u differs from the official layout", i);
+            }
+        }
+    } else if (store->layout.embedding_row_dimension == DS4_PLE_ROW_DIM_35B) {
+        /* The 35B controls come from the checkpoint's I64 tensors and are
+         * the pin that replaces the missing implementation sha256. */
+        static const uint64_t multipliers[DS4_PLE_NGRAM_SIZE] = {
+            UINT64_C(23703573157769), UINT64_C(20109073645365), UINT64_C(8052911324071),
+        };
+        static const uint64_t vocabs[DS4_PLE_N_HEADS] = {
+            10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189,
+            10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339,
+        };
+        if (memcmp(store->hash_config.layer_multipliers, multipliers, sizeof(multipliers)) != 0 ||
+            memcmp(store->hash_config.head_vocab_sizes, vocabs, sizeof(vocabs)) != 0) {
+            return ple_error(error, error_size,
+                             "PLE 35B hash controls differ from the checkpoint");
+        }
+        const uint64_t payload = DS4_PLE_ROWS_PER_PART_35B * stride;
+        const uint64_t aligned = (payload + DS4_PLE_PAGE_BYTES - 1u) &
+                                 ~(uint64_t)(DS4_PLE_PAGE_BYTES - 1u);
+        for (uint32_t i = 0; i < DS4_PLE_N_LOGICAL_PARTS; i++) {
+            const ds4_ple_logical_part *part = &store->logical[i];
+            if (part->rows != DS4_PLE_ROWS_PER_PART_35B ||
+                part->physical_file_index != i / DS4_PLE_PARTS_PER_FILE ||
+                part->file_offset != (i % DS4_PLE_PARTS_PER_FILE) * aligned) {
+                return ple_error(error, error_size,
+                                 "PLE 35B part %u differs from the checkpoint layout", i);
+            }
+        }
+        for (uint32_t i = 0; i < DS4_PLE_N_PHYSICAL_FILES; i++) {
+            if (store->physical[i].file_bytes != DS4_PLE_PARTS_PER_FILE * aligned ||
+                store->physical[i].payload_bytes != DS4_PLE_PARTS_PER_FILE * payload) {
+                return ple_error(error, error_size,
+                                 "PLE 35B file %u differs from the checkpoint layout", i);
             }
         }
     }
