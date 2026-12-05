@@ -11147,6 +11147,69 @@ __global__ static void qwen4exp_qsa_attention_scores_gqa12_kernel(
     }
 }
 
+__global__ static void qwen4exp_qsa_attention_scores_gqa8_kernel(
+        float *scores, const float *query, const void *k_cache,
+        const int32_t *selected, const uint32_t *counts,
+        uint32_t rows, uint32_t selected_cap, uint32_t cache_cap,
+        uint32_t kv_q8) {
+    /* 16 query heads over 2 KV heads: one warp per query head, eight scores
+     * per block instead of one. The generic kernel launches
+     * selected_cap x 16 x rows blocks, each using 256 threads for a single
+     * dot; this was 40% of a 2.8K prefill (nsys, 4070). */
+    const uint32_t slot = blockIdx.x;
+    const uint32_t kv_head = blockIdx.y;
+    const uint32_t row = blockIdx.z;
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    if (row >= rows || kv_head >= 2u || slot >= selected_cap || warp >= 8u) {
+        return;
+    }
+    const uint32_t head = kv_head * 8u + warp;
+    const uint64_t at =
+        ((uint64_t)row * 16u + head) * selected_cap + slot;
+    if (slot >= counts[row]) {
+        if (lane == 0u) scores[at] = -INFINITY;
+        return;
+    }
+    const int32_t token = selected[(uint64_t)row * selected_cap + slot];
+    if (token < 0 || (uint32_t)token >= cache_cap) {
+        if (lane == 0u) scores[at] = -INFINITY;
+        return;
+    }
+    const float *q = query + ((uint64_t)row * 16u + head) * 256u;
+    float sum = 0.0f;
+    if (kv_q8) {
+        const cuda_block_q8_0 *k = (const cuda_block_q8_0 *)k_cache;
+        const uint32_t col_base = kv_head * 256u;
+#pragma unroll
+        for (uint32_t i = 0; i < 8u; i++) {
+            const uint32_t d = lane + 32u * i;
+            sum += q[d] * qwen4exp_q8_cache_value(
+                              k, 16u, (uint32_t)token, col_base + d);
+        }
+    } else {
+        const float *key = (const float *)k_cache +
+            (uint64_t)(uint32_t)token * 512u + (uint64_t)kv_head * 256u;
+#pragma unroll
+        for (uint32_t i = 0; i < 8u; i++) {
+            const uint32_t d = lane + 32u * i;
+            sum += q[d] * key[d];
+        }
+    }
+#pragma unroll
+    for (uint32_t stride = 16u; stride > 0u; stride >>= 1u) {
+        sum += __shfl_down_sync(0xffffffffu, sum, stride);
+    }
+    if (lane == 0u) {
+        scores[at] = sum * 0.0625f;
+    }
+}
+
+static int qwen4exp_qsa_gqa8_enabled(void) {
+    const char *v = getenv("DS4_QWEN4_QSA_GQA8");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
 __global__ static void qwen4exp_qsa_attention_reduce_kernel(
         float *out, float *scores, const float *gate, const void *v_cache,
         const int32_t *selected, const uint32_t *counts,
@@ -29326,7 +29389,16 @@ extern "C" int ds4_gpu_qwen4exp_qsa_attention_tensor(
         return cuda_ok(cudaGetLastError(),
                        "Qwen4Exp QSA fused attention launch");
     }
-    if (heads == 24u && kv_heads == 2u && head_dim == 256u) {
+    if (heads == 16u && kv_heads == 2u && head_dim == 256u &&
+        qwen4exp_qsa_gqa8_enabled()) {
+        dim3 score_grid(selected_cap, kv_heads, rows);
+        qwen4exp_qsa_attention_scores_gqa8_kernel<<<
+            score_grid, 256u, 0, ds4_current_stream()>>>(
+            (float *)score_scratch->ptr, (const float *)query->ptr,
+            k_cache->ptr, (const int32_t *)selected->ptr,
+            (const uint32_t *)counts->ptr, rows, selected_cap, cache_cap,
+            kv_q8);
+    } else if (heads == 24u && kv_heads == 2u && head_dim == 256u) {
         dim3 score_grid(selected_cap, kv_heads, rows);
         qwen4exp_qsa_attention_scores_gqa12_kernel<<<
             score_grid, 64u, 0, ds4_current_stream()>>>(

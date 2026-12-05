@@ -409,6 +409,18 @@ throughput gain is unmeasured. Gate: top-1/KL against F32 on 8K and 128K
 within the noise floor; needle at 128K; admission table per format.
 Rollback: `DS4_QWEN4_KV=q8_0` or `f32`.
 
+5e.4a (landed): the first profile of the 4096-row prefill put the
+generic QSA score kernel at 40.3% (2.56 s), the MoE worklist at 37.6%
+(2.39 s) and the pair matmul at 7.7%. The generic kernel spent one
+256-thread block per score, about 97M blocks on a 2.8K prompt; the 24-head
+gqa12 fast path never applied to Qwen4's 16-head/2-KV shape. A gqa8
+kernel (one warp per query head, eight scores per block, q8_0 and F32)
+lifted 2.8K prefill from 695 to 1,189 tok/s and the 128K serving shape
+from 416.5 to 555.6 tok/s, decode unchanged. Evidence:
+qwen4-35b-phase5e-qsa-gqa8.md. The MoE worklist is now the top block, so
+5e.2's slot-hit reads are the next prefill lever; true tensor-core
+m16n8k16 QSA remains open for the score-and-reduce pair.
+
 ### 5e.5 Pinned/queued upload, overlap and fast greedy readback
 
 Blueprint step 4 (upload half): the decode makes 40 blocking 32-byte D2H
