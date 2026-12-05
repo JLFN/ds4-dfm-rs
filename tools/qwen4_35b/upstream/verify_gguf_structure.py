@@ -52,6 +52,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--allow-template", action="store_true")
     parser.add_argument("--source-map", type=Path)
     parser.add_argument("--variant")
+    # ds4 deviation: the 3.8 artifact is qwen-community-1.0, the 35B
+    # artifact is Apache-2.0. Without the flag the original tuple stands.
+    parser.add_argument(
+        "--license",
+        nargs=3,
+        metavar=("SPDX", "NAME", "LINK"),
+        default=("other", "qwen-community-1.0",
+                 "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/"
+                 "f5d08274bafd880402bd16f5e3e6c514136ec06c/LICENSE"),
+    )
     parser.add_argument("--out", type=Path)
     return parser.parse_args()
 
@@ -179,7 +189,8 @@ def parse_file(path: Path, allow_template: bool) -> dict[str, Any]:
     }
 
 
-def audit(paths: list[Path], allow_template: bool, source_map_path: Path | None, variant: str | None) -> dict[str, Any]:
+def audit(paths: list[Path], allow_template: bool, source_map_path: Path | None, variant: str | None,
+          expected_license: tuple[str, str, str]) -> dict[str, Any]:
     parsed = [parse_file(path, allow_template) for path in paths]
     errors: list[str] = []
     all_tensors: dict[str, TensorInfo] = {}
@@ -199,14 +210,7 @@ def audit(paths: list[Path], allow_template: bool, source_map_path: Path | None,
         for item in parsed
         if item["metadata"].get("general.license") is not None
     }
-    expected_license = {
-        (
-            "other",
-            "qwen-community-1.0",
-            "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/"
-            "f5d08274bafd880402bd16f5e3e6c514136ec06c/LICENSE",
-        )
-    }
+    expected_license = {tuple(expected_license)}
     if licenses != expected_license:
         errors.append(f"license mismatch: {licenses} != {expected_license}")
     split_counts = {item["metadata"].get("split.count", 1) for item in parsed}
@@ -283,7 +287,8 @@ def audit(paths: list[Path], allow_template: bool, source_map_path: Path | None,
 
 def main() -> int:
     args = parse_args()
-    result = audit(args.paths, args.allow_template, args.source_map, args.variant)
+    result = audit(args.paths, args.allow_template, args.source_map, args.variant,
+                   tuple(args.license))
     text = json.dumps(result, indent=2, sort_keys=True) + "\n"
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)

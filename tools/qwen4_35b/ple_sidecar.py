@@ -167,6 +167,7 @@ def extract(model_dir: Path, doc: dict) -> None:
     except ImportError as error:
         raise SystemExit("extract needs safetensors (pip install safetensors)") from error
     import numpy as np
+    import torch
 
     root = model_dir
     output = Path(doc["_out"])
@@ -176,7 +177,8 @@ def extract(model_dir: Path, doc: dict) -> None:
         path = output / Path(file["path"]).name
         if path.exists() and path.stat().st_size != file["file_bytes"]:
             raise SystemExit(f"{path}: wrong size")
-        with path.open("wb") as handle:
+        # Readable so the digest can be taken from the same handle.
+        with path.open("w+b") as handle:
             for part in doc["logical_parts"]:
                 if part["physical_file_index"] != i:
                     continue
@@ -184,10 +186,11 @@ def extract(model_dir: Path, doc: dict) -> None:
                 if shard not in handles:
                     handles[shard] = safe_open(str(root / shard), framework="pt", device="cpu")
                 tensor = handles[shard].get_tensor(part["source_name"])
-                array = tensor.contiguous().view(ROWS_PER_PART, ROW_DIM).numpy()
-                if array.dtype != np.uint16:
+                array = tensor.contiguous().view(ROWS_PER_PART, ROW_DIM)
+                if array.dtype != torch.bfloat16:
                     raise SystemExit(f"{part['source_name']}: expected BF16")
-                payload = array.tobytes(order="C")
+                # numpy has no bfloat16; reinterpret the 16-bit elements.
+                payload = array.view(torch.int16).numpy().view(np.uint16).tobytes(order="C")
                 if len(payload) != part["payload_bytes"]:
                     raise SystemExit(f"{part['source_name']}: payload size mismatch")
                 handle.write(payload)

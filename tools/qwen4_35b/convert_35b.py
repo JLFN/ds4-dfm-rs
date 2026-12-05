@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -238,6 +239,11 @@ def materialize_source(row, store):
 
 def main() -> int:
     global PLE_PLAN
+    # The vendored converter expects the fork's ds4/gguf-tools layout;
+    # this repository builds the same library at <root>/gguf-tools.
+    os.environ.setdefault(
+        "DS4_QUANTS_LIBRARY", str(ROOT.parents[1] / "gguf-tools" / "libds4quants.so")
+    )
     argv = sys.argv
     if "--ple-plan" in argv:
         index = argv.index("--ple-plan")
