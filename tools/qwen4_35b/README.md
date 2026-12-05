@@ -43,9 +43,10 @@ embedded nextn block (block 40), full attention every 4th block, linear
 key/value heads 16/32 at 128, hc 4, hc low rank 256, vocabulary 248,320,
 context 1,048,576, rope base 1e7, partial rotary 0.25 with sections
 [11,11,10]. Vision: depth 27, hidden 1152, FF 4304, 16 heads, patch 16,
-merge 2, 2304 positions. The text GGUF carries 911 tensors and no `vblk.*`:
-the vision tower ships as a separate mmproj, so the main source map excludes
-`model.visual.*`.
+merge 2, 2304 positions. The text GGUF carries 911 tensors and no `vblk.*`.
+The tower is not a separate repository file: its 333 `model.visual.*`
+tensors sit in the same 33 shards and the main source map excludes them; the
+vision sidecar is converted from them separately.
 
 ## PLE sidecar
 

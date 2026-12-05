@@ -2,17 +2,23 @@
 """Materialise the 143 merged Qwen4-35B tensors into staged.safetensors.
 
 The vendored converter reads one source tensor per row. The 35B GGUF merges
-four kinds of pairs on the torch out axis:
+four kinds of pairs:
 
 - blk.N.hc_{attn,ffn}_down_inject  = input_mix_weight_down + block_inject
 - blk.N.attn_qkv_gate              = in_proj_qkv + in_proj_z
 - blk.N.ssm_beta_alpha             = in_proj_b + in_proj_a
 - blk.40.nextn.eh_proj             = fc_embedding + fc_hidden
 
+The first three concatenate on the torch out axis (0).  eh_proj feeds one
+matmul from the concatenated [embedding; hidden] input, so it concatenates
+on the input axis (1): fc_embedding [2048, 2048] + fc_hidden [2048, 2048]
+gives [2048, 4096], which gguf-py writes as ne [4096, 2048], the upstream
+qwen4exp eh_proj width.  The axis comes from each merge row's `staging`.
+
 This script loads each component from the pinned checkpoint, applies its
-slice, concatenates along axis 0 and writes one staged safetensors. It also
-writes a staging model directory whose index adds the staged names, so the
-unmodified converter sees them as ordinary checkpoint tensors.
+slice, concatenates along the row's axis and writes one staged safetensors.
+It also writes a staging model directory whose index adds the staged names,
+so the unmodified converter sees them as ordinary checkpoint tensors.
 
 The reshape (1-D norm to [hc, n_embd]) and slice rows are not staged;
 convert_35b.py materialises those directly.

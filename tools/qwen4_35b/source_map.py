@@ -12,8 +12,11 @@ order when writing. Three cases need the 35B parameterization layer:
 - merge: the checkpoint has two tensors where the GGUF has one
   (qkv_gate = in_proj_qkv + in_proj_z, ssm_beta_alpha = in_proj_b + in_proj_a,
   hc down_inject = mix_down + block_inject, nextn eh_proj = fc_embedding +
-  fc_hidden). The converter supports one source per row, so these rows point
-  at staged tensors and carry a `staging` entry.
+  fc_hidden).  The first three merge on the torch out axis (0); eh_proj
+  merges on the input axis (1) because one matmul reads the concatenated
+  [embedding; hidden] vector.  The converter supports one source per row, so
+  these rows point at staged tensors and carry a `staging` entry whose axis
+  the staging script honours.
 - reshape: a 1-D [n_embd*hc] norm is written as [hc, n_embd] so GGML ne is
   [n_embd, hc], the canonical form for the reference's ALLOW_RESHAPE tensors.
 - slice: gate_up_proj is split into gate/up and index_qk_proj into q/k.
@@ -109,7 +112,7 @@ class Mapper:
         rows: list[dict] = []
 
         def emit(gguf, sources, role, family, layer=None, reshape=None,
-                 slices=None, merge=None):
+                 slices=None, merge=None, merge_axis=0):
             """sources: one name or a merge component list."""
             if merge:
                 shaped = []
@@ -121,7 +124,7 @@ class Mapper:
                         shape[axis] = comp["slice"]["stop"] - comp["slice"]["start"]
                     shaped.append((meta, shape, comp))
                 target = list(shaped[0][1])
-                target[0] = sum(s[1][0] for s in shaped)
+                target[merge_axis] = sum(s[1][merge_axis] for s in shaped)
                 dtype = shaped[0][0]["dtype"]
                 staged = f"qwen4_staged.{gguf}"
                 rows.append({
@@ -144,7 +147,7 @@ class Mapper:
                             }
                             for m, _, c in shaped
                         ],
-                        "axis": 0,
+                        "axis": merge_axis,
                         "source_dtypes": [m["dtype"] for m, _, c in shaped],
                     },
                 })
@@ -303,14 +306,14 @@ class Mapper:
                 emit(f"{block}.ple_norm_conv.weight", ple + "norm_conv.weight",
                      "norm", "ple", il, reshape="hc_norm")
                 emit(f"{block}.ple_conv1d.weight", ple + "conv1d.weight",
-                     "conv", "ple", il, reshape="squeeze_mid")
+                     "conv", "ple", il)
             if il == self.n_layer:
                 emit(f"{block}.nextn.eh_proj.weight", None,
                      "matrix", "nextn", il,
                      merge=[
                          {"name": "mtp.fc_embedding.weight"},
                          {"name": "mtp.fc_hidden.weight"},
-                     ])
+                     ], merge_axis=1)
                 emit(f"{block}.nextn.enorm.weight", "mtp.pre_fc_norm_embedding.weight",
                      "norm", "nextn", il)
                 emit(f"{block}.nextn.hnorm.weight", "mtp.pre_fc_norm_hidden.weight",
