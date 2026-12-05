@@ -1,15 +1,27 @@
 # Qwen4-35B-A3B artifact tooling
 
-Status 2026-12-04: Phase 3 in progress. The official checkpoint is
-downloading under `/data/qwen4-35B-src/checkpoint`
-(113,664,855,284 bytes, revision `849378c8db0d4537b7c6731738147378729d8920`).
-The converter, extractor and verifier are vendored byte-identical in
-`upstream/`. `source_map.py` builds and validates the 911-name map from
-the checkpoint's safetensors headers without the weights; `ple_sidecar.py`
-plans the sidecar and reads its hash controls; `convert_35b.py` supplies the
-35B metadata and tokenizer writers and a `--template-only` run produced a
-911-tensor skeleton that passes `./ds4 --validate`. The merge staging and
-the payload conversion are not done yet.
+Status 2026-12-05: Phase 3 complete. The checkpoint is downloaded
+(113,664,855,284 bytes, revision
+`849378c8db0d4537b7c6731738147378729d8920`), the 143 merges are
+staged, the BF16 PLE sidecar is extracted and checked against the
+checkpoint, and the main GGUF is converted and verified:
+
+- `Qwen4-35B-A3B-MQ-Q4K.gguf`, 22,041,303,904 bytes,
+  sha256 `b2410e2093a1a7160f00924462c5a04f6f5906b04dfc3781bd1ef3aacf1019df`
+- 911 tensors: 123 Q4_K (18,572,378,112 bytes), 284 Q8_0
+  (2,656,600,064), 305 F32 (89,267,712), 199 BF16 (712,048,640)
+- `./ds4 --identify`: family=25 variant=29, n_tensors=911, 79 KV
+- `./ds4 --validate`: ok; `--bind-names` 911/911; `--layout` 911 specs
+- `verify_gguf_structure.py`: ok, every tensor byte count equals the map
+- PLE: 4 x 10,240,262,144-byte BF16 files; sampled rows across every
+  part and file boundary match the checkpoint safetensors byte for byte
+  through both `ds4_ple_store_open` and `ds4_ple_store_open_host`
+
+The converter, extractor and verifier are vendored in `upstream/`;
+`source_map.py` builds and validates the 911-name map from the
+checkpoint's safetensors headers. The HF recipe snapshot lives in
+`/data/qwen4-35B-art/hf/Qwen4-35B-A3B-Mixed-Quant-SSD-PLE-GGUF`
+(outside the repo) and is reproducible from this directory.
 
 ## Pins
 
@@ -124,11 +136,13 @@ and the real headers):
   beta+alpha pairs across the 30 linear blocks, 1 nextn eh_proj
 - 2 slices per full block (`gate_up_proj`, `index_qk_proj`)
 
-`ple_sidecar.py` (plan only):
+`ple_sidecar.py` (plan and extraction):
 
 - 128 parts, 4 files, 1,250,028 rows per part, 128 values per row
 - usable 160,003,086, padded 160,003,584, padding 498
 - payload 40,960,917,504, file bytes 40,961,048,576
+- four files of 10,240,262,144 bytes, each with its sha256 in the
+  manifest and `checksum_status: verified`
 
 `convert_35b.py --template-only` (metadata skeleton):
 
@@ -160,14 +174,19 @@ and the real headers):
 - `shared_expert_gate` [1, 2048] squeezes to [2048], the reference's
   `{n_embd}`.
 
-## Still open
+## Deviations from the vendored files
 
-1. Merge staging: `stage_merges.py` must read the 143 staged rows from the
-   checkpoint and write `staged.safetensors` plus an index that adds those
-   names, so the unmodified converter can read them as ordinary tensors.
-2. The full conversion still needs the checkpoint; `--template-only` only
-   writes the metadata and tensor directory.
-3. `ple_sidecar.py --extract` writes the four BF16 files and their sha256.
+- `upstream/verify_gguf_structure.py` gains `--license SPDX NAME LINK`
+  (default: the 3.8 tuple). The 35B artifact is Apache-2.0, so the
+  hardcoded 3.8 license made the audit fail on the license line alone.
+  With the flag unset the check is unchanged.
+- `ple_sidecar.py` reinterprets BF16 tensors as int16 for numpy (numpy
+  has no bfloat16) and opens the output as `w+b` so the digest can be
+  taken from the same handle. Both were dead code until the first real
+  extraction.
+- `convert_35b.py` points `DS4_QUANTS_LIBRARY` at this repository's
+  `gguf-tools/libds4quants.so`, the vendored converter's default path
+  belongs to the fork layout.
 
 ## Commands
 
@@ -178,21 +197,35 @@ python3 source_map.py --meta-dir /data/qwen4-35B-src/meta \
   --fixture ../../tests/fixtures/qwen4-35b/tensor-names.txt \
   --out /data/qwen4-35B-art/manifests/main-gguf-source-map.json
 
-python3 ple_sidecar.py --model-dir /data/qwen4-35B-src/meta \
+python3 ple_sidecar.py --model-dir /data/qwen4-35B-src/checkpoint \
   --headers /data/qwen4-35B-src/meta/safetensors-headers.json \
-  --out /data/qwen4-35B-art/ple
+  --out /data/qwen4-35B-art/ple --extract
 
-# after the checkpoint and the staging/metadata layer exist
-python3 ple_sidecar.py ... --extract
+python3 stage_merges.py --checkpoint /data/qwen4-35B-src/checkpoint \
+  --meta /data/qwen4-35B-src/meta \
+  --source-map /data/qwen4-35B-art/manifests/main-gguf-source-map.json \
+  --out /data/qwen4-35B-art/staged-model
+
+make -C ../../gguf-tools libds4quants.so
 PYTHONPATH=/data/llama.cpp-b12992-src/gguf-py python3 convert_35b.py \
-  --model-dir /data/qwen4-35B-art/meta-staged \
+  --model-dir /data/qwen4-35B-art/staged-model \
   --source-map /data/qwen4-35B-art/manifests/main-gguf-source-map.json \
   --variant MQ-Q4K-SSD-PLE-BF16 \
   --ple-plan /data/qwen4-35B-art/ple/ple-manifest.plan.json \
-  --out ... --artifact-manifest ...
-python3 upstream/verify_gguf_structure.py ...
+  --out /data/qwen4-35B-art/main/Qwen4-35B-A3B-MQ-Q4K.gguf \
+  --artifact-manifest /data/qwen4-35B-art/main/main-artifact-manifest.json \
+  --split-max-size-gib 30 --hash-output \
+  --sha256sums /data/qwen4-35B-art/main/SHA256SUMS.main
+
+python3 upstream/verify_gguf_structure.py \
+  /data/qwen4-35B-art/main/Qwen4-35B-A3B-MQ-Q4K.gguf \
+  --source-map /data/qwen4-35B-art/manifests/main-gguf-source-map.json \
+  --variant MQ-Q4K-SSD-PLE-BF16 \
+  --license apache-2.0 Apache-2.0 \
+  "https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/LICENSE" \
+  --out /data/qwen4-35B-art/main/verify-main-gguf.json
 ```
 
 The Python environment needs `torch`, `safetensors`, `numpy`, `gguf` and
 `transformers` (the 3.8 `requirements-q5.txt` is the starting point). Build
-`libds4quants.so` from `ds4/gguf-tools/quants.c` for K-quant payloads.
+`libds4quants.so` from `gguf-tools/quants.c` for K-quant payloads.

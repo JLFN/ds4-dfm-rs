@@ -1,11 +1,12 @@
 # Qwen4-35B-A3B (qwen4exp)
 
-Status 2026-12-04: Phase 1 shape and validator, Unit 2 family split,
-Phase 2 native PLE row width, and the Phase 3 source map, PLE plan and
-metadata skeleton are landed. A metadata-only GGUF with all 911 tensor
-entries passes `./ds4 --validate`; the payload conversion is waiting for
-the pinned checkpoint download. The model is not served yet: the C variant,
-shape install and switch registration are Phase 4.
+Status 2026-12-05: Phase 1 shape and validator, Unit 2 family split,
+Phase 2 native PLE row width, and Phase 3 are landed. The converted
+artifact `Qwen4-35B-A3B-MQ-Q4K.gguf` (22,041,303,904 bytes, 911 tensors)
+passes `--identify`, `--validate`, `--bind-names` (911/911), `--layout`
+and the structural verifier; the PLE sidecar is extracted, checksummed
+and read back against the checkpoint. The model is not served yet: the C
+variant, shape install and switch registration are Phase 4.
 
 ## Release
 
@@ -61,20 +62,22 @@ The ngram table is external. Row width 128 (2048 PLE values over 16 heads),
 alignment, 256-byte BF16 rows. 160,003,086 usable rows of 160,003,584
 padded (498 padding rows); payload 40,960,917,504 bytes, padded file bytes
 40,961,048,576. The 3.8 sidecar stays at 160/320 and keeps its exact
-aggregate checks. The native 128-row gather is `ds4_qwen4_ple.h` and
-`cuda/qwen4_ple.{h,cu}`; it is not wired into `ds4.c` until Phase 4.
+aggregate checks. `crates/ds4-core/src/ple.rs` selects the release by
+row width and pins the 35B totals and checkpoint hash controls; the C
+manifest parser accepts the same release. The native 128-row gather is
+`ds4_qwen4_ple.h` and `cuda/qwen4_ple.{h,cu}`; it is not wired into
+`ds4.c` until Phase 4.
 
 ## Rows still open
 
-1. Phase 3: source map, PLE extraction, GGUF conversion and structural
-   verification; the merge cases and the 1-D shared gate are listed in
-   `tools/qwen4_35b/README.md`.
-2. Phase 4: `DS4_VARIANT_QWEN4_35B`, shape install, switch registration,
+1. Phase 4: `DS4_VARIANT_QWEN4_35B`, shape install, switch registration,
    tokenizer pre/normalizer (`tokenizer.ggml.pre` must become `qwen4exp`
-   for the declared NFC input), template and vision.
-3. Phase 5: the 12 GiB bounded expert cache and its admission quote.
-4. Serving is unqualified; the per-bank graph quote still uses the 3.8
+   for the declared NFC input; the converter currently writes `qwen4`),
+   template and vision.
+2. Phase 5: the 12 GiB bounded expert cache and its admission quote.
+3. Serving is unqualified; the per-bank graph quote still uses the 3.8
    constants.
 
 Evidence: [Phase 0/1](../evidence/campaigns/2026-12/qwen4-35b-phase1.md),
-[Phase 2](../evidence/campaigns/2026-12/qwen4-35b-phase2-ple.md).
+[Phase 2](../evidence/campaigns/2026-12/qwen4-35b-phase2-ple.md),
+[Phase 3](../evidence/campaigns/2026-12/qwen4-35b-phase3-artifact.md).
