@@ -11210,6 +11210,17 @@ static int qwen4exp_qsa_gqa8_enabled(void) {
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
+#include "cuda/qwen4_qsa_mma.cuh"
+
+static int qwen4exp_qsa_mma_enabled(void) {
+    /* Opt-in until the answer-level gate passes: the score tile rounds the
+     * operands to f16, which moves the scores by at most 3.4e-3 on the 8K
+     * shape (ds4: QSA MMA diff rows=256 cap=2051). DS4_QWEN4_QSA_MMA=0 or
+     * unset keeps the scalar gqa8 kernel. */
+    const char *v = getenv("DS4_QWEN4_QSA_MMA");
+    return v && v[0] == '1' && v[1] == '\0' ? 1 : 0;
+}
+
 __global__ static void qwen4exp_qsa_attention_reduce_kernel(
         float *out, float *scores, const float *gate, const void *v_cache,
         const int32_t *selected, const uint32_t *counts,
@@ -29390,7 +29401,53 @@ extern "C" int ds4_gpu_qwen4exp_qsa_attention_tensor(
                        "Qwen4Exp QSA fused attention launch");
     }
     if (heads == 16u && kv_heads == 2u && head_dim == 256u &&
-        qwen4exp_qsa_gqa8_enabled()) {
+        qwen4exp_qsa_mma_enabled()) {
+        /* One block per (row, KV head) loops the row's selection in 64-slot
+         * passes; four warps each run a 16-slot x 8-head m16n8k16 tile. */
+        dim3 score_grid(rows, kv_heads);
+        qwen4exp_qsa_scores_mma_kernel<<<
+            score_grid, Q4_QSA_MMA_WARPS * 32u, 0, ds4_current_stream()>>>(
+            (float *)score_scratch->ptr, (const float *)query->ptr,
+            k_cache->ptr, (const int32_t *)selected->ptr,
+            (const uint32_t *)counts->ptr, rows, selected_cap, cache_cap,
+            kv_q8);
+        const char *menv = getenv("DS4_QWEN4_QSA_MMA");
+        if (menv && menv[0] == '2' && menv[1] == '\0') {
+            /* Same inputs through the scalar kernel, then the largest
+             * disagreement. Diagnostic only; never a serving mode. */
+            static int shown;
+            ds4_gpu_tensor *alt = ds4_gpu_tensor_alloc(
+                score_count * sizeof(float));
+            ds4_gpu_tensor *stats = ds4_gpu_tensor_alloc(2u * sizeof(float));
+            if (alt && stats) {
+                dim3 scalar_grid(selected_cap, kv_heads, rows);
+                qwen4exp_qsa_attention_scores_gqa8_kernel<<<
+                    scalar_grid, 256u, 0, ds4_current_stream()>>>(
+                    (float *)alt->ptr, (const float *)query->ptr,
+                    k_cache->ptr, (const int32_t *)selected->ptr,
+                    (const uint32_t *)counts->ptr, rows, selected_cap,
+                    cache_cap, kv_q8);
+                qwen4exp_qsa_scores_diff_kernel<<<1, 256, 0,
+                    ds4_current_stream()>>>(
+                    (const float *)score_scratch->ptr,
+                    (const float *)alt->ptr, score_count,
+                    (float *)stats->ptr);
+                float got[2] = {0.0f, 0.0f};
+                if (ds4_gpu_tensor_read(stats, 0, got, sizeof(got)) &&
+                    shown < 6) {
+                    shown++;
+                    fprintf(stderr,
+                            "ds4: QSA MMA diff rows=%u cap=%u max=%.4e "
+                            "bad=%llu\n",
+                            rows, selected_cap, got[0],
+                            (unsigned long long)got[1]);
+                }
+            }
+            ds4_gpu_tensor_free(stats);
+            ds4_gpu_tensor_free(alt);
+        }
+    } else if (heads == 16u && kv_heads == 2u && head_dim == 256u &&
+               qwen4exp_qsa_gqa8_enabled()) {
         dim3 score_grid(selected_cap, kv_heads, rows);
         qwen4exp_qsa_attention_scores_gqa8_kernel<<<
             score_grid, 256u, 0, ds4_current_stream()>>>(

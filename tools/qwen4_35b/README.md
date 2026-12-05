@@ -235,3 +235,22 @@ python3 upstream/verify_gguf_structure.py \
 The Python environment needs `torch`, `safetensors`, `numpy`, `gguf` and
 `transformers` (the 3.8 `requirements-q5.txt` is the starting point). Build
 `libds4quants.so` from `gguf-tools/quants.c` for K-quant payloads.
+
+## Probes
+
+Every serving and hardware probe lives here, under `probes/`; nothing is
+kept in a scratch directory. Each starts and stops its own server on
+`PORT` (default 8097) and refuses an arm the server will not admit.
+
+- `probes/bench_serve.sh <pool ...>`: one fresh process per expert-pool
+  size at a fixed context and chunk, three greedy requests on the 2.8K
+  prompt; prints TTFT, prefill and decode tok/s, the answer hash and the
+  cache report line. `CTX`, `CHUNK`, `POOL_ENV`, `ART` override.
+- `probes/bench_prefill_width.sh <chunk ...>`: the same protocol sweeping
+  `DS4_QWEN_PREFILL_CHUNK` at a fixed context and pool.
+- `probes/probe_h2d_copy.cu`: H2D rate from the model mmap (pageable),
+  from a `cudaHostAlloc` copy of the same bytes, and at a 4.5 MiB size.
+  Build: `nvcc -O2 -arch=sm_89 -o /tmp/probe_h2d_copy probe_h2d_copy.cu`.
+
+The cache's own diagnostic switch `DS4_QWEN4_CACHE_PROBE=1` prints the
+per-token route time (id readback plus fills) at each completed token.

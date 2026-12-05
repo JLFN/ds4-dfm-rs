@@ -11,12 +11,20 @@ about 10.6 KiB per token (11.4 GB at 1M), which is a card limit and not a
 serving cap. Phase 5e is the active series: speed parity with
 llama.cpp, one measured change per step. Landed and measured: 5e.0
 (quote from Shape data), 5e.1 (2048-row prefill default), 5e.3a (PLE
-priced as host memory, so 128K admits 3584 MiB), and 5e.4a (GQA-8 QSA
-scores: 2.8K prefill 695 -> 1,189 tok/s, the 128K shape 416.5 -> 555.6).
-5e.6's first run executes MTP on the Qwen4 bank lane with draft 2 but is
-slower than off and not yet token-lossless. Next: 5e.2 (MoE prefill
-slot hits), then 5e.3b/c, 5e.4b (tensor-core QSA), 5e.5 (upload and
-argmax), 5e.6b (multi-row cache verify), then the API gates. Phase 5d
+priced as host memory, so 128K admits 3584 MiB), 5e.4a (GQA-8 QSA
+scores: 2.8K prefill 695 -> 1,189 tok/s, the 128K shape 416.5 -> 555.6),
+5e.2a (one expert pool shared by every layer, 78.2% hit at the same
+bytes) and 5e.4b (an opt-in m16n8k16 QSA score tile: 1,183 -> 1,302
+tok/s at chunk 4096, score delta 3.4e-3). 5e.6's first run executes MTP
+on the Qwen4 bank lane with draft 2 but is slower than off and not yet
+token-lossless. Measurement corrected the priority: decode is 11 ms of
+host wait plus 5-6 ms of fills per token, and the fills already run at
+the pinned 18.7 GB/s link rate, so the next lever is fewer kernels per
+layer, not a faster copy. The Gemma-4 decode-graph lane of PR #171 does
+not apply while experts are host-cold (its capture requires the whole
+expert table resident; Gemma-4's trunk is 5.73 GB against Qwen4's
+17.30 GiB cold). Next: 5e.3b/c (VRAM reclaim), 5e.5 (upload and argmax),
+5e.6b (multi-row cache verify), then the API gates. Phase 5d
 (embedded MTP draft) is folded into 5e.6. The multimodal phases below
 are open, deferred by operator instruction.
 Branch Qwen4, worktree /data/ds4-dfm-rs-qwen4
