@@ -1,12 +1,16 @@
 # Qwen4-35B-A3B (qwen4exp)
 
 Status 2026-12-05: Phase 1 shape and validator, Unit 2 family split,
-Phase 2 native PLE row width, and Phase 3 are landed. The converted
-artifact `Qwen4-35B-A3B-MQ-Q4K.gguf` (22,041,303,904 bytes, 911 tensors)
-passes `--identify`, `--validate`, `--bind-names` (911/911), `--layout`
-and the structural verifier; the PLE sidecar is extracted, checksummed
-and read back against the checkpoint. The model is not served yet: the C
-variant, shape install and switch registration are Phase 4.
+Phase 2 native PLE row width, Phase 3, and Phase 4 text bring-up are
+landed. The converted artifact `Qwen4-35B-A3B-MQ-Q4K.gguf`
+(22,041,303,840 bytes, sha256 `1de0ab3d...`, 911 tensors) passes
+`--identify`, `--validate`, `--bind-names` (911/911), `--layout`
+(911/911 with zero dim mismatches), the structural verifier and the
+tokenizer check. The text model loads and generates on one 12 GiB RTX
+4070 SUPER through a host-pinned zero-copy mapping; that run is a
+functional smoke, not a performance record. Vision, video and audio are
+deferred by operator instruction; the vision tower is inventoried but not
+converted, and this checkpoint has no audio tower.
 
 ## Release
 
@@ -70,14 +74,17 @@ manifest parser accepts the same release. The native 128-row gather is
 
 ## Rows still open
 
-1. Phase 4: `DS4_VARIANT_QWEN4_35B`, shape install, switch registration,
-   tokenizer pre/normalizer (`tokenizer.ggml.pre` must become `qwen4exp`
-   for the declared NFC input; the converter currently writes `qwen4`),
-   template and vision.
-2. Phase 5: the 12 GiB bounded expert cache and its admission quote.
-3. Serving is unqualified; the per-bank graph quote still uses the 3.8
-   constants.
+1. Phase 5: the 12 GiB bounded expert cache and its admission quote. The
+   text model currently runs through host-pinned zero-copy weights; the
+   cache replaces that with resident dense weights and a pooled expert
+   path.
+2. Deferred multimodal phases: vision sidecar (333 `model.visual.*`
+   tensors, not converted), video frames through the same tower, and the
+   audio-absent gate. See plan Phase 4 items 5-7.
+3. Serving API qualification: tools, streaming, reasoning efforts, 32K
+   and 128K admission, and performance measurement after Phase 5.
 
 Evidence: [Phase 0/1](../evidence/campaigns/2026-12/qwen4-35b-phase1.md),
 [Phase 2](../evidence/campaigns/2026-12/qwen4-35b-phase2-ple.md),
-[Phase 3](../evidence/campaigns/2026-12/qwen4-35b-phase3-artifact.md).
+[Phase 3](../evidence/campaigns/2026-12/qwen4-35b-phase3-artifact.md),
+[Phase 4 text](../evidence/campaigns/2026-12/qwen4-35b-phase4-text.md).
