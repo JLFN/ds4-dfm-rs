@@ -34487,7 +34487,7 @@ extern "C" int ds4_gpu_swiglu_weighted_tensor(
     return cuda_ok(cudaGetLastError(), "weighted SwiGLU launch");
 }
 
-enum { DS4_ROUTED_VEC_MAX_ROWS = 32u };
+enum { DS4_ROUTED_VEC_MAX_ROWS = 20u };
 
 /* Whether the routed output gets the standalone non-finite sanitize pass
  * or the caller's consumer guards at read (K2 routed down -> moe_sum). */
