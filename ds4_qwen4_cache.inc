@@ -13,9 +13,14 @@
  * kernel's id array. A hit therefore returns bytes identical to the resident
  * path: the option changes residency, never arithmetic.
  *
- * The pool is partitioned per layer, like llama.cpp splits the cache among
- * the layers. Decode only (n_tokens == 1); prefill keeps the resident
- * zero-copy path, the same large-batch rule llama.cpp applies. */
+ * One pool serves every layer with a single LRU order, exactly as
+ * llama.cpp's moe_cache_lru does (src/llama-moe-cache.cpp:26-52: one
+ * `key_of` and one list pair over `n_slots`, with `slot_map[il][e]` only a
+ * per-layer index). A per-layer partition sizes each layer for the worst
+ * case and strands slots in cold layers; routing is skewed, so the shared
+ * pool keeps the hot (layer, expert) pairs of the whole model. Decode only
+ * (n_tokens == 1); prefill keeps the resident zero-copy path, the same
+ * large-batch rule llama.cpp applies. */
 
 #ifndef DS4_QWEN4_CACHE_INC
 #define DS4_QWEN4_CACHE_INC
@@ -35,22 +40,23 @@ typedef struct ds4_qwen4_cache {
     uint32_t n_layer;        /* trunk layers cached, DS4_N_LAYER */
     uint32_t n_expert;       /* DS4_N_EXPERT */
     uint32_t n_used;         /* DS4_N_EXPERT_USED */
-    uint32_t slots;          /* slots per layer */
+    uint32_t slots;          /* total slots, shared by every layer */
     uint64_t stride;         /* bytes of one gate/up/down expert slice */
     uint64_t gate_off[DS4_MAX_LAYER];
     uint64_t up_off[DS4_MAX_LAYER];
     uint64_t down_off[DS4_MAX_LAYER];
     /* The embedded nextn block's routed slices; cold like the trunk's. */
     uint64_t mtp_gate_off, mtp_up_off, mtp_down_off;
-    /* (layer, expert) -> local slot, or -1. One int32 per pair. */
+    /* (layer, expert) -> slot, or -1. One int32 per pair; the only
+     * per-layer state the shared pool needs. */
     int32_t *slot_of;
     /* slot -> layer * n_expert + expert, or -1; the eviction book. */
     int32_t *key_of;
     /* LRU stamp per slot; 0 means never used. */
     uint64_t *used;
-    uint32_t *free_slots;    /* per layer, never-used slots left */
+    uint32_t free_slots;     /* never-used slots left, over the whole pool */
     uint64_t clock;
-    ds4_gpu_tensor *gate, *up, *down; /* [n_layer][slots][stride] */
+    ds4_gpu_tensor *gate, *up, *down; /* [slots][stride] */
     ds4_gpu_tensor *slot_ids;         /* [n_used] int32, uploaded per layer */
     ds4_qwen4_cache_stats stats;
 } ds4_qwen4_cache;
@@ -84,7 +90,6 @@ static void qwen4_cache_free(ds4_qwen4_cache *c) {
     free(c->slot_of);
     free(c->key_of);
     free(c->used);
-    free(c->free_slots);
     free(c);
 }
 
@@ -92,11 +97,11 @@ static void qwen4_cache_report(const ds4_qwen4_cache *c) {
     if (!c) { return; }
     const uint64_t total = c->stats.hits + c->stats.misses;
     fprintf(stderr,
-            "ds4: Qwen4 expert cache: %u slots/layer x %u layers (%.0f MiB), "
+            "ds4: Qwen4 expert cache: %u slots (global LRU), %.0f MiB, "
             "hits %llu misses %llu evictions %llu (%.1f%% hit), "
             "uploaded %.0f MiB\n",
-            c->slots, c->n_layer, (double)c->slots * c->n_layer * 3u *
-                (double)c->stride / 1048576.0,
+            c->slots,
+            3.0 * (double)c->slots * (double)c->stride / 1048576.0,
             (unsigned long long)c->stats.hits,
             (unsigned long long)c->stats.misses,
             (unsigned long long)c->stats.evictions,
@@ -126,19 +131,20 @@ static ds4_qwen4_cache *qwen4_cache_create(const ds4_model *m,
                 "ds4: Qwen4 expert cache: layer 0 slices are not equal\n");
         return NULL;
     }
-    const uint64_t per_layer = 3u * stride;
-    uint64_t slots = bytes / (per_layer * (uint64_t)DS4_N_LAYER);
-    if (slots > DS4_N_EXPERT) { slots = DS4_N_EXPERT; }
+    const uint64_t per_expert = 3u * stride;
+    uint64_t slots = bytes / per_expert;
+    if (slots > (uint64_t)DS4_N_LAYER * DS4_N_EXPERT) {
+        slots = (uint64_t)DS4_N_LAYER * DS4_N_EXPERT;
+    }
     if (slots < DS4_N_EXPERT_USED) {
-        /* One token needs one distinct slot per routed expert, so a pool
-         * below top-k slots per layer can never serve a decode step. */
+        /* One token needs one slot per routed expert of its widest layer,
+         * so a pool below top-k slots can never serve a decode step. */
         fprintf(stderr,
-                "ds4: Qwen4 expert cache: %llu MiB gives %llu slots/layer, "
+                "ds4: Qwen4 expert cache: %llu MiB gives %llu slots, "
                 "below the top-%u decode minimum (%llu MiB)\n",
                 (unsigned long long)(bytes >> 20),
                 (unsigned long long)slots, DS4_N_EXPERT_USED,
-                (unsigned long long)((per_layer * DS4_N_LAYER *
-                                      DS4_N_EXPERT_USED) >> 20));
+                (unsigned long long)((per_expert * DS4_N_EXPERT_USED) >> 20));
         return NULL;
     }
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
@@ -173,21 +179,17 @@ static ds4_qwen4_cache *qwen4_cache_create(const ds4_model *m,
         ? w->qwen_mtp.ffn_down_exps->abs_offset : UINT64_MAX;
     c->slot_of = xmalloc((size_t)c->n_layer * c->n_expert *
                          sizeof(c->slot_of[0]));
-    c->key_of = xmalloc((size_t)c->n_layer * c->slots *
-                        sizeof(c->key_of[0]));
-    c->used = xcalloc((size_t)c->n_layer * c->slots, sizeof(c->used[0]));
-    c->free_slots = xmalloc((size_t)c->n_layer * sizeof(c->free_slots[0]));
+    c->key_of = xmalloc((size_t)c->slots * sizeof(c->key_of[0]));
+    c->used = xcalloc(c->slots, sizeof(c->used[0]));
+    c->free_slots = c->slots;
     for (uint32_t i = 0; i < c->n_layer * c->n_expert; i++) {
         c->slot_of[i] = -1;
     }
-    for (uint32_t i = 0; i < c->n_layer * c->slots; i++) {
+    for (uint32_t i = 0; i < c->slots; i++) {
         c->key_of[i] = -1;
     }
-    for (uint32_t il = 0; il < c->n_layer; il++) {
-        c->free_slots[il] = c->slots;
-    }
 #ifndef DS4_NO_GPU
-    const uint64_t table_bytes = (uint64_t)c->n_layer * c->slots * stride;
+    const uint64_t table_bytes = (uint64_t)c->slots * stride;
     c->gate = ds4_gpu_tensor_alloc(table_bytes);
     c->up = ds4_gpu_tensor_alloc(table_bytes);
     c->down = ds4_gpu_tensor_alloc(table_bytes);
@@ -201,23 +203,24 @@ static ds4_qwen4_cache *qwen4_cache_create(const ds4_model *m,
     }
 #endif
     fprintf(stderr,
-            "ds4: Qwen4 expert cache: %u slots/layer x %u layers, %.0f MiB, "
+            "ds4: Qwen4 expert cache: %u slots (global LRU), %.0f MiB, "
             "slice %.0f KiB\n",
-            c->slots, c->n_layer,
-            3.0 * (double)c->n_layer * c->slots * (double)stride / 1048576.0,
+            c->slots,
+            3.0 * (double)c->slots * (double)stride / 1048576.0,
             (double)stride / 1024.0);
     return c;
 }
 
-/* Least-recently-used slot of a layer. Slots are few (91 at 6 GiB), so the
- * linear scan is cheaper than an index that has to stay coherent. */
-static int32_t qwen4_cache_evict(ds4_qwen4_cache *c, uint32_t il) {
-    const uint32_t base = il * c->slots;
+/* Least-recently-used slot of the shared pool. Slots are few (thousands at
+ * 6 GiB), so the linear scan is cheaper than an index that has to stay
+ * coherent. The plan touches each slot it fills, so a slot filled by the
+ * current layer is never the oldest. */
+static int32_t qwen4_cache_evict(ds4_qwen4_cache *c) {
     uint32_t victim = 0;
     for (uint32_t s = 1; s < c->slots; s++) {
-        if (c->used[base + s] < c->used[base + victim]) { victim = s; }
+        if (c->used[s] < c->used[victim]) { victim = s; }
     }
-    const int32_t key = c->key_of[base + victim];
+    const int32_t key = c->key_of[victim];
     if (key >= 0) { c->slot_of[key] = -1; }
     c->stats.evictions++;
     return (int32_t)victim;
@@ -235,23 +238,39 @@ static bool qwen4_cache_route(ds4_qwen4_cache *c,
     if (!c || !selected || il >= c->n_layer || c->n_used > QWEN4_CACHE_MAX_IDS) {
         return false;
     }
+    /* Diagnostic only: the readback and the fills are host-serialized, so
+     * their share of a decode token decides whether the next change is a
+     * faster source (pinned) or less work (routing). DS4_QWEN4_CACHE_PROBE=1. */
+    static int probe = -1;
+    static uint64_t probe_read_ns, probe_fill_ns, probe_misses, probe_calls;
+    if (probe < 0) {
+        const char *v = getenv("DS4_QWEN4_CACHE_PROBE");
+        probe = (v && v[0] == '1') ? 1 : 0;
+    }
+    struct timespec probe_t0, probe_t1;
+    if (probe) { clock_gettime(CLOCK_MONOTONIC, &probe_t0); }
+    const uint64_t misses_before = c->stats.misses;
     int32_t ids[QWEN4_CACHE_MAX_IDS];
     int32_t slots[QWEN4_CACHE_MAX_IDS];
     const uint64_t id_bytes = (uint64_t)c->n_used * sizeof(int32_t);
     if (!ds4_gpu_tensor_read(selected, 0, ids, id_bytes)) { return false; }
+    if (probe) {
+        clock_gettime(CLOCK_MONOTONIC, &probe_t1);
+        probe_read_ns += (uint64_t)(probe_t1.tv_sec - probe_t0.tv_sec) * 1000000000u +
+                         (uint64_t)(probe_t1.tv_nsec - probe_t0.tv_nsec);
+    }
     const uint8_t *map = (const uint8_t *)c->model->map;
     for (uint32_t i = 0; i < c->n_used; i++) {
         const int32_t e = ids[i];
         if (e < 0 || (uint32_t)e >= c->n_expert) { return false; }
         int32_t s = c->slot_of[(size_t)il * c->n_expert + (uint32_t)e];
         if (s < 0) {
-            if (c->free_slots[il] > 0) {
-                s = (int32_t)(--c->free_slots[il]);
+            if (c->free_slots > 0) {
+                s = (int32_t)(--c->free_slots);
             } else {
-                s = qwen4_cache_evict(c, il);
+                s = qwen4_cache_evict(c);
             }
-            const uint64_t dst = ((uint64_t)il * c->slots + (uint32_t)s) *
-                                 c->stride;
+            const uint64_t dst = (uint64_t)(uint32_t)s * c->stride;
             const uint64_t src = (uint64_t)e * c->stride;
             if (!ds4_gpu_tensor_write(c->gate, dst,
                                       map + c->gate_off[il] + src, c->stride) ||
@@ -262,17 +281,32 @@ static bool qwen4_cache_route(ds4_qwen4_cache *c,
                 return false;
             }
             c->slot_of[(size_t)il * c->n_expert + (uint32_t)e] = s;
-            c->key_of[(size_t)il * c->slots + (uint32_t)s] =
-                (int32_t)(il * c->n_expert + (uint32_t)e);
+            c->key_of[(size_t)s] = (int32_t)(il * c->n_expert + (uint32_t)e);
             c->stats.misses++;
             c->stats.upload_bytes += 3u * c->stride;
         } else {
             c->stats.hits++;
         }
-        c->used[(size_t)il * c->slots + (uint32_t)s] = ++c->clock;
+        c->used[(size_t)s] = ++c->clock;
         slots[i] = s;
     }
-    return ds4_gpu_tensor_write(c->slot_ids, 0, slots, id_bytes) != 0;
+    const bool ok = ds4_gpu_tensor_write(c->slot_ids, 0, slots, id_bytes) != 0;
+    if (probe) {
+        struct timespec t2;
+        clock_gettime(CLOCK_MONOTONIC, &t2);
+        probe_fill_ns += (uint64_t)(t2.tv_sec - probe_t1.tv_sec) * 1000000000u +
+                         (uint64_t)(t2.tv_nsec - probe_t1.tv_nsec);
+        probe_misses += c->stats.misses - misses_before;
+        if (++probe_calls == c->n_layer) {
+            fprintf(stderr,
+                    "ds4: Qwen4 cache probe: read %.2f + fill %.2f ms/token, "
+                    "misses %llu\n",
+                    (double)probe_read_ns / 1e6, (double)probe_fill_ns / 1e6,
+                    (unsigned long long)probe_misses);
+            probe_read_ns = probe_fill_ns = probe_misses = probe_calls = 0;
+        }
+    }
+    return ok;
 #endif
 }
 

@@ -26864,7 +26864,7 @@ static bool qwen4exp_moe_down_main(
     return slot_weights
         ? ds4_gpu_qwen4_moe_down_slots_tensor(
               ws->routed_down, ws->routed_gate, ws->cache->slot_ids,
-              ws->cache->down, il, ws->cache->slots,
+              ws->cache->down, 0u, ws->cache->slots,
               layer->ffn_down_exps->type, main_dim, hidden,
               (uint32_t)assignments, n_tokens) != 0
         : ds4_gpu_routed_matmul_bounded_tensor(
@@ -27030,7 +27030,7 @@ static bool qwen4exp_moe_prepare(
     const bool gate_up_ok = slot_weights
         ? ds4_gpu_qwen4_moe_gate_up_slots_tensor(
               ws->routed_gate, ws->routed_up, input, ws->cache->slot_ids,
-              ws->cache->gate, ws->cache->up, il, ws->cache->slots,
+              ws->cache->gate, ws->cache->up, /*layer=*/0u, ws->cache->slots,
               layer->ffn_gate_exps->type, hidden, expert_ff,
               n_tokens, n_used)
         : ds4_gpu_routed_gate_up_tensor(
