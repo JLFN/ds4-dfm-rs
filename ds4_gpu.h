@@ -1707,6 +1707,15 @@ int ds4_gpu_qwen4exp_qsa_split_index_tensor(
         uint32_t                q_heads,
         uint32_t                head_dim);
 
+/* Qwen4-35B has separate indexer q/k projections: store the k rows. */
+int ds4_gpu_qwen4exp_qsa_store_index_k_tensor(
+        ds4_gpu_tensor       *raw_key_cache,
+        const ds4_gpu_tensor *k,
+        uint32_t                rows,
+        uint32_t                pos0,
+        uint32_t                cache_cap,
+        uint32_t                head_dim);
+
 int ds4_gpu_qwen4exp_qsa_split_q_gate_tensor(
         ds4_gpu_tensor       *query,
         ds4_gpu_tensor       *gate,

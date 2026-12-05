@@ -28565,6 +28565,40 @@ extern "C" int ds4_gpu_qwen4exp_qsa_split_index_tensor(
     return cuda_ok(cudaGetLastError(), "Qwen4Exp QSA index split/store launch");
 }
 
+/* Qwen4-35B keeps the indexer query and key projections separate, so the
+ * key half is stored into the raw-index cache by its own kernel. */
+__global__ static void qwen4exp_qsa_store_index_k_kernel(
+        float *raw_key_cache, const float *k, uint32_t rows, uint32_t pos0,
+        uint32_t head_dim, uint32_t cache_cap, uint64_t count) {
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const uint32_t d = (uint32_t)(i % head_dim);
+    const uint32_t row = (uint32_t)(i / head_dim);
+    raw_key_cache[(uint64_t)(pos0 + row) * head_dim + d] = k[i];
+}
+
+extern "C" int ds4_gpu_qwen4exp_qsa_store_index_k_tensor(
+        ds4_gpu_tensor *raw_key_cache, const ds4_gpu_tensor *k,
+        uint32_t rows, uint32_t pos0, uint32_t cache_cap,
+        uint32_t head_dim) {
+    if (!raw_key_cache || !k || rows == 0u || head_dim == 0u ||
+        pos0 > cache_cap || rows > cache_cap - pos0) {
+        return 0;
+    }
+    const uint64_t count = (uint64_t)rows * head_dim;
+    if (count > UINT64_MAX / sizeof(float) ||
+        (count + 255u) / 256u > (uint64_t)INT_MAX ||
+        k->bytes < count * sizeof(float) ||
+        raw_key_cache->bytes < (uint64_t)cache_cap * head_dim * sizeof(float)) {
+        return 0;
+    }
+    qwen4exp_qsa_store_index_k_kernel<<<
+        (count + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
+        (float *)raw_key_cache->ptr, (const float *)k->ptr, rows, pos0,
+        head_dim, cache_cap, count);
+    return cuda_ok(cudaGetLastError(), "Qwen4Exp QSA index-k store launch");
+}
+
 extern "C" int ds4_gpu_qwen4exp_qsa_split_q_gate_tensor(
         ds4_gpu_tensor *query, ds4_gpu_tensor *gate,
         const ds4_gpu_tensor *projected, uint32_t rows,

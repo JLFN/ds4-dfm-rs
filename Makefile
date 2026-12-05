@@ -77,7 +77,8 @@ MMQ_INCLUDES := -Icuda/mmq
 CUDA_LDLIBS ?= -lm -Xcompiler -pthread -L$(CUDA_HOME)/targets/sbsa-linux/lib -L$(CUDA_HOME)/lib64 -lcudart -lcublas -lcuda
 MMQ_OBJS := cuda/mmq/ds4_ggml_stubs.o cuda/mmq/ds4_mmq.o cuda/mmq/ds4_mmq_d2r.o cuda/mmq/quantize.o cuda/mmq/mmid.o cuda/mmq/mmvq.o cuda/mmq/ds4_repack.o cuda/mmq/ds4_fattn.o
 QWEN38_PLE_CUDA_OBJ := cuda/qwen38_ple.o
-DS4_CUDA_SUPPORT_OBJS := ds4_ple.o ds4_distributed.o ds4_cuda.o $(MMQ_OBJS) $(QWEN38_PLE_CUDA_OBJ)
+QWEN4_PLE_CUDA_OBJ := cuda/qwen4_ple.o
+DS4_CUDA_SUPPORT_OBJS := ds4_ple.o ds4_distributed.o ds4_cuda.o $(MMQ_OBJS) $(QWEN38_PLE_CUDA_OBJ) $(QWEN4_PLE_CUDA_OBJ)
 DS4_CUDA_CORE_OBJS := ds4.o $(DS4_CUDA_SUPPORT_OBJS)
 CORE_OBJS = $(DS4_CUDA_CORE_OBJS)
 CPU_CORE_OBJS = ds4_cpu.o ds4_ple.o ds4_distributed.o
@@ -2842,7 +2843,7 @@ endif
 BUILD_OBJECTS := \
     cuda/mmq/ds4_fattn.o cuda/mmq/ds4_ggml_stubs.o cuda/mmq/ds4_mmq.o cuda/mmq/ds4_mmq_d2r.o \
     cuda/mmq/ds4_repack.o cuda/mmq/mmid.o cuda/mmq/mmvq.o cuda/mmq/quantize.o \
-    cuda/mmq/test/test_inkling_batch.o cuda/mmq/test/test_mmq_parity.o cuda/qwen38_ple.o ds4.o \
+    cuda/mmq/test/test_inkling_batch.o cuda/mmq/test/test_mmq_parity.o cuda/qwen38_ple.o cuda/qwen4_ple.o ds4.o \
     ds4_bench.o ds4_bench_cpu.o ds4_cli.o ds4_cli_cpu.o ds4_cpu.o \
     ds4_cuda.o ds4_cuda_range_test.o ds4_cuda_test_hooks.o ds4_distributed.o ds4_eval.o ds4_eval_cpu.o ds4_kvstore.o ds4_metal.o \
     ds4_ple.o ds4_server.o ds4_server_cpu.o ds4_test.o linenoise.o \

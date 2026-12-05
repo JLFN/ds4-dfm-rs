@@ -177,6 +177,12 @@ def add_tokenizer(writer, model_dir: Path) -> None:
     tokenizer = json.loads((compat / "tokenizer.json").read_text())
     vocab_size = int(config["text_config"]["vocab_size"])
     reverse = {token_id: token for token, token_id in tokenizer["model"]["vocab"].items()}
+    # tokenizer.json's added_tokens live outside model.vocab: without this
+    # merge every special control (<|endoftext|>, <|im_start|>, <|im_end|>,
+    # tool and vision markers) is written as an UNUSED placeholder and the
+    # artifact cannot render a chat turn.
+    for row in tokenizer.get("added_tokens", []):
+        reverse[int(row["id"])] = row["content"]
     added = {int(row["id"]): row for row in tokenizer.get("added_tokens", [])}
     tokens: list[str] = []
     token_types: list[int] = []
