@@ -24,9 +24,11 @@
  * gathered.  Four ways overflowed ~7 % of the sets for an 8,192-token chunk
  * in a 1 GiB cache (~6K stalls per chunk); sixteen ways overflow <1 %. */
 #define DS4_PLE_CACHE_WAYS 16u
+/* The smallest cache the store accepts, and the floor its allocation fallback
+ * halves down to: below 512 MiB the lookahead chunk no longer fits. */
+#define DS4_PLE_CACHE_MIN_BYTES (512u * 1024u * 1024u)
 #define DS4_PLE_JSON_MAX_DEPTH 64u
 #define DS4_PLE_PATH_CAP 256u
-#define DS4_PLE_FP8_SCALE_BITS 0x3951u
 #define DS4_PLE_ROWS_PER_PART UINT64_C(2500012)
 #define DS4_PLE_PARTS_PER_FILE 32u
 /* Qwen4-35B-A3B: 128 BF16 values per row, 128 parts of 1,250,028 rows.
@@ -1218,8 +1220,8 @@ static bool store_load_scale(ds4_ple_store *store, const char *root,
     if (store->layout.format_version != 2u) {
         return true;
     }
-    if (!path_is_safe_relative(store->scale_path) || store->scale_bits != DS4_PLE_FP8_SCALE_BITS) {
-        return ple_error(error, error_size, "PLE FP8 scale must match official BF16 bits 0x3951 with a relative path");
+    if (!path_is_safe_relative(store->scale_path)) {
+        return ple_error(error, error_size, "PLE FP8 scale path must be relative");
     }
     char *path = path_join(root, store->scale_path);
     char *data = NULL;
@@ -1746,20 +1748,46 @@ ds4_ple_store *ds4_ple_store_open(
 }
 
 /* Allocates the bounded cache and starts the I/O workers; destroys the
- * store on failure. */
+ * store on failure.
+ *
+ * A cache wider than the sidecar caches nothing, so the slot count settles on
+ * the table's own page count: DS4_QWEN_PLE_CACHE_MB above the table size
+ * simply holds the whole table. If the allocation still fails, it halves down
+ * to the documented 512 MiB floor with a warning, so a request larger than the
+ * host can back still yields a working store. */
 static ds4_ple_store *store_start(ds4_ple_store *store, size_t slots,
                                   uint32_t worker_count, char *error,
                                   size_t error_size) {
+    const uint64_t table_pages =
+        store->layout.total_payload_bytes / DS4_PLE_PAGE_BYTES;
+    if (table_pages >= DS4_PLE_CACHE_WAYS && slots > table_pages)
+        slots = (size_t)table_pages -
+                (size_t)(table_pages % DS4_PLE_CACHE_WAYS);
+    const size_t floor_slots =
+        DS4_PLE_CACHE_MIN_BYTES / DS4_PLE_PAGE_BYTES;
+    void *memory = NULL;
+    while (posix_memalign(&memory, DS4_PLE_PAGE_BYTES,
+                          slots * DS4_PLE_PAGE_BYTES) != 0) {
+        if (slots <= floor_slots) {
+            ple_error(error, error_size,
+                      "cannot allocate bounded PLE cache");
+            store_destroy(store);
+            return NULL;
+        }
+        const size_t halved = slots / 2u;
+        slots = halved - halved % DS4_PLE_CACHE_WAYS;
+        fprintf(stderr,
+                "ds4: PLE cache allocation failed; retrying with %.1f MiB\n",
+                (double)slots * DS4_PLE_PAGE_BYTES / (1024.0 * 1024.0));
+    }
+    store->cache_memory = memory;
     store->layout.cache_slots = (uint32_t)slots;
     store->layout.cache_bytes =
         slots * DS4_PLE_PAGE_BYTES;
     store->layout.worker_count = worker_count;
     store->set_count =
         (uint32_t)slots / DS4_PLE_CACHE_WAYS;
-    if (posix_memalign(&store->cache_memory,
-                       DS4_PLE_PAGE_BYTES,
-                       store->layout.cache_bytes) != 0 ||
-        !(store->slots =
+    if (!(store->slots =
               calloc(slots, sizeof(*store->slots))) ||
         !(store->queue =
               calloc(slots, sizeof(*store->queue))) ||

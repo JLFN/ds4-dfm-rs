@@ -38780,8 +38780,13 @@ struct ds4_engine {
     uint64_t mtp_guard_hits;
 };
 
+/* The cache may hold the whole sidecar when the host has the memory, so every
+ * MiB figure from the 512 MiB floor up is accepted; the store clamps the slot
+ * count to the table's own pages, and the ceiling here only keeps the byte
+ * count inside size_t and the JSON log. */
+#define DS4_QWEN4_PLE_CACHE_MB_MAX 1048576u
 static bool qwen4exp_ple_cache_mb_valid(uint32_t cache_mb) {
-    return cache_mb == 512u || cache_mb == 1024u || cache_mb == 2048u;
+    return cache_mb >= 512u && cache_mb <= DS4_QWEN4_PLE_CACHE_MB_MAX;
 }
 
 #ifndef DS4_NO_GPU
@@ -38848,12 +38853,13 @@ static ds4_ple_store *qwen4exp_open_ple_env(const char *model_path,
         strcpy(root, ".");
     }
     uint32_t cache_mb = qwen4exp_env_u32(
-        "DS4_QWEN_PLE_CACHE_MB", 2048u, 512u, 2048u);
+        "DS4_QWEN_PLE_CACHE_MB", 2048u, 512u,
+        DS4_QWEN4_PLE_CACHE_MB_MAX);
     if (!qwen4exp_ple_cache_mb_valid(cache_mb)) {
         fprintf(stderr,
                 "ds4: ignoring DS4_QWEN_PLE_CACHE_MB=%u "
-                "(supported: 512, 1024, 2048); using 2048\n",
-                cache_mb);
+                "(supported: 512..%u MiB); using 2048\n",
+                cache_mb, DS4_QWEN4_PLE_CACHE_MB_MAX);
         cache_mb = 2048u;
     }
     const uint32_t workers = qwen4exp_env_u32(

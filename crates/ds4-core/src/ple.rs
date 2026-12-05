@@ -27,7 +27,10 @@ const SELECTED_MANIFEST: &str = "ple-manifest.json";
 const DEFAULT_MANIFEST: &str = "ple/ple-manifest.json";
 
 const DEFAULT_CACHE_MB: u32 = 2048;
-const CACHE_MB_CHOICES: [u32; 3] = [512, 1024, 2048];
+const MIN_CACHE_MB: u32 = 512;
+/// The store clamps the slot count to the sidecar's own pages, so the ceiling
+/// only bounds the byte count a request can name.
+const MAX_CACHE_MB: u32 = 1048576;
 const DEFAULT_WORKERS: u32 = 32;
 const WORKER_RANGE: RangeInclusive<u32> = 1..=64;
 
@@ -73,7 +76,6 @@ const FP8_HEAD_VOCAB: [u64; HEADS] = [
 ];
 const FP8_ROWS_PER_PART: u64 = 2_500_012;
 const FP8_PARTS_PER_FILE: usize = 32;
-const FP8_SCALE_BITS: u16 = 0x3951;
 
 /// Qwen4-35B-A3B split_ngram_parts=128 over ngram_vocab_size_base=10,000,000:
 /// the checkpoint pads each head to an odd size and the multipliers are the
@@ -375,16 +377,11 @@ pub(crate) fn resolve(model_path: &Path) -> Result<Sidecar, Error> {
     Ok(Sidecar { root, names, desc })
 }
 
-/// `DS4_QWEN_PLE_CACHE_MB` as C hosts read it: 512, 1024 or 2048 MiB, else
-/// 2048 with the warning to print.
+/// `DS4_QWEN_PLE_CACHE_MB` as C hosts read it: every MiB figure from the
+/// 512 MiB floor up, else 2048 with the warning to print. A value above the
+/// sidecar's size is how a host asks for the whole table.
 pub(crate) fn cache_mb() -> (u32, Option<String>) {
-    let (mb, warning) = env_u32(CACHE_ENV, DEFAULT_CACHE_MB, 512..=DEFAULT_CACHE_MB);
-    if warning.is_some() || CACHE_MB_CHOICES.contains(&mb) {
-        return (mb, warning);
-    }
-    let warning =
-        format!("ds4: ignoring {CACHE_ENV}={mb} (supported: 512, 1024, 2048); using 2048");
-    (DEFAULT_CACHE_MB, Some(warning))
+    env_u32(CACHE_ENV, DEFAULT_CACHE_MB, MIN_CACHE_MB..=MAX_CACHE_MB)
 }
 
 /// `strtoul`-compatible: leading blanks and `+` pass, anything else falls back.
@@ -417,24 +414,27 @@ fn read_manifest(path: &Path) -> Result<Vec<u8>, Error> {
     std::fs::read(path).map_err(|e| fail(format!("{}: {e}", path.display())))
 }
 
-/// V2: the 2-byte scale file must equal the official bits.
+/// V2: the manifest declares the shared BF16 scale and the 2-byte file must
+/// carry exactly those bits. The bits are per artifact (Qwen3.8 uses 0x3951,
+/// Qwen4 0x3ba8), so they are read, never assumed.
 fn read_scale(root: &Path, scale: &Scale) -> Result<u16, Error> {
     let bits = scale
         .bits_hex
         .strip_prefix("0x")
         .filter(|hex| hex.len() == 4)
         .and_then(|hex| u16::from_str_radix(hex, 16).ok());
-    if bits != Some(FP8_SCALE_BITS) || !safe_relative(scale.path) {
-        return Err(fail(
-            "FP8 scale must match official BF16 bits 0x3951 with a relative path",
-        ));
+    let Some(bits) = bits else {
+        return Err(fail("FP8 scale must declare 4 hex digits in bits_hex"));
+    };
+    if !safe_relative(scale.path) {
+        return Err(fail("FP8 scale path must be relative"));
     }
     let path = root.join(scale.path);
     let data = std::fs::read(&path).map_err(|e| fail(format!("{}: {e}", path.display())))?;
-    if data != FP8_SCALE_BITS.to_le_bytes() {
+    if data != bits.to_le_bytes() {
         return Err(fail("FP8 scale file does not match the manifest"));
     }
-    Ok(FP8_SCALE_BITS)
+    Ok(bits)
 }
 
 fn safe_relative(path: &str) -> bool {

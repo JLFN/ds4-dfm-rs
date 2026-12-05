@@ -38,7 +38,9 @@ const CPU_MAX_THREADS: u64 = 32;
 const CPU_FFN_BATCH_MAX: u64 = 4095;
 const PLE_CACHE_MB_ENV: &str = "DS4_QWEN_PLE_CACHE_MB";
 const PLE_CACHE_MB_512: u64 = 512;
-const PLE_CACHE_MB_1024: u64 = 1024;
+// The store clamps the slot count to the sidecar's pages, so the ceiling only
+// bounds the byte count a request can name.
+const PLE_CACHE_MB_MAX: u64 = 1_048_576;
 const QWEN_PREFILL_CHUNK_ENV: &str = "DS4_QWEN_PREFILL_CHUNK";
 const STEP_PREFILL_CHUNK_ENV: &str = "DS4_STEP37_PREFILL_CHUNK";
 const INKLING_PREFILL_CHUNK_ENV: &str = "DS4_INKLING_PREFILL_CHUNK";
@@ -4217,7 +4219,7 @@ fn ple_cache_bytes(shape: Option<crate::shape::Shape>) -> u64 {
     ple_cache_mb().saturating_mul(MIB)
 }
 
-// C qwen4exp_engine_open_ple: only 512/1024/2048, else 2048.
+// C qwen4exp_engine_open_ple: 512 MiB and up, else 2048.
 fn ple_cache_mb() -> u64 {
     let Ok(raw) = std::env::var(PLE_CACHE_MB_ENV) else {
         return DEFAULT_PLE_CACHE_MB;
@@ -4232,7 +4234,7 @@ fn ple_cache_mb() -> u64 {
 }
 
 fn ple_cache_mb_valid(mb: u64) -> bool {
-    mb == PLE_CACHE_MB_512 || mb == PLE_CACHE_MB_1024 || mb == DEFAULT_PLE_CACHE_MB
+    (PLE_CACHE_MB_512..=PLE_CACHE_MB_MAX).contains(&mb)
 }
 
 fn file_len(path: Option<&Path>) -> u64 {
