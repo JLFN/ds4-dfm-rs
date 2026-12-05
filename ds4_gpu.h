@@ -1800,7 +1800,8 @@ int ds4_gpu_qwen4exp_qsa_store_kv_tensor(
         uint32_t                pos0,
         uint32_t                cache_cap,
         uint32_t                kv_heads,
-        uint32_t                head_dim);
+        uint32_t                head_dim,
+        uint32_t                kv_q8);
 
 int ds4_gpu_qwen4exp_qsa_attention_tensor(
         ds4_gpu_tensor       *out,
@@ -1816,7 +1817,8 @@ int ds4_gpu_qwen4exp_qsa_attention_tensor(
         uint32_t                kv_heads,
         uint32_t                head_dim,
         uint32_t                selected_cap,
-        uint32_t                cache_cap);
+        uint32_t                cache_cap,
+        uint32_t                kv_q8);
 
 /* Qwen4Exp embedded vision tower.  The public runtime keeps image decoding on
  * the host; these small entries cover only operations not already expressible

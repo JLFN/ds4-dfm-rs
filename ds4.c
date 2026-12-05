@@ -2028,6 +2028,29 @@ static bool qwen4exp_qsa_fused_shape(void) {
     return DS4_N_HEAD == 24u && DS4_N_HEAD_KV == 2u &&
            DS4_N_HEAD_DIM == 256u;
 }
+
+/* DS4_QWEN4_KV=q8_0: the QSA K/V caches in 8-bit blocks, the llama.cpp
+ * -ctk/-ctv q8_0 shape (qwen4exp.cpp stores the index cells at the same
+ * type; the index caches above stay F32 until their own gate). Off by
+ * default: the F32 lane is the numerical reference. */
+static bool qwen4exp_kv_q8(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("DS4_QWEN4_KV");
+        on = v && (strcmp(v, "q8_0") == 0 || strcmp(v, "q8") == 0);
+    }
+    return on != 0;
+}
+
+/* One K or V row of the QSA cache. A q8_0 row is one 34-byte block per 32
+ * values; the value count is kv_heads * head_dim (512 for the 35B). */
+static uint64_t qwen4exp_kv_row_bytes(uint32_t kv_heads, uint32_t head_dim) {
+    const uint64_t values = (uint64_t)kv_heads * head_dim;
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4 && qwen4exp_kv_q8()) {
+        return values / 32u * 34u;
+    }
+    return values * sizeof(float);
+}
 static uint32_t qwen4exp_qsa_score_rows(uint32_t capacity) {
     if (getenv("DS4_QWEN_QSA_NO_FUSED") ||
         !qwen4exp_qsa_fused_shape()) return capacity;
@@ -2096,8 +2119,12 @@ static uint64_t qwen4exp_graph_bytes_estimate(uint32_t context_cap,
              selected_tokens * sizeof(float);
     bytes += qsa_layers *
              (ctx * DS4_N_INDEXER_HEAD_DIM +
-              blocks * DS4_N_INDEXER_HEAD_DIM + 2u * ctx * kv) *
-             sizeof(float);
+              blocks * DS4_N_INDEXER_HEAD_DIM) * sizeof(float);
+    /* The K/V pair is F32, or q8_0 in the 12 GiB lane's DS4_QWEN4_KV=q8_0
+     * shape (llama.cpp's -ctk/-ctv). The fit gate must price what the
+     * allocator will actually reserve. */
+    bytes += qsa_layers * 2u * ctx *
+             qwen4exp_kv_row_bytes(DS4_N_HEAD_KV, DS4_N_HEAD_DIM);
 
     bytes += p * DS4_N_EXPERT * sizeof(float);
     bytes += p * DS4_N_EXPERT_USED * 2u * sizeof(float);
@@ -26243,7 +26270,8 @@ static bool qwen4exp_qsa_state_alloc(
     }
     const uint64_t raw_bytes = raw_values * sizeof(float);
     const uint64_t pooled_bytes = pooled_values * sizeof(float);
-    const uint64_t kv_bytes = kv_values * sizeof(float);
+    const uint64_t kv_bytes =
+        (uint64_t)context_cap * qwen4exp_kv_row_bytes(kv_heads, head_dim);
     state->raw_index = qwen4exp_qsa_state_reserve(raw_bytes);
     state->pooled_index = qwen4exp_qsa_state_reserve(pooled_bytes);
     state->k_cache = qwen4exp_qsa_state_reserve(kv_bytes);
@@ -26265,7 +26293,7 @@ static bool qwen4exp_qsa_state_ensure(ds4_qwen_qsa_state *state,
     const uint64_t index_row_bytes =
         (uint64_t)state->index_head_dim * sizeof(float);
     const uint64_t kv_row_bytes =
-        (uint64_t)state->kv_heads * state->head_dim * sizeof(float);
+        qwen4exp_kv_row_bytes(state->kv_heads, state->head_dim);
     const uint32_t old_blocks = pos0 / state->ratio;
     const uint32_t max_blocks = (pos0 + n_tokens) / state->ratio;
     return ds4_gpu_tensor_ensure(
@@ -26450,6 +26478,8 @@ static bool qwen4exp_qsa_forward_impl(
         return false;
     }
     if (!qwen4exp_qsa_state_ensure(state, pos0, n_tokens)) return false;
+    const bool kv_q8 =
+        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4 && qwen4exp_kv_q8();
 
     if (index_fused) {
         if (!plain_graph_matmul_tensor(
@@ -26577,7 +26607,8 @@ static bool qwen4exp_qsa_forward_impl(
                     (uint32_t)DS4_ROPE_ORIG_CTX)) ||
         !ds4_gpu_qwen4exp_qsa_store_kv_tensor(
                 state->k_cache, state->v_cache, ws->key, ws->value,
-                n_tokens, pos0, state->context_cap, kv_heads, head_dim)) {
+                n_tokens, pos0, state->context_cap, kv_heads, head_dim,
+                kv_q8)) {
         return false;
     }
 
@@ -26588,7 +26619,7 @@ static bool qwen4exp_qsa_forward_impl(
                 ws->query, ws->gate, state->k_cache, state->v_cache,
                 ws->selected_tokens, ws->selected_counts,
                 n_tokens, heads, kv_heads, head_dim,
-                ws->selected_cap, state->context_cap) ||
+                ws->selected_cap, state->context_cap, kv_q8) ||
         !plain_graph_matmul_tensor(
                 output, model, weights->output,
                 q_dim, hidden, ws->attention, n_tokens))) {

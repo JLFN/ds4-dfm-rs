@@ -10989,11 +10989,58 @@ __global__ static void qwen4exp_qsa_store_kv_kernel(
     v_cache[dst] = value[i];
 }
 
+/* q8_0 K/V store: one thread per 32-value block of a row. The block scale
+ * is amax/127 (GGUF Q8_0), so a decode read is two loads and one multiply. */
+__global__ static void qwen4exp_qsa_store_kv_q8_kernel(
+        cuda_block_q8_0 *k_cache, cuda_block_q8_0 *v_cache,
+        const float *key, const float *value,
+        uint32_t pos0, uint32_t kv_dim, uint64_t rows) {
+    const uint32_t blocks = kv_dim >> 5u;
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * blocks) return;
+    const uint32_t row = (uint32_t)(i / blocks);
+    const uint32_t b = (uint32_t)(i % blocks);
+    const uint64_t src = (uint64_t)row * kv_dim + (uint64_t)b * 32u;
+    float kbuf[32], vbuf[32];
+    float kmax = 0.0f, vmax = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < 32u; j++) {
+        kbuf[j] = key[src + j];
+        vbuf[j] = value[src + j];
+        kmax = fmaxf(kmax, fabsf(kbuf[j]));
+        vmax = fmaxf(vmax, fabsf(vbuf[j]));
+    }
+    const float kd = kmax / 127.0f;
+    const float vd = vmax / 127.0f;
+    const float kinv = kd > 0.0f ? 1.0f / kd : 0.0f;
+    const float vinv = vd > 0.0f ? 1.0f / vd : 0.0f;
+    cuda_block_q8_0 kb, vb;
+    kb.d = __half_as_ushort(__float2half_rn(kd));
+    vb.d = __half_as_ushort(__float2half_rn(vd));
+#pragma unroll
+    for (uint32_t j = 0; j < 32u; j++) {
+        kb.qs[j] = (int8_t)lrintf(fminf(127.0f, fmaxf(-127.0f, kbuf[j] * kinv)));
+        vb.qs[j] = (int8_t)lrintf(fminf(127.0f, fmaxf(-127.0f, vbuf[j] * vinv)));
+    }
+    const uint64_t dst = (uint64_t)(pos0 + row) * blocks + b;
+    k_cache[dst] = kb;
+    v_cache[dst] = vb;
+}
+
+/* One value of a q8_0 cache row: `blocks_per_row` blocks of 32 values. */
+__device__ static inline float qwen4exp_q8_cache_value(
+        const cuda_block_q8_0 *base, uint64_t blocks_per_row,
+        uint64_t row, uint32_t col) {
+    const cuda_block_q8_0 *b = base + row * blocks_per_row + (col >> 5u);
+    return __half2float(__ushort_as_half(b->d)) * (float)b->qs[col & 31u];
+}
+
 __global__ static void qwen4exp_qsa_attention_scores_kernel(
-        float *scores, const float *query, const float *k_cache,
+        float *scores, const float *query, const void *k_cache,
         const int32_t *selected, const uint32_t *counts,
         uint32_t rows, uint32_t heads, uint32_t kv_heads,
-        uint32_t head_dim, uint32_t selected_cap, uint32_t cache_cap) {
+        uint32_t head_dim, uint32_t selected_cap, uint32_t cache_cap,
+        uint32_t kv_q8) {
     const uint32_t slot = blockIdx.x;
     const uint32_t head = blockIdx.y;
     const uint32_t row = blockIdx.z;
@@ -11013,10 +11060,13 @@ __global__ static void qwen4exp_qsa_attention_scores_kernel(
     }
     const uint32_t kv_head = head / (heads / kv_heads);
     const uint32_t kv_dim = kv_heads * head_dim;
+    const uint32_t col = kv_head * head_dim + d;
+    const float kvalue = kv_q8
+        ? qwen4exp_q8_cache_value((const cuda_block_q8_0 *)k_cache,
+                                  kv_dim >> 5u, (uint32_t)token, col)
+        : ((const float *)k_cache)[(uint64_t)(uint32_t)token * kv_dim + col];
     const float product =
-        query[((uint64_t)row * heads + head) * head_dim + d] *
-        k_cache[(uint64_t)(uint32_t)token * kv_dim +
-                (uint64_t)kv_head * head_dim + d];
+        query[((uint64_t)row * heads + head) * head_dim + d] * kvalue;
     extern __shared__ float partial[];
     partial[d] = product;
     __syncthreads();
@@ -11091,10 +11141,10 @@ __global__ static void qwen4exp_qsa_attention_scores_gqa12_kernel(
 }
 
 __global__ static void qwen4exp_qsa_attention_reduce_kernel(
-        float *out, float *scores, const float *gate, const float *v_cache,
+        float *out, float *scores, const float *gate, const void *v_cache,
         const int32_t *selected, const uint32_t *counts,
         uint32_t heads, uint32_t kv_heads, uint32_t head_dim,
-        uint32_t selected_cap) {
+        uint32_t selected_cap, uint32_t kv_q8) {
     const uint64_t head_row = blockIdx.x;
     const uint32_t head = (uint32_t)(head_row % heads);
     const uint32_t row = (uint32_t)(head_row / heads);
@@ -11131,9 +11181,12 @@ __global__ static void qwen4exp_qsa_attention_reduce_kernel(
     for (uint32_t slot = 0; slot < count; slot++) {
         const uint32_t token =
             (uint32_t)selected[(uint64_t)row * selected_cap + slot];
-        value += scores[score_base + slot] * inv_sum *
-            v_cache[(uint64_t)token * kv_dim +
-                    (uint64_t)kv_head * head_dim + d];
+        const uint32_t col = kv_head * head_dim + d;
+        const float vvalue = kv_q8
+            ? qwen4exp_q8_cache_value((const cuda_block_q8_0 *)v_cache,
+                                      kv_dim >> 5u, token, col)
+            : ((const float *)v_cache)[(uint64_t)token * kv_dim + col];
+        value += scores[score_base + slot] * inv_sum * vvalue;
     }
     const uint64_t at = head_row * head_dim + d;
     const float gate_value = gate[at];
@@ -28845,23 +28898,36 @@ extern "C" int ds4_gpu_qwen4exp_qsa_store_kv_tensor(
         ds4_gpu_tensor *k_cache, ds4_gpu_tensor *v_cache,
         const ds4_gpu_tensor *key, const ds4_gpu_tensor *value,
         uint32_t rows, uint32_t pos0, uint32_t cache_cap,
-        uint32_t kv_heads, uint32_t head_dim) {
+        uint32_t kv_heads, uint32_t head_dim, uint32_t kv_q8) {
     if (!k_cache || !v_cache || !key || !value || rows == 0u ||
         kv_heads == 0u || head_dim == 0u || pos0 > cache_cap ||
-        rows > cache_cap - pos0 || k_cache->ptr == v_cache->ptr) {
+        rows > cache_cap - pos0 || k_cache->ptr == v_cache->ptr ||
+        (kv_q8 && (head_dim & 31u) != 0u)) {
         return 0;
     }
     const uint64_t kv_dim = (uint64_t)kv_heads * head_dim;
     const uint64_t count = (uint64_t)rows * kv_dim;
     const uint64_t cache_values = (uint64_t)cache_cap * kv_dim;
+    const uint64_t cache_bytes = kv_q8
+        ? (cache_values / 32u) * sizeof(cuda_block_q8_0)
+        : cache_values * sizeof(float);
     if (kv_dim > UINT32_MAX || count > UINT64_MAX / sizeof(float) ||
-        cache_values > UINT64_MAX / sizeof(float) ||
         (count + 255u) / 256u > (uint64_t)INT_MAX ||
         key->bytes < count * sizeof(float) ||
         value->bytes < count * sizeof(float) ||
-        k_cache->bytes < cache_values * sizeof(float) ||
-        v_cache->bytes < cache_values * sizeof(float)) {
+        k_cache->bytes < cache_bytes ||
+        v_cache->bytes < cache_bytes) {
         return 0;
+    }
+    if (kv_q8) {
+        const uint64_t blocks = count / 32u;
+        qwen4exp_qsa_store_kv_q8_kernel<<<
+            (blocks + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
+            (cuda_block_q8_0 *)k_cache->ptr,
+            (cuda_block_q8_0 *)v_cache->ptr,
+            (const float *)key->ptr, (const float *)value->ptr,
+            pos0, (uint32_t)kv_dim, rows);
+        return cuda_ok(cudaGetLastError(), "Qwen4Exp QSA KV q8 store launch");
     }
     qwen4exp_qsa_store_kv_kernel<<<
         (count + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
@@ -29199,32 +29265,38 @@ extern "C" int ds4_gpu_qwen4exp_qsa_attention_tensor(
         const ds4_gpu_tensor *k_cache, const ds4_gpu_tensor *v_cache,
         const ds4_gpu_tensor *selected, const ds4_gpu_tensor *counts,
         uint32_t rows, uint32_t heads, uint32_t kv_heads,
-        uint32_t head_dim, uint32_t selected_cap, uint32_t cache_cap) {
+        uint32_t head_dim, uint32_t selected_cap, uint32_t cache_cap,
+        uint32_t kv_q8) {
     if (!out || !score_scratch || !query || !gate || !k_cache || !v_cache ||
         !selected || !counts || rows == 0u || heads == 0u || kv_heads == 0u ||
         heads % kv_heads != 0u || head_dim == 0u || head_dim > 1024u ||
         (head_dim & (head_dim - 1u)) != 0u || selected_cap == 0u ||
-        cache_cap == 0u) {
+        cache_cap == 0u || (kv_q8 && (head_dim & 31u) != 0u)) {
         return 0;
     }
     const bool fused = qsa_fused_applies(rows, heads, kv_heads, head_dim);
+    /* The 24-head fused/gqa12 lanes are Qwen3.8's F32 shape; the 35B q8
+     * lane only uses the generic per-(row,head) kernels. */
+    if (kv_q8 && (fused || heads == 24u)) { return 0; }
     const uint64_t values = (uint64_t)rows * heads * head_dim;
     const uint64_t score_count = (uint64_t)rows * heads * selected_cap;
     const uint64_t selected_count = (uint64_t)rows * selected_cap;
     const uint64_t cache_values =
         (uint64_t)cache_cap * kv_heads * head_dim;
+    const uint64_t cache_bytes = kv_q8
+        ? (cache_values / 32u) * sizeof(cuda_block_q8_0)
+        : cache_values * sizeof(float);
     if (values > UINT64_MAX / sizeof(float) ||
         score_count > UINT64_MAX / sizeof(float) ||
         selected_count > UINT64_MAX / sizeof(int32_t) ||
-        cache_values > UINT64_MAX / sizeof(float) ||
         out->bytes < values * sizeof(float) ||
         query->bytes < values * sizeof(float) ||
         gate->bytes < values * sizeof(float) ||
         (!fused && score_scratch->bytes < score_count * sizeof(float)) ||
         selected->bytes < selected_count * sizeof(int32_t) ||
         counts->bytes < (uint64_t)rows * sizeof(uint32_t) ||
-        k_cache->bytes < cache_values * sizeof(float) ||
-        v_cache->bytes < cache_values * sizeof(float)) {
+        k_cache->bytes < cache_bytes ||
+        v_cache->bytes < cache_bytes) {
         return 0;
     }
     if (fused) {
@@ -29260,9 +29332,9 @@ extern "C" int ds4_gpu_qwen4exp_qsa_attention_tensor(
             score_grid, head_dim, head_dim * sizeof(float),
             ds4_current_stream()>>>(
             (float *)score_scratch->ptr, (const float *)query->ptr,
-            (const float *)k_cache->ptr, (const int32_t *)selected->ptr,
+            k_cache->ptr, (const int32_t *)selected->ptr,
             (const uint32_t *)counts->ptr, rows, heads, kv_heads,
-            head_dim, selected_cap, cache_cap);
+            head_dim, selected_cap, cache_cap, kv_q8);
     }
     if (!cuda_ok(cudaGetLastError(), "Qwen4Exp QSA attention scores launch"))
         return 0;
@@ -29309,10 +29381,10 @@ extern "C" int ds4_gpu_qwen4exp_qsa_attention_tensor(
             rows * heads, head_dim, head_dim * sizeof(float),
             ds4_current_stream()>>>(
             (float *)out->ptr, (float *)score_scratch->ptr,
-            (const float *)gate->ptr, (const float *)v_cache->ptr,
+            (const float *)gate->ptr, v_cache->ptr,
             (const int32_t *)selected->ptr,
             (const uint32_t *)counts->ptr, heads, kv_heads, head_dim,
-            selected_cap);
+            selected_cap, kv_q8);
     }
     return cuda_ok(cudaGetLastError(), "Qwen4Exp QSA attention reduce launch");
 }

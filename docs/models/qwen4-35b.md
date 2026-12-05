@@ -10,11 +10,12 @@ converted artifact `Qwen4-35B-A3B-MQ-Q4K.gguf`
 tokenizer check. On one 12 GiB RTX 4070 SUPER the text model now serves
 from a bounded device expert pool plus device-resident dense weights:
 at 4K with a 6,144 MiB pool, 255 tokens take 6.94 s against 42.87 s on
-the mapped lane (6.2x, byte-identical text, 93.2% hit). 32K admits with
-a 4,096 MiB pool; 128K is blocked by the F32 QSA KV, and its q8_0 form
-is the next unit. Vision, video and audio are deferred by operator
-instruction; the vision tower is inventoried but not converted, and
-this checkpoint has no audio tower.
+the mapped lane (6.2x, byte-identical text, 93.2% hit). A q8_0 QSA KV
+(`DS4_QWEN4_KV=q8_0`) admits 128K with a 4,608 MiB pool at 9,619 MiB
+peak, and 32K keeps the 6,144 MiB pool. The index caches are still F32.
+Vision, video and audio are deferred by operator instruction; the vision
+tower is inventoried but not converted, and this checkpoint has no audio
+tower.
 
 ## Release
 
@@ -54,8 +55,15 @@ mandatory on a discrete card: the automatic eager pass is
 integrated-only. `DS4_QWEN4_NO_RESIDENT_DENSE=1` keeps them mapped.
 Decode only; a prefill width keeps the mapped path. The lane needs
 `DS4_MEM_FLOOR_GB=1` and `DS4_SESSION_GRAPH_HEADROOM_MB=256` to admit
-the 12 GiB shape. Numbers and the admission frontier are in
-[the Phase 5 evidence](../../evidence/campaigns/2026-12/qwen4-35b-phase5-expert-cache.md).
+the 12 GiB shape.
+
+`DS4_QWEN4_KV=q8_0` stores the main QSA K/V rows as GGUF Q8_0 blocks
+(the llama.cpp `-ctk/-ctv` shape); the index caches stay F32. It cuts the
+128K graph from 6.08 GiB to 2.41 GiB, which is what admits 128K.
+128K uses a 4,608 MiB pool; 32K keeps 6,144 MiB. Numbers, the pool
+frontier and the numerical gate are in
+[the Phase 5 evidence](../../evidence/campaigns/2026-12/qwen4-35b-phase5-expert-cache.md)
+and [the q8_0 KV evidence](../../evidence/campaigns/2026-12/qwen4-35b-phase5b-q8-kv.md).
 
 ## Tensor contract
 

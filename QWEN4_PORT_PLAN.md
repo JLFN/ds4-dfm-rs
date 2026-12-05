@@ -1,10 +1,12 @@
 # Qwen4-35B-A3B port to ds4-dfm-rs
 
-Status: Phases 1-4 complete; Phase 5 first cut complete (a bounded
-device expert pool plus device-resident dense weights; 4K serves 6.2x
-faster and byte-identical to the mapped lane, 32K admits with a 4 GiB
-pool, 128K is blocked by the F32 QSA KV). The multimodal phases below
-are open, deferred by operator instruction.
+Status: Phases 1-4 complete; Phase 5 complete for text (bounded device
+expert pool, device-resident dense weights, and a q8_0 QSA KV). 4K
+serves 6.2x faster and byte-identical to the mapped lane; 32K keeps the
+6,144 MiB pool; 128K admits with a 4,608 MiB pool and q8_0 KV at 9,619
+MiB peak. The index caches and long-prompt prefill are the remaining
+Phase 5 measurements. The multimodal phases below are open, deferred by
+operator instruction.
 Branch Qwen4, worktree /data/ds4-dfm-rs-qwen4
 Base: origin/main 8ae78ebc (Merge PR #163, Gemma4-Hvq)
 Owner: the open-grok session receiving this file
@@ -203,14 +205,13 @@ README.md; docs/models/qwen4-35b.md.
 5. Acceptance: 128K admits on the 12 GiB card; text and image parity against
    the resident run; no OOM; measured numbers in docs/evidence/.
 
-Status: first cut landed (`ds4_qwen4_cache.inc`). Decode is 6.2x faster at
-4K with a 6,144 MiB pool (93.2% hit, byte-identical text); 32K admits
-with a 4,096 MiB pool at 9,391 MiB peak. 128K is blocked by the F32 QSA
-KV (6.08 GiB graph at 128K against 2.93 GiB free), not by the pool. The
-next unit is q8_0 KV for the QSA k/v caches and the raw/pooled index
-caches, the llama.cpp cell-type contract; then re-pick the pool size that
-admits 128K. Evidence:
-docs/evidence/campaigns/2026-12/qwen4-35b-phase5-expert-cache.md.
+Status: landed. Decode is 6.2x faster at 4K with a 6,144 MiB pool (93.2%
+hit, byte-identical text); 32K keeps 6,144 MiB (11,083 MiB peak); 128K
+admits with a 4,608 MiB pool and `DS4_QWEN4_KV=q8_0` at 9,619 MiB peak.
+The main K/V pair is q8_0; the index caches stay F32 (0.78 GiB at 128K)
+and are the next term. Evidence:
+docs/evidence/campaigns/2026-12/qwen4-35b-phase5-expert-cache.md and
+qwen4-35b-phase5b-q8-kv.md.
 
 ## Phase 6: open-grok integration
 

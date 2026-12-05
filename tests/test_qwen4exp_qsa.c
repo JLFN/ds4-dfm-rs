@@ -483,7 +483,7 @@ static void profile_qsa_attention(void) {
     REQUIRE(ds4_gpu_qwen4exp_qsa_attention_tensor(
                 out, scores, query, gate, k_cache, v_cache, tokens, dcounts,
                 profile_rows, HEADS, KV_HEADS, HEAD_DIM, profile_selected,
-                profile_cache),
+                profile_cache, 0u),
             "QSA production profile launch");
     REQUIRE(ds4_gpu_synchronize(), "QSA production profile sync");
     float edge[2] = {0.0f, 0.0f};
@@ -909,7 +909,7 @@ int main(void) {
             "QSA main key RoPE");
     REQUIRE(ds4_gpu_qwen4exp_qsa_store_kv_tensor(
                 dkcache, dvcache, dkey, dvalue, ROWS, POS0, CACHE_CAP,
-                KV_HEADS, HEAD_DIM),
+                KV_HEADS, HEAD_DIM, 0u),
             "QSA KV store");
     /* Fused attention never writes the score scratch; the split scorer
      * fills every slot.  Poison the buffer so a sticky kill switch cannot
@@ -925,7 +925,7 @@ int main(void) {
     REQUIRE(ds4_gpu_qwen4exp_qsa_attention_tensor(
                 dout, dattn_scores, dquery, dgate, dkcache, dvcache,
                 dtokens, dcounts, ROWS, HEADS, KV_HEADS, HEAD_DIM,
-                SELECTED_CAP, CACHE_CAP),
+                SELECTED_CAP, CACHE_CAP, 0u),
             "QSA selected attention");
     read_f32(dattn_scores, scratch_got, attn_score_count,
              "QSA fused score-scratch download");
@@ -954,7 +954,7 @@ int main(void) {
         REQUIRE(ds4_gpu_qwen4exp_qsa_attention_tensor(
                     dout, dattn_scores, dquery, dgate, dkcache, dvcache,
                     dtokens, dcounts, ROWS, HEADS, KV_HEADS, HEAD_DIM,
-                    SELECTED_CAP, CACHE_CAP),
+                    SELECTED_CAP, CACHE_CAP, 0u),
                 "QSA selected attention (per-slot scorer)");
         unsetenv("DS4_QWEN_QSA_NO_FUSED");
         read_f32(dattn_scores, scratch_got, attn_score_count,
@@ -981,7 +981,7 @@ int main(void) {
         REQUIRE(ds4_gpu_qwen4exp_qsa_attention_tensor(
                     dout, dattn_scores, dquery, dgate, dkcache, dvcache,
                     dtokens, dcounts, ROWS, HEADS, KV_HEADS, HEAD_DIM,
-                    SELECTED_CAP, CACHE_CAP),
+                    SELECTED_CAP, CACHE_CAP, 0u),
                 "QSA selected attention (PV 6x2)");
         unsetenv("DS4_QWEN_QSA_PV6X2");
         read_f32(dattn_scores, scratch_got, attn_score_count,
@@ -1007,7 +1007,7 @@ int main(void) {
         REQUIRE(ds4_gpu_qwen4exp_qsa_attention_tensor(
                     dout, dattn_scores, dquery, dgate, dkcache, dvcache,
                     dtokens, dcounts, decode_rows, HEADS, KV_HEADS, HEAD_DIM,
-                    SELECTED_CAP, CACHE_CAP),
+                    SELECTED_CAP, CACHE_CAP, 0u),
                 "QSA selected attention (decode split reduce)");
         read_f32(dout, split_got, decode_count, "QSA split attention download");
         compare_f32("QSA decode split reduce vs reference",
@@ -1017,7 +1017,7 @@ int main(void) {
         REQUIRE(ds4_gpu_qwen4exp_qsa_attention_tensor(
                     dout, dattn_scores, dquery, dgate, dkcache, dvcache,
                     dtokens, dcounts, decode_rows, HEADS, KV_HEADS, HEAD_DIM,
-                    SELECTED_CAP, CACHE_CAP),
+                    SELECTED_CAP, CACHE_CAP, 0u),
                 "QSA selected attention (serial reduce)");
         unsetenv("DS4_QWEN_QSA_NO_SPLIT_REDUCE");
         read_f32(dout, serial_got, decode_count, "QSA serial attention download");
@@ -1032,7 +1032,7 @@ int main(void) {
             "QSA split rejects aliased outputs");
     REQUIRE(!ds4_gpu_qwen4exp_qsa_store_kv_tensor(
                 dkcache, dkcache, dkey, dvalue, ROWS, POS0, CACHE_CAP,
-                KV_HEADS, HEAD_DIM),
+                KV_HEADS, HEAD_DIM, 0u),
             "QSA KV store rejects aliased caches");
     REQUIRE(ds4_gpu_synchronize(), "final QSA synchronization");
 
