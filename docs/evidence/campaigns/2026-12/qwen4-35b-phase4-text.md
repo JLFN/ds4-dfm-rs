@@ -79,10 +79,11 @@ the QSA failure was found by stage-tagging the first prefill.
 ## Package
 
 The HF package at
-`/app/qwen4-35B-art/hf/Qwen4-35B-A3B-Mixed-Quant-SSD-PLE-GGUF` still
-holds the earlier v1 GGUF (sha `17805737...`), which fails the layout
-audit. It must be replaced with the v2 file before any publication; the
-handoff §6 lists the steps. Nothing was uploaded.
+`/app/qwen4-35B-art/hf/Qwen4-35B-A3B-Mixed-Quant-SSD-PLE-GGUF` was
+replaced with the v2 file and its metadata, README and tooling were
+refreshed. `reproduction/scripts/verify_artifact.py .` re-hashed the GGUF
+and all four PLE bins and printed `artifact verified`. Nothing was
+uploaded.
 
 ## Next
 
