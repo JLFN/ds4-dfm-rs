@@ -191,6 +191,10 @@ and the real headers):
 ## Commands
 
 ```bash
+# header cache (tensor name -> shard, shape, byte range); reads no payload
+python3 read_headers.py --model-dir /data/qwen4-35B-src/checkpoint \
+  --out /data/qwen4-35B-src/meta/safetensors-headers.json
+
 # source map and sidecar plan (no weights needed)
 python3 source_map.py --meta-dir /data/qwen4-35B-src/meta \
   --headers /data/qwen4-35B-src/meta/safetensors-headers.json \
