@@ -258,6 +258,9 @@ pub struct EngineFacts {
     /// VRAM the native open allocates before any session exists
     /// (gemma4_stream_alloc). Charged through the quote's expert_cache term.
     pub gemma4_pool_bytes: Option<u64>,
+    /// Qwen4-35B's routing-driven slot pool (DS4_QWEN4_MOE_CACHE_MIB): the
+    /// same shape for the Q4_K routed experts. Charged through expert_cache.
+    pub qwen4_pool_bytes: Option<u64>,
     pub per_bank_bytes: Option<u64>,
     pub mtp_state_bytes: Option<u64>,
     pub scratch_bytes: Option<u64>,
@@ -2580,7 +2583,8 @@ fn serving_quote(req: &ServingRequest, facts: &EngineFacts, banks: u32) -> Optio
         expert_cache: facts
             .ssd_cache_bytes
             .unwrap_or(0)
-            .saturating_add(facts.gemma4_pool_bytes.unwrap_or(0)),
+            .saturating_add(facts.gemma4_pool_bytes.unwrap_or(0))
+            .saturating_add(facts.qwen4_pool_bytes.unwrap_or(0)),
         expert_staging: facts.ssd_staging_bytes.unwrap_or(0),
         expert_metadata: facts.ssd_metadata_bytes.unwrap_or(0),
         per_bank: facts.per_bank_bytes.unwrap_or(0),
