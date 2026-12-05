@@ -5948,6 +5948,9 @@ typedef struct {
  * the graph borrows it; the option is off unless --ssd-streaming asked for
  * it, and no family default turns it on. */
 typedef struct ds4_gemma4_stream ds4_gemma4_stream;
+/* Qwen4-35B routed-expert cache (ds4_qwen4_cache.inc); the engine owns it and
+ * the graph borrows it. */
+struct ds4_qwen4_cache;
 
 typedef struct {
     ds4_tensor *norm[7];
@@ -6025,6 +6028,9 @@ typedef struct {
     /* Gemma-4 SSD expert cache, owned by the engine; NULL when the option is
      * off. The graph stages the selected experts through it. */
     ds4_gemma4_stream *gemma4_stream;
+    /* Qwen4-35B bounded routed-expert cache, owned by the engine; NULL when
+     * DS4_QWEN4_MOE_CACHE_MIB is unset. */
+    struct ds4_qwen4_cache *qwen4_cache;
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__)
     ds4_gvq_model *glmvq_gpu;
 #endif
@@ -10628,6 +10634,9 @@ static void weights_bind_glm53(ds4_weights *w, const ds4_model *m) {
 #include "ds4_ernie55_bind.inc"
 #include "ds4_k2h_bind.inc"
 #include "ds4_hy4_bind.inc"
+/* Qwen4-35B routed-expert cache (--moe-cache-mib shape). Included here so
+ * the MoE step below sees it; the engine owns one and the graph borrows it. */
+#include "ds4_qwen4_cache.inc"
 
 static ds4_tensor *inkling_tensor(const ds4_model *m, const char *prefix,
                                   const char *suffix) {
@@ -26687,6 +26696,8 @@ typedef struct {
     /* Set by qwen4exp_moe_down_main when the fused MMQ entry already
      * folded the 128-column tail into routed_down. */
     bool tail_fused;
+    /* Borrowed from the engine; NULL unless the decode cache lane is on. */
+    struct ds4_qwen4_cache *cache;
     uint64_t bytes;
 } ds4_qwen_moe_ws;
 
@@ -26792,7 +26803,9 @@ static bool qwen4exp_moe_down_main(
         const ds4_model       *model,
         const ds4_layer_weights *layer,
         uint32_t               n_tokens,
-        bool                   fuse_tail) {
+        bool                   fuse_tail,
+        bool                   slot_weights,
+        uint32_t               il) {
     const uint32_t hidden = (uint32_t)layer->ffn_gate_inp->dim[0];
     const uint32_t n_expert = (uint32_t)layer->ffn_gate_inp->dim[1];
     const uint32_t expert_ff = (uint32_t)layer->ffn_gate_exps->dim[1];
@@ -26800,7 +26813,7 @@ static bool qwen4exp_moe_down_main(
     const uint32_t tail_dim = layer->ffn_down_exps_tail
         ? (uint32_t)layer->ffn_down_exps_tail->dim[0] : 0u;
     const uint64_t assignments = (uint64_t)n_tokens * ws->n_used;
-    if (fuse_tail && layer->ffn_down_exps_tail &&
+    if (!slot_weights && fuse_tail && layer->ffn_down_exps_tail &&
         n_tokens >= QWEN4EXP_FUSED_DOWN_MIN_TOKENS &&
         ds4_gpu_qwen4exp_routed_down_fused_tensor(
             ws->routed_down, ws->routed_mid, ws->selected,
@@ -26816,14 +26829,20 @@ static bool qwen4exp_moe_down_main(
         ws->tail_fused = true;
         return true;
     }
-    return qwen4exp_moe_pack_main(ws, layer, n_tokens) &&
-           ds4_gpu_routed_matmul_bounded_tensor(
-               ws->routed_down, ws->routed_gate, ws->selected,
-               model->map, model->size,
-               layer->ffn_down_exps->abs_offset,
-               layer->ffn_down_exps->bytes,
-               layer->ffn_down_exps->type, main_dim, hidden,
-               n_expert, (uint32_t)assignments, 1u, n_tokens) != 0;
+    if (!qwen4exp_moe_pack_main(ws, layer, n_tokens)) { return false; }
+    return slot_weights
+        ? ds4_gpu_qwen4_moe_down_slots_tensor(
+              ws->routed_down, ws->routed_gate, ws->cache->slot_ids,
+              ws->cache->down, il, ws->cache->slots,
+              layer->ffn_down_exps->type, main_dim, hidden,
+              (uint32_t)assignments, n_tokens) != 0
+        : ds4_gpu_routed_matmul_bounded_tensor(
+              ws->routed_down, ws->routed_gate, ws->selected,
+              model->map, model->size,
+              layer->ffn_down_exps->abs_offset,
+              layer->ffn_down_exps->bytes,
+              layer->ffn_down_exps->type, main_dim, hidden,
+              n_expert, (uint32_t)assignments, 1u, n_tokens) != 0;
 }
 
 /* Fused expert-down straight from the routed gate / up rows: the weighted
@@ -26893,7 +26912,8 @@ static bool qwen4exp_moe_prepare(
         uint32_t               n_tokens,
         bool                   route_ready,
         bool                   defer_main,
-        bool                   fuse_tail) {
+        bool                   fuse_tail,
+        uint32_t               il) {
     if (!ws || !model || !layer || !input || !output || n_tokens == 0u ||
         n_tokens > ws->capacity ||
         ds4_gpu_tensor_ptr(input) == ds4_gpu_tensor_ptr(output) ||
@@ -26950,26 +26970,53 @@ static bool qwen4exp_moe_prepare(
         return false;
     }
 
-    if ((!route_ready && (!qwen4exp_row_stable_matmul_tensor(
+    if (!route_ready && (!qwen4exp_row_stable_matmul_tensor(
                 ws->router_logits, model, layer->ffn_gate_inp,
                 hidden, n_expert, input, n_tokens) ||
         !ds4_gpu_qwen4exp_softmax_topk_router_tensor(
                 ws->selected, ws->router_weights, ws->router_logits,
-                n_expert, n_used, n_tokens))) ||
-        !ds4_gpu_routed_gate_up_tensor(
-                ws->routed_gate, ws->routed_up, input, ws->selected,
-                model->map, model->size,
-                layer->ffn_gate_exps->abs_offset,
-                layer->ffn_gate_exps->bytes,
-                layer->ffn_up_exps->abs_offset,
-                layer->ffn_up_exps->bytes,
-                layer->ffn_gate_exps->type, hidden, expert_ff,
-                n_expert, n_tokens, n_used)) {
+                n_expert, n_used, n_tokens))) {
+        return false;
+    }
+    /* Decode lane: the bounded expert cache translates the selected ids
+     * into slot ids and fills what is missing. A prefill width, or a route
+     * shared with another bank, keeps the resident map path -- the same
+     * small-batch rule llama.cpp applies (docs/moe-cache.md). */
+    bool slot_weights = false;
+    if (ws->cache && n_tokens == 1u && !route_ready && !defer_main &&
+        il < ws->cache->n_layer) {
+        slot_weights = qwen4_cache_route(ws->cache, il, ws->selected);
+        if (!slot_weights) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                fprintf(stderr,
+                        "ds4: Qwen4 expert cache lookup failed at layer %u; "
+                        "using the resident map path\n", il);
+            }
+        }
+    }
+    const bool gate_up_ok = slot_weights
+        ? ds4_gpu_qwen4_moe_gate_up_slots_tensor(
+              ws->routed_gate, ws->routed_up, input, ws->cache->slot_ids,
+              ws->cache->gate, ws->cache->up, il, ws->cache->slots,
+              layer->ffn_gate_exps->type, hidden, expert_ff,
+              n_tokens, n_used)
+        : ds4_gpu_routed_gate_up_tensor(
+              ws->routed_gate, ws->routed_up, input, ws->selected,
+              model->map, model->size,
+              layer->ffn_gate_exps->abs_offset,
+              layer->ffn_gate_exps->bytes,
+              layer->ffn_up_exps->abs_offset,
+              layer->ffn_up_exps->bytes,
+              layer->ffn_gate_exps->type, hidden, expert_ff,
+              n_expert, n_tokens, n_used);
+    if (!gate_up_ok) {
         return false;
     }
     /* Prefill widths quantize the weighted SwiGLU straight into the fused
      * expert-down; every other path materializes routed_mid first. */
-    if (!defer_main && fuse_tail &&
+    if (!slot_weights && !defer_main && fuse_tail &&
         qwen4exp_moe_down_swiglu_fused(ws, model, layer, n_tokens)) {
         return true;
     }
@@ -26980,7 +27027,8 @@ static bool qwen4exp_moe_prepare(
     }
     return defer_main
         ? qwen4exp_moe_pack_main(ws, layer, n_tokens)
-        : qwen4exp_moe_down_main(ws, model, layer, n_tokens, fuse_tail);
+        : qwen4exp_moe_down_main(ws, model, layer, n_tokens, fuse_tail,
+                                 slot_weights, il);
 }
 
 static bool qwen4exp_moe_main_bank2(
@@ -27105,10 +27153,11 @@ static bool qwen4exp_moe_forward(
         const ds4_layer_weights *layer,
         const ds4_gpu_tensor  *input,
         ds4_gpu_tensor        *output,
-        uint32_t               n_tokens) {
+        uint32_t               n_tokens,
+        uint32_t               il) {
     return qwen4exp_moe_prepare(
                ws, model, layer, input, output, n_tokens, false, false,
-               /*fuse_tail=*/true) &&
+               /*fuse_tail=*/true, il) &&
            qwen4exp_moe_tail(ws, model, layer, n_tokens) &&
            qwen4exp_moe_finish(
                ws, model, layer, input, output, n_tokens);
@@ -27165,7 +27214,8 @@ static bool qwen4exp_moe_forward_bank2(
         ds4_gpu_tensor *const input[2],
         const ds4_gpu_tensor *row_input,
         ds4_gpu_tensor *const output[2],
-        uint32_t n_tokens) {
+        uint32_t n_tokens,
+        uint32_t il) {
     if (!ws || !ws[0] || !ws[1] || !model || !layer || !input ||
         !row_input || !output)
         return false;
@@ -27180,9 +27230,9 @@ static bool qwen4exp_moe_forward_bank2(
         ws[0]->expert_ff != ws[1]->expert_ff;
     if (scalar) {
         return qwen4exp_moe_forward(
-                   ws[0], model, layer, input[0], output[0], n_tokens) &&
+                   ws[0], model, layer, input[0], output[0], n_tokens, il) &&
                qwen4exp_moe_forward(
-                   ws[1], model, layer, input[1], output[1], n_tokens);
+                   ws[1], model, layer, input[1], output[1], n_tokens, il);
     }
     const uint32_t hidden = (uint32_t)layer->ffn_gate_inp->dim[0];
     const uint32_t n_expert = (uint32_t)layer->ffn_gate_inp->dim[1];
@@ -27214,10 +27264,10 @@ static bool qwen4exp_moe_forward_bank2(
         return false;
     return qwen4exp_moe_prepare(
                ws[0], model, layer, input[0], output[0], n_tokens,
-               topk_bank2, main_bank2, /*fuse_tail=*/false) &&
+               topk_bank2, main_bank2, /*fuse_tail=*/false, il) &&
            qwen4exp_moe_prepare(
                ws[1], model, layer, input[1], output[1], n_tokens,
-               topk_bank2, main_bank2, /*fuse_tail=*/false) &&
+               topk_bank2, main_bank2, /*fuse_tail=*/false, il) &&
            (!main_bank2 ||
             qwen4exp_moe_main_bank2(ws, model, layer, n_tokens)) &&
            ds4_gpu_qwen4exp_q5_0_tail_accum_bank2_tensor(
@@ -28288,6 +28338,7 @@ static bool qwen4exp_graph_alloc(ds4_qwen_gpu_graph *graph,
         qwen4exp_graph_free(graph);
         return false;
     }
+    graph->moe_ws.cache = weights->qwen4_cache;
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         const bool ok = ds4_qwen4exp_layer_is_full_attention(il)
             ? qwen4exp_qsa_state_alloc(
@@ -28970,7 +29021,7 @@ static bool qwen4exp_graph_mtp_step(
         "ffn-hc-mix");
     QWEN_MTP_REQUIRE(qwen4exp_moe_forward(
         &graph->moe_ws, model, layer, graph->hc.mixed,
-        graph->block, rows), "moe");
+        graph->block, rows, DS4_N_LAYER), "moe");
     QWEN_MTP_REQUIRE(qwen4exp_hc_finish(
         &graph->hc, current, graph->block, next, rows),
         "ffn-hc-inject");
@@ -29214,7 +29265,7 @@ static bool qwen4exp_graph_forward_chunk_impl(
 
         if (!qwen4exp_moe_forward(
                 &graph->moe_ws, model, layer, graph->hc.mixed,
-                graph->block, rows))
+                graph->block, rows, il))
             QWEN4_STAGE_FAIL("moe");
         const bool fuse_next = il + 1u < DS4_N_LAYER && il + 1u != 1u;
         if (fuse_next
@@ -29524,7 +29575,8 @@ static bool qwen4exp_graph_forward_decode_rows(
         }
         const bool moe_ok = input[0] && input[1] && output[0] && output[1] &&
             qwen4exp_moe_forward_bank2(
-                moe_ws, model, layer, input, scratch->hc.mixed, output, 1u);
+                moe_ws, model, layer, input, scratch->hc.mixed, output, 1u,
+                il);
         for (uint32_t r = 0u; r < rows; r++) {
             ds4_gpu_tensor_free(output[r]);
             ds4_gpu_tensor_free(input[r]);
@@ -38629,6 +38681,8 @@ struct ds4_engine {
     ds4_glm53_stream glm53_stream;
     /* Gemma-4's own bounded expert cache; NULL when --ssd-streaming is off. */
     ds4_gemma4_stream *gemma4_stream;
+    /* Qwen4-35B bounded routed-expert cache; NULL when the knob is unset. */
+    struct ds4_qwen4_cache *qwen4_cache;
     ds4_model vision_model;
     ds4_model audio_model;  /* MiMo VQ: the release's audio part. */
     ds4_glm53_vision_weights vision_weights;
@@ -75870,6 +75924,34 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             *out = NULL;
             return 1;
         }
+        /* Phase 5: the routed-expert cache is opt-in and Qwen4-35B-only.
+         * The knob sizes a per-layer device pool; the experts stay in the
+         * host map, so this allocation is the whole VRAM cost. */
+        if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4) {
+            const uint64_t qwen4_cache_bytes = qwen4_moe_cache_bytes();
+            if (qwen4_cache_bytes > 0) {
+                e->qwen4_cache = qwen4_cache_create(
+                    &e->model, &e->weights, qwen4_cache_bytes);
+                if (!e->qwen4_cache) {
+                    fprintf(stderr,
+                            "ds4: cannot build the Qwen4 expert cache "
+                            "(DS4_QWEN4_MOE_CACHE_MIB=%llu)\n",
+                            (unsigned long long)(qwen4_cache_bytes >> 20));
+                    ds4_engine_close(e);
+                    *out = NULL;
+                    return 1;
+                }
+                e->weights.qwen4_cache = e->qwen4_cache;
+                /* The 12 GiB lane: the dense weights must be device-resident
+                 * or every token pays ~3.2 GiB of PCIe traffic and the pool
+                 * gain disappears. */
+                if (!qwen4_cache_promote_dense(e->qwen4_cache)) {
+                    ds4_engine_close(e);
+                    *out = NULL;
+                    return 1;
+                }
+            }
+        }
         if (e->mtp_ready &&
             !ds4_gpu_set_model_map_range(e->mtp_model.map,
                                            e->mtp_model.size,
@@ -76608,6 +76690,10 @@ void ds4_engine_close(ds4_engine *e) {
     /* The Gemma stream borrows the model map and the weight plan. */
     gemma4_stream_free(e->gemma4_stream);
     e->gemma4_stream = NULL;
+    /* The Qwen4 expert cache borrows the map and the layer table too. */
+    qwen4_cache_report(e->qwen4_cache);
+    qwen4_cache_free(e->qwen4_cache);
+    e->qwen4_cache = NULL;
 #endif
     weights_free(&e->weights);
     vocab_free(&e->vocab);

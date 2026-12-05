@@ -285,6 +285,12 @@ static void cuda_mem_note_free(int cls, int dom, uint64_t requested,
  * without an engine); serving boots reconcile it at zero. */
 static ds4_model_source_table g_model_srcs;
 static uint8_t g_model_needs_device_copy[DS4_MSRC_MAX];
+/* The explicit discrete dense lane (ds4_gpu_cache_model_range_explicit)
+ * keeps its own claim base: g_model_range_bytes already holds the whole
+ * host-PINNED map on a discrete boot, which is host memory. Counting it
+ * against the live device answer refused every dense span. */
+static int g_explicit_promote_active;
+static uint64_t g_explicit_promote_bytes;
 static uint64_t g_model_cache_bytes[DS4_MSRC_MAX];
 static ds4_mem_cell
     g_mem_src_census[DS4_MSRC_MAX + 1][DS4_MEMC__COUNT][DS4_MEMD__COUNT];
@@ -1968,8 +1974,11 @@ static const char *cuda_model_range_populate_device_copy(const void *model_map,
     mcl.requester = DS4_GOVC_ENGINE_BOOT;
     mcl.memc = DS4_MEMC_WEIGHT_SPAN;
     mcl.domain = DS4_MEMD_UNIFIED_DEVICE;
-    mcl.proposed_outstanding = g_model_range_bytes + bytes;
-    mcl.operation_transient = g_model_plan_frozen ? bytes : 0;
+    mcl.proposed_outstanding = (g_explicit_promote_active
+                                    ? g_explicit_promote_bytes + bytes
+                                    : g_model_range_bytes + bytes);
+    mcl.operation_transient =
+        (g_model_plan_frozen || g_explicit_promote_active) ? 0 : bytes;
     if (ds4_gov_governed_check("cold_materialize", &mcl, DS4_GOV_ADMIT)
             != DS4_GOV_ADMIT) {
         return cuda_model_direct_fallback_ptr(model_map, offset);
@@ -7561,6 +7570,32 @@ extern "C" int ds4_gpu_materialize_model_plan(const void *model_map,
             (unsigned long long)counts[DS4_RESUNIT_LAZY_DEFERRED],
             (unsigned long long)counts[DS4_RESUNIT_FAILED]);
     return failed ? 0 : 1;
+}
+
+/* Explicit device copy for a discrete card. The automatic tier refuses
+ * there by design (the integrated materializer owns that policy); the Qwen4
+ * dense-resident lane asks for its non-expert spans by name. Same populate
+ * path, same governed budget, and the published range wins every later
+ * cuda_model_range_ptr lookup over the registered mapped pointer. */
+extern "C" int ds4_gpu_cache_model_range_explicit(const void *model_map,
+        uint64_t model_size, uint64_t offset, uint64_t bytes,
+        const char *label) {
+    if (!model_map || bytes == 0) return 2;
+    if (offset > model_size || bytes > model_size - offset) return 0;
+    if (g_model_device_owned) return 2;
+    /* No g_model_range_bytes budget here: on a discrete card that counter
+     * already holds the whole host-PINNED map, which is host memory, not
+     * device residency. The true bound is cudaMalloc below; a failure
+     * degrades to the mapped pointer and reports rc 2. */
+    const char *p = NULL;
+    g_explicit_promote_active = 1;
+    p = cuda_model_range_populate_device_copy(
+        model_map, offset, bytes, label ? label : "dense_tensor");
+    g_explicit_promote_active = 0;
+    if (!p) return 0;
+    if (p == (const char *)model_map + offset) return 2;
+    g_explicit_promote_bytes += bytes;
+    return 1;
 }
 
 /* DFM remainder walk helper.  Unit-table materialize skips EXPERT_COLD
@@ -34251,7 +34286,8 @@ static int routed_matmul_tensor_impl(
         uint32_t                max_rows_per_expert,
         enum ds4_routed_out     out_policy,
         const ds4_gpu_tensor *up = nullptr,
-        RoutedAct              activation = RoutedAct::Mimo) {
+        RoutedAct              activation = RoutedAct::Mimo,
+        const char            *weights_override = nullptr) {
     if (!out || !x || !ids || !model_map || in_dim == 0u ||
         out_dim == 0u || n_expert == 0u ||
         n_tokens == 0u || n_expert_used == 0u ||
@@ -34316,8 +34352,10 @@ static int routed_matmul_tensor_impl(
      * VMM hole (IMA on Inkling w13 after --repack-iq2-aligned). */
     const bool use_vec = assignments <= DS4_ROUTED_VEC_MAX_ROWS;
     int iq2_soa = 0;
-    const char *weights = NULL;
-    if (weight_type == 16u) {
+    /* A slot table is a device buffer already in the expert layout; the
+     * Qwen4 cache passes it here so the same kernels read it unchanged. */
+    const char *weights = weights_override;
+    if (!weights && weight_type == 16u) {
         const uint64_t al_bytes = ds4_mmq_iq2_xxs_aligned_bytes(
             (int)out_dim, (int)in_dim, (int)n_expert);
         const char *art = al_bytes
@@ -34336,7 +34374,7 @@ static int routed_matmul_tensor_impl(
                 0, art, weight_offset, weight_bytes,
                 out_dim, in_dim, n_expert, ds4_current_stream());
         }
-    } else if (weight_type == 17u) {
+    } else if (!weights && weight_type == 17u) {
         const uint64_t al_bytes = ds4_mmq_iq2_xs_aligned_bytes(
             (int)out_dim, (int)in_dim, (int)n_expert);
         const char *art = al_bytes
@@ -34579,6 +34617,126 @@ extern "C" int ds4_gpu_routed_matmul_bounded_tensor(
         out, x, ids, model_map, model_size, weight_offset, weight_bytes,
         weight_type, in_dim, out_dim, n_expert, n_tokens, n_expert_used,
         max_rows_per_expert, DS4_ROUTED_OUT_SANITIZE);
+}
+
+/* Bytes of one expert slice in a slot table. Mirrors the routed-matmul
+ * type table (ds4_cuda.cu:34326) so a slot id and an expert id address
+ * identically sized slices. */
+static uint64_t qwen4_slots_expert_bytes(uint32_t weight_type,
+                                         uint32_t in_dim,
+                                         uint32_t out_dim) {
+    uint32_t block_size = 0u;
+    uint32_t block_width = 256u;
+    switch (weight_type) {
+    case 6u:  block_size = 22u;  block_width = 32u; break; /* Q5_0 */
+    case 8u:  block_size = 34u;  block_width = 32u; break; /* Q8_0 */
+    case 10u: block_size = 84u;  break;                    /* Q2_K */
+    case 11u: block_size = 110u; break;                    /* Q3_K */
+    case 12u: block_size = 144u; break;                    /* Q4_K */
+    case 13u: block_size = 176u; break;                    /* Q5_K */
+    case 14u: block_size = 210u; break;                    /* Q6_K */
+    case 16u: block_size = 66u;  break;                    /* IQ2_XXS */
+    case 17u: block_size = 74u;  break;                    /* IQ2_XS */
+    case 19u: block_size = 50u;  break;                    /* IQ1_S */
+    case 29u: block_size = 56u;  break;                    /* IQ1_M */
+    default: return 0;
+    }
+    if (in_dim % block_width != 0u) { return 0; }
+    return (uint64_t)out_dim * (in_dim / block_width) * block_size;
+}
+
+/* Qwen4-35B bounded expert cache, gate/up half. The slot table is a device
+ * buffer whose per-layer window holds slots_per_layer expert slices; ids
+ * are local slot ids. Q4_K decode takes the paired mmvq, everything else
+ * falls back to the two single projections. */
+extern "C" int ds4_gpu_qwen4_moe_gate_up_slots_tensor(
+        ds4_gpu_tensor       *gate,
+        ds4_gpu_tensor       *up,
+        const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *ids,
+        const ds4_gpu_tensor *gate_table,
+        const ds4_gpu_tensor *up_table,
+        uint32_t                layer,
+        uint32_t                slots_per_layer,
+        uint32_t                weight_type,
+        uint32_t                in_dim,
+        uint32_t                out_dim,
+        uint32_t                n_tokens,
+        uint32_t                n_expert_used) {
+    if (!gate || !up || !x || !ids || !gate_table || !up_table ||
+        n_tokens == 0u || n_expert_used == 0u || slots_per_layer == 0u) {
+        return 0;
+    }
+    const uint64_t expert_bytes =
+        qwen4_slots_expert_bytes(weight_type, in_dim, out_dim);
+    const uint64_t layer_bytes =
+        (uint64_t)layer * slots_per_layer * expert_bytes;
+    const uint64_t window_bytes = (uint64_t)slots_per_layer * expert_bytes;
+    if (!expert_bytes || layer_bytes > gate_table->bytes ||
+        gate_table->bytes - layer_bytes < window_bytes ||
+        layer_bytes > up_table->bytes ||
+        up_table->bytes - layer_bytes < window_bytes ||
+        ids->bytes < (uint64_t)n_tokens * n_expert_used * sizeof(int32_t)) {
+        return 0;
+    }
+    const char *gb = (const char *)gate_table->ptr + layer_bytes;
+    const char *ub = (const char *)up_table->ptr + layer_bytes;
+    if (weight_type == 12u && n_tokens == 1u) {
+        const int rc = ds4_mmq_q4_K_moe_pair_raw_vec(
+            gb, ub, (const float *)x->ptr, (const int32_t *)ids->ptr,
+            (float *)gate->ptr, (float *)up->ptr,
+            (int)out_dim, (int)in_dim, 1, (int)slots_per_layer,
+            (int)n_expert_used, ds4_mmq_stream_for_call());
+        if (rc == 0) {
+            return cuda_ok(cudaGetLastError(), "Qwen4 slot gate/up pair");
+        }
+    }
+    return routed_matmul_tensor_impl(
+               gate, x, ids, gb, gate_table->bytes, 0u, gate_table->bytes,
+               weight_type, in_dim, out_dim, slots_per_layer, n_tokens,
+               n_expert_used, 0u, DS4_ROUTED_OUT_SANITIZE, nullptr,
+               RoutedAct::Mimo, gb) &&
+           routed_matmul_tensor_impl(
+               up, x, ids, ub, up_table->bytes, 0u, up_table->bytes,
+               weight_type, in_dim, out_dim, slots_per_layer, n_tokens,
+               n_expert_used, 0u, DS4_ROUTED_OUT_SANITIZE, nullptr,
+               RoutedAct::Mimo, ub);
+}
+
+/* Qwen4-35B bounded expert cache, expert-down half. Assignment-major like
+ * the resident bounded call: assignments = tokens * n_used, one id each. */
+extern "C" int ds4_gpu_qwen4_moe_down_slots_tensor(
+        ds4_gpu_tensor       *out,
+        const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *ids,
+        const ds4_gpu_tensor *table,
+        uint32_t                layer,
+        uint32_t                slots_per_layer,
+        uint32_t                weight_type,
+        uint32_t                in_dim,
+        uint32_t                out_dim,
+        uint32_t                assignments,
+        uint32_t                max_rows_per_expert) {
+    if (!out || !x || !ids || !table || assignments == 0u ||
+        slots_per_layer == 0u) {
+        return 0;
+    }
+    const uint64_t expert_bytes =
+        qwen4_slots_expert_bytes(weight_type, in_dim, out_dim);
+    const uint64_t layer_bytes =
+        (uint64_t)layer * slots_per_layer * expert_bytes;
+    const uint64_t window_bytes = (uint64_t)slots_per_layer * expert_bytes;
+    if (!expert_bytes || layer_bytes > table->bytes ||
+        table->bytes - layer_bytes < window_bytes ||
+        ids->bytes < (uint64_t)assignments * sizeof(int32_t)) {
+        return 0;
+    }
+    const char *wb = (const char *)table->ptr + layer_bytes;
+    return routed_matmul_tensor_impl(
+        out, x, ids, wb, table->bytes, 0u, table->bytes, weight_type,
+        in_dim, out_dim, slots_per_layer, assignments, 1u,
+        max_rows_per_expert, DS4_ROUTED_OUT_SANITIZE, nullptr,
+        RoutedAct::Mimo, wb);
 }
 
 /* Bounded routed matmul whose consumer skips non-finite values at read

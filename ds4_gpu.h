@@ -640,6 +640,10 @@ void ds4_gpu_unregister_model_map(const void *base);
  * spans when the replace set is complete.  Unit-table materialize
  * leaves those EXPERT_COLD.  0 = failure, 1 = populated, 2 = skipped. */
 int ds4_gpu_cache_model_range(const void *model_map, uint64_t model_size, uint64_t offset, uint64_t bytes, const char *label);
+/* The explicit discrete-card counterpart, requested by name: same populate
+ * path and budget, no integrated-only gate.  0 = failure, 1 = populated,
+ * 2 = skipped. */
+int ds4_gpu_cache_model_range_explicit(const void *model_map, uint64_t model_size, uint64_t offset, uint64_t bytes, const char *label);
 /* memgov D1b-1: the EAGER residency pass — materialize the map's funded
  * plan (its bound canonical-unit table) before serve.  Replaces the old
  * per-span walk (ds4_gpu_cache_model_range): the table IS the
@@ -3148,6 +3152,38 @@ int ds4_gpu_routed_gate_up_tensor(
         uint32_t                n_expert,
         uint32_t                n_tokens,
         uint32_t                n_expert_used);
+
+/* Qwen4-35B bounded expert cache: the same routed matmuls over a device
+ * slot table instead of the host map.  One slot is one expert slice in the
+ * tenant layout, and a layer's table starts at layer * slots_per_layer
+ * slices.  The id array holds local slot ids. */
+int ds4_gpu_qwen4_moe_gate_up_slots_tensor(
+        ds4_gpu_tensor       *gate,
+        ds4_gpu_tensor       *up,
+        const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *ids,
+        const ds4_gpu_tensor *gate_table,
+        const ds4_gpu_tensor *up_table,
+        uint32_t                layer,
+        uint32_t                slots_per_layer,
+        uint32_t                weight_type,
+        uint32_t                in_dim,
+        uint32_t                out_dim,
+        uint32_t                n_tokens,
+        uint32_t                n_expert_used);
+
+int ds4_gpu_qwen4_moe_down_slots_tensor(
+        ds4_gpu_tensor       *out,
+        const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *ids,
+        const ds4_gpu_tensor *table,
+        uint32_t                layer,
+        uint32_t                slots_per_layer,
+        uint32_t                weight_type,
+        uint32_t                in_dim,
+        uint32_t                out_dim,
+        uint32_t                assignments,
+        uint32_t                max_rows_per_expert);
 
 /* n=1 Q4_K: one fused mmvq writes silu(gate)*up.  Returns 0 if the shape
  * misses (caller must run gate/up + SwiGLU).  DS4_LING3VL_NO_MOE_FUSE=1

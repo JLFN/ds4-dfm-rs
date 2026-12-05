@@ -1,16 +1,20 @@
 # Qwen4-35B-A3B (qwen4exp)
 
 Status 2026-12-05: Phase 1 shape and validator, Unit 2 family split,
-Phase 2 native PLE row width, Phase 3, and Phase 4 text bring-up are
-landed. The converted artifact `Qwen4-35B-A3B-MQ-Q4K.gguf`
+Phase 2 native PLE row width, Phase 3, Phase 4 text bring-up and Phase 5
+(the bounded expert cache with dense residency) are landed. The
+converted artifact `Qwen4-35B-A3B-MQ-Q4K.gguf`
 (22,041,303,840 bytes, sha256 `1de0ab3d...`, 911 tensors) passes
 `--identify`, `--validate`, `--bind-names` (911/911), `--layout`
 (911/911 with zero dim mismatches), the structural verifier and the
-tokenizer check. The text model loads and generates on one 12 GiB RTX
-4070 SUPER through a host-pinned zero-copy mapping; that run is a
-functional smoke, not a performance record. Vision, video and audio are
-deferred by operator instruction; the vision tower is inventoried but not
-converted, and this checkpoint has no audio tower.
+tokenizer check. On one 12 GiB RTX 4070 SUPER the text model now serves
+from a bounded device expert pool plus device-resident dense weights:
+at 4K with a 6,144 MiB pool, 255 tokens take 6.94 s against 42.87 s on
+the mapped lane (6.2x, byte-identical text, 93.2% hit). 32K admits with
+a 4,096 MiB pool; 128K is blocked by the F32 QSA KV, and its q8_0 form
+is the next unit. Vision, video and audio are deferred by operator
+instruction; the vision tower is inventoried but not converted, and
+this checkpoint has no audio tower.
 
 ## Release
 
@@ -35,7 +39,23 @@ Unsloth GGUF counts as `block_count` 41), hidden 2048, 248,320 vocabulary,
 4 x 128 top-2048, hyper-connections 4 with low rank 256, linear key/value
 heads 16/32 at 128, convolution 4, qk norm, rms/hc eps 1e-6, rope base 1e7,
 partial rotary 0.25 with sections [11,11,10], native context 1,048,576.
-Vision is a separate mmproj (27 blocks, 1152 wide, 4304 FF, 2304 positions).
+The source index holds 1,466 tensors: 333 `model.visual.*` in the same
+shards and no separate mmproj (there are zero audio/TTS/talker/speech
+tensors).
+
+## 12 GiB expert cache
+
+`DS4_QWEN4_MOE_CACHE_MIB=N` sizes a per-layer device slot pool; the
+routed experts stay host-cold in the map and the pool fills on a decode
+miss. One slot is the gate, up and down Q4_K slice of one expert
+(1.6875 MiB); 6,144 MiB is 91 slots per trunk layer, 4,096 MiB is 60.
+The same knob makes the non-expert spans device-resident, which is
+mandatory on a discrete card: the automatic eager pass is
+integrated-only. `DS4_QWEN4_NO_RESIDENT_DENSE=1` keeps them mapped.
+Decode only; a prefill width keeps the mapped path. The lane needs
+`DS4_MEM_FLOOR_GB=1` and `DS4_SESSION_GRAPH_HEADROOM_MB=256` to admit
+the 12 GiB shape. Numbers and the admission frontier are in
+[the Phase 5 evidence](../../evidence/campaigns/2026-12/qwen4-35b-phase5-expert-cache.md).
 
 ## Tensor contract
 
