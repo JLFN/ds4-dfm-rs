@@ -2018,13 +2018,19 @@ static float qwen4exp_yarn_factor_for_context(uint32_t context_cap) {
 }
 
 /* Rows the per-slot QSA score scratch covers.  The fused prefill kernel
- * (ds4_cuda.cu, QSA_SPLIT_MAX_ROWS) needs none; only decode widths of at
- * most eight rows still score through the scratch, unless the kernel is
- * disabled.  The CUDA attention entry point rejects a scratch too small for
- * the path it takes, so a mismatch fails loudly. */
+ * (ds4_cuda.cu, qsa_fused_applies) only exists for the 3.8 geometry: 24
+ * query heads, 2 KV heads, head_dim 256.  Every other geometry, including
+ * Qwen4-35B's 16 query heads, scores through the scratch at full prefill
+ * width.  The CUDA attention entry rejects a scratch too small for the path
+ * it takes, so this predicate must match qsa_fused_shape exactly. */
 #define QWEN4EXP_QSA_SCORE_ROWS 8u
+static bool qwen4exp_qsa_fused_shape(void) {
+    return DS4_N_HEAD == 24u && DS4_N_HEAD_KV == 2u &&
+           DS4_N_HEAD_DIM == 256u;
+}
 static uint32_t qwen4exp_qsa_score_rows(uint32_t capacity) {
-    if (getenv("DS4_QWEN_QSA_NO_FUSED")) return capacity;
+    if (getenv("DS4_QWEN_QSA_NO_FUSED") ||
+        !qwen4exp_qsa_fused_shape()) return capacity;
     return capacity < QWEN4EXP_QSA_SCORE_ROWS
         ? capacity : QWEN4EXP_QSA_SCORE_ROWS;
 }
@@ -29102,7 +29108,11 @@ static bool qwen4exp_graph_forward_chunk_impl(
         checkpoint_rows >= rows)
         return false;
     graph->verify_frontier_valid = false;
-    if (!qwen4exp_graph_ensure_mrope(graph, pos0, rows)) return false;
+    if (!qwen4exp_graph_ensure_mrope(graph, pos0, rows)) {
+        fprintf(stderr, "ds4: Qwen4 forward failed at mrope (rows %u pos %u)\n",
+                rows, pos0);
+        return false;
+    }
     char ple_error[256] = {0};
     /* Submit SSD reads before token embedding and decoder layer 0; the PLE
      * rows are first consumed at layer 1, so those GPU stages hide I/O. */
@@ -29118,7 +29128,11 @@ static bool qwen4exp_graph_forward_chunk_impl(
         !ds4_gpu_embed_tokens_quant_tensor(
             graph->embedding, graph->tokens, model->map, model->size,
             weights->token_embd->abs_offset, weights->token_embd->type,
-            DS4_N_VOCAB, rows, DS4_N_EMBD)) return false;
+            DS4_N_VOCAB, rows, DS4_N_EMBD)) {
+        fprintf(stderr, "ds4: Qwen4 forward failed at embed (rows %u pos %u)\n",
+                rows, pos0);
+        return false;
+    }
     if (graph->image_features) {
         const uint32_t end = pos0 + rows;
         const uint64_t row_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
@@ -29140,7 +29154,11 @@ static bool qwen4exp_graph_forward_chunk_impl(
     }
     if (!ds4_gpu_repeat_hc_rows_tensor(
             graph->hidden[0], graph->embedding,
-            DS4_N_EMBD, DS4_N_HC, rows)) return false;
+            DS4_N_EMBD, DS4_N_HC, rows)) {
+        fprintf(stderr, "ds4: Qwen4 forward failed at repeat-hc (rows %u)\n",
+                rows);
+        return false;
+    }
 
     ds4_gpu_tensor *current = graph->hidden[0];
     ds4_gpu_tensor *next = graph->hidden[1];
@@ -29148,6 +29166,13 @@ static bool qwen4exp_graph_forward_chunk_impl(
      * (qwen4exp_hc_finish_begin) except across the layer-1 PLE forward,
      * which rewrites the state in between, and after the last layer. */
     bool hc_begun = false;
+#define QWEN4_STAGE_FAIL(label)                                              \
+    do {                                                                     \
+        fprintf(stderr,                                                      \
+                "ds4: Qwen4 forward failed at %s (layer %u rows %u pos %u)\n", \
+                (label), il, rows, pos0);                                    \
+        return false;                                                        \
+    } while (0)
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         const ds4_layer_weights *layer = &weights->layer[il];
         if (il == 1u) {
@@ -29165,7 +29190,7 @@ static bool qwen4exp_graph_forward_chunk_impl(
         if (!hc_begun && !qwen4exp_hc_begin(
                 &graph->hc, model, &layer->qwen_attn_hc,
                 current, rows, stable_hc))
-            return false;
+            QWEN4_STAGE_FAIL("attention-hc");
         const bool attention_ok = ds4_qwen4exp_layer_is_full_attention(il)
             ? qwen4exp_qsa_forward(
                 &graph->qsa_ws, &graph->qsa_state[il], model,
@@ -29176,16 +29201,21 @@ static bool qwen4exp_graph_forward_chunk_impl(
                 &graph->gdn_ws, &graph->gdn_state[il], model,
                 &layer->qwen_linear_attn, graph->hc.mixed,
                 graph->block, rows, checkpoint_rows);
-        if (!attention_ok || !qwen4exp_hc_finish_begin(
+        if (!attention_ok)
+            QWEN4_STAGE_FAIL(ds4_qwen4exp_layer_is_full_attention(il)
+                                 ? "qsa" : "gdn");
+        if (!qwen4exp_hc_finish_begin(
                 &graph->hc, model, &layer->qwen_ffn_hc, current,
-                graph->block, next, rows, stable_hc)) return false;
+                graph->block, next, rows, stable_hc))
+            QWEN4_STAGE_FAIL("ffn-hc");
         ds4_gpu_tensor *swap = current;
         current = next;
         next = swap;
 
         if (!qwen4exp_moe_forward(
                 &graph->moe_ws, model, layer, graph->hc.mixed,
-                graph->block, rows)) return false;
+                graph->block, rows))
+            QWEN4_STAGE_FAIL("moe");
         const bool fuse_next = il + 1u < DS4_N_LAYER && il + 1u != 1u;
         if (fuse_next
                 ? !qwen4exp_hc_finish_begin(
@@ -29194,12 +29224,13 @@ static bool qwen4exp_graph_forward_chunk_impl(
                       graph->block, next, rows, stable_hc)
                 : !qwen4exp_hc_finish(
                       &graph->hc, current, graph->block, next, rows))
-            return false;
+            QWEN4_STAGE_FAIL(fuse_next ? "residual-next" : "residual");
         hc_begun = fuse_next;
         swap = current;
         current = next;
         next = swap;
     }
+#undef QWEN4_STAGE_FAIL
 
     if (current != graph->hidden[0]) return false;
     if (logits_rows != 0u) {
@@ -29209,8 +29240,12 @@ static bool qwen4exp_graph_forward_chunk_impl(
                 : &weights->qwen_input_hc;
         if (!qwen4exp_hc_begin(
                 &graph->hc, model, head,
-                current, rows, stable_hc))
+                current, rows, stable_hc)) {
+            fprintf(stderr,
+                    "ds4: Qwen4 forward failed at output-hc (rows %u pos %u)\n",
+                    rows, pos0);
             return false;
+        }
         const uint64_t row_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
         const uint32_t first_row = rows - logits_rows;
         ds4_gpu_tensor *tail = ds4_gpu_tensor_view(
@@ -75268,7 +75303,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
          e->directional_steering_attn_scale != 0.0f ||
          e->directional_steering_ffn_scale != 0.0f)) {
         fprintf(stderr,
-                "ds4: Qwen3.8-Flash-Next currently requires one full CUDA "
+                "ds4: the Qwen4 family currently requires one full CUDA "
                 "model without distributed slices or directional steering\n");
         ds4_engine_close(e);
         *out = NULL;
