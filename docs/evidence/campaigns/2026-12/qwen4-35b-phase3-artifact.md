@@ -193,4 +193,7 @@ The package was copied from `/data`, every file re-hashed in place
 (`verify_artifact.py`: four PLE files and the GGUF, sha256 ok in 57 s) and
 then the `/data` copies were removed, freeing 57 GB. `--identify`,
 `--validate` and the sampled PLE row parity were re-run from the new
-location and still pass.
+location and still pass. The published main file is named
+`Qwen4-35B-A3B-MQ-Q4K-SSD-PLE-BF16.gguf`; it is the converter's
+`Qwen4-35B-A3B-MQ-Q4K.gguf` renamed, with the same sha256. Upload is
+deferred to the Phase 4 serving gate.
