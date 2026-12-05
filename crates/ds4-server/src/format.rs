@@ -111,10 +111,13 @@ pub fn parse_reasoning_effort_value(p: &mut Json<'_>) -> Result<Option<Requested
     }
     let name = json_string(p).ok_or_else(|| String::new())?;
     let mode = parse_reasoning_effort_name(&name).ok_or_else(String::new)?;
+    // Keep the caller's spelling: Qwen4's template accepts off and rejects
+    // none, while other templates branch on the name they were trained with.
     let canonical = match name.as_str() {
         "medium" => "medium",
         "minimal" | "low" => "low",
-        "none" | "off" => "none",
+        "none" => "none",
+        "off" => "off",
         _ => "high",
     };
     Ok(Some(RequestedEffort {
