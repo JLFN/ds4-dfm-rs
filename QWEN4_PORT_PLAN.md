@@ -380,9 +380,14 @@ although a token reads about 2 KiB of it, and the QSA
 `raw_index`/`pooled_index` caches stay F32 (about 0.84 GB at 128K; Q8_0
 is about 0.22 GB). Split the discrete headroom (320 MiB) from the
 unified floor, keep `token_embd` host-registered, and quantize the
-index caches to Q8_0. Gain: 3072 -> 6144 pool at 128K, about 45 -> 91
-slots/layer, expected decode 41.9 -> 55-60 before the other steps.
-Gate: `--check-config -c 131072` admits `DS4_QWEN4_MOE_CACHE_MIB=6144`;
+index caches to Q8_0. The reclaim lands in stages; the arithmetic at
+128K, 256-row chunk, q8_0 K/V is: 3072 MiB now, 3584 MiB once the PLE
+charge moves to the host budget (landed), about 4600 MiB with
+`token_embd` host-mapped, and about 5632 MiB with the Q8_0 index caches.
+6144 MiB does not fit with the current bank (3.47 GB shared + 2.79 GB
+graph) and a 320 MiB reserve; it needs the tiled sub-layer scratch of
+5e.2. Expected decode 41.9 -> 46-49 at 3584-5632 before the other steps.
+Gate: `--check-config -c 131072` admits the pool each stage claims;
 peak device under 11.9 GiB; index-cache KL/top-1 against F32 within the
 Phase 5b noise floor; 128K needle. Rollback: `DS4_QWEN4_KV=f32` and the
 old floor.

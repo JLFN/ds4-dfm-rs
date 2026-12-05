@@ -265,7 +265,12 @@ pub struct EngineFacts {
     pub mtp_state_bytes: Option<u64>,
     pub scratch_bytes: Option<u64>,
     pub checkpoint_pool_bytes: Option<u64>,
+    /// Host-pinned SSD-PLE row cache. It shares the device budget only on a
+    /// unified device, where host and device memory are one pool; on a
+    /// discrete GPU it is host RAM and must not shrink the VRAM plan.
     pub ple_bytes: Option<u64>,
+    /// `None` when no CUDA device is visible (tests, CPU): charge the PLE.
+    pub device_integrated: Option<bool>,
     pub media_reserve_bytes: Option<u64>,
     /// Lazy media retained by each bank beyond the first; never resident credit.
     pub media_per_extra_bank_bytes: Option<u64>,
@@ -2590,7 +2595,13 @@ fn serving_quote(req: &ServingRequest, facts: &EngineFacts, banks: u32) -> Optio
         mtp_state: facts.mtp_state_bytes.unwrap_or(0),
         scratch: facts.scratch_bytes.unwrap_or(0),
         checkpoint_pool: facts.checkpoint_pool_bytes.unwrap_or(0),
-        ple: facts.ple_bytes.unwrap_or(0),
+        // Unified memory prices the host-pinned PLE with everything else;
+        // a discrete card keeps it out of the VRAM budget.
+        ple: if facts.device_integrated == Some(false) {
+            0
+        } else {
+            facts.ple_bytes.unwrap_or(0)
+        },
         media_reserve: facts.media_reserve_bytes.unwrap_or(0).saturating_add(
             facts
                 .media_per_extra_bank_bytes

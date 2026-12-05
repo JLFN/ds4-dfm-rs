@@ -1403,6 +1403,9 @@ pub fn attach_host_quote(
         vision: vision || release_media.is_some(),
     };
     fill_quote_facts(facts, &quote_req, caps, shape, host);
+    // Decide the PLE's budget domain from the live device, never inside
+    // fill_quote_facts: tests pass explicit facts and must stay deterministic.
+    facts.device_integrated = quote_device_integrated();
     if !resident {
         if let Some(shape) = shape {
             crate::ssd_quote::fit_auto_cache(facts, req, caps, shape);
@@ -1936,6 +1939,14 @@ fn env_u32(name: &str, fallback: u32, min: u32, max: u32) -> u32 {
         return fallback;
     }
     parsed
+}
+
+/// The PLE row cache is cudaHostRegister'd RAM (ds4_ple.c:1759,
+/// cuda/qwen4_ple.cu:303). On a unified device it comes out of the same
+/// pool the quote prices; on a discrete card it is host memory and must
+/// not shrink the VRAM plan. `None` when no CUDA device is visible.
+pub fn quote_device_integrated() -> Option<bool> {
+    crate::serving_cuda::device().map(|d| d.integrated)
 }
 
 fn qwen_qsa_score_rows(capacity: u32) -> u32 {
@@ -8816,8 +8827,38 @@ exit 1
     }
 
     #[test]
-    fn qwen4_quote_keeps_the_f32_graph_without_the_kv_switch() {
+    fn qwen4_discrete_card_prices_ple_against_host() {
         let _env = lock_test_env();
+        let _kv = EnvGuard::set(QWEN4_KV_ENV, "q8_0");
+        let _pool = EnvGuard::set(QWEN4_CACHE_MIB_ENV, "3584");
+        let shape = crate::shape::SHAPE_QWEN4_35B;
+        let caps = serving_caps(ModelFamily::Qwen4, Variant::Qwen4_35B);
+        let host = QuoteHost {
+            weights_bytes: 22_041_303_840,
+            mtp_bytes: 0,
+            available_bytes: 12_282 * MIB,
+            native_chunk: None,
+            vision: false,
+        };
+        let req = ServingRequest {
+            ctx: 131_072,
+            native_chunk: Some(256),
+            mem_floor_gb: 1,
+            ..ServingRequest::default()
+        };
+        let mut facts = EngineFacts::default();
+        fill_quote_facts(&mut facts, &req, caps, Some(shape), host);
+        // The PLE cache is pinned host RAM on a discrete card: the VRAM
+        // plan must not charge it, which is what admits 3584 MiB at 128K.
+        facts.device_integrated = Some(false);
+        let plan = crate::serving::resolve_plan(&req, Some(caps), &facts);
+        let quote = plan.quote.expect("quote");
+        assert_eq!(quote.ple, 0);
+        assert!(quote.total <= quote.available, "{quote:?}");
+    }
+
+    #[test]
+    fn qwen4_quote_keeps_the_f32_graph_without_the_kv_switch() {        let _env = lock_test_env();
         let _kv = EnvGuard::unset(QWEN4_KV_ENV);
         let _pool = EnvGuard::set(QWEN4_CACHE_MIB_ENV, "4608");
         let shape = crate::shape::SHAPE_QWEN4_35B;
