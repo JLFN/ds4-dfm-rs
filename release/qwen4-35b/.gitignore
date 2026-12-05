@@ -1,0 +1,4 @@
+# The lane binaries are published with the model repository on the Hub, not
+# here: they are build outputs for a specific GPU architecture.
+deploy-linux-*/bin/
+deploy-linux-*/run/
