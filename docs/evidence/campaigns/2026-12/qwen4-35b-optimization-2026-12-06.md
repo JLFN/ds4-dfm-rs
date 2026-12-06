@@ -61,21 +61,33 @@ and 1,024 keeps 1,151-1,166. The automatic rule therefore selects 2,048 below
 
 ## QSA value reduction on tensor cores
 
-A 16-query/2-KV P times V tile replaces the scalar value reduce. Both hosts,
-one fresh process per arm, full-vocabulary KL and greedy tokens:
+A 16-query/2-KV P times V tile replaces the scalar value reduce. The score
+tile is already on in both arms, so the pair isolates the value loop. One
+fresh process per arm:
 
-| Host | Frontier | Scalar tok/s | Tile tok/s | KL | Argmax |
-|---|---|---:|---:|---:|---:|
-| 4070 | 8,192 | 1,209 | 1,418 | 9.0e-6 | same |
-| 4070 | 65,536 | 569.5 | 613.0 | 3.2e-6 | same |
-| GB10 | 8,192 | 583.98 | 805.18 | 2.9e-6 | same |
-| GB10 | 65,536 | 1,327.34 | 1,715.22 | 9.6e-7 | same |
+| Host | Frontier | Scalar tok/s | Tile tok/s | Gain |
+|---|---|---:|---:|---:|
+| 4070 | 8,192 | 1,620.0 | 2,055.1 | +26.8% |
+| 4070 | 65,536 | 569.5 | 613.0 | +7.6% |
+| GB10 | 8,192 | 583.98 | 805.18 | +37.9% |
+| GB10 | 65,536 | 1,327.34 | 1,715.22 | +29.2% |
 
-The first two greedy tokens are identical on every frontier, and both KL
-values sit two orders below the 1.6e-4 already accepted for the q8 index
-cache. Decode is unaffected at prefill widths, and the tile is not used for
-decode steps: at a 15,032-token context it decoded 48.5-49.3 tok/s against
-50.8-54.9 on the scalar reduce, because it spends a block on a single row.
+nsys `cuda_gpu_kern_sum` on a cold 8,013-token prefill put the scalar value
+reduce at 19.7 percent of GPU kernel time and the score tile at 5.5, which is
+why the value loop was the one worth moving.
+
+The tile covers prefill widths only (rows >= 16). A decode step keeps the
+scalar reduce: the tile spends a block on a single row, which decoded 48.5-49.3
+tok/s against 50.8-54.9 on the scalar reduce at a 15,032-token context.
+`DS4_QWEN4_QSA_PV=0` restores the scalar reduce everywhere.
+
+The first two greedy tokens are identical on every frontier. The logits gate
+for the score tile on the 4070 measured KL 9.0e-6 at 8K and 3.2e-6 at 65,536,
+and on GB10 2.9e-6 and 9.6e-7, with the argmax unchanged in every case; all
+four sit two orders below the 1.6e-4 already accepted for the q8 index cache.
+The value tile's own parity check covers 16 rows from a full 2,051-slot
+selection down to an empty one, F32 and q8_0 V caches, at absolute error
+1e-6 to 9e-6.
 
 ## Prefix reuse
 
@@ -83,6 +95,26 @@ Partial reuse resumes an extending turn and an identical resend at the common
 prefix. On the 4070 at 128K, 10,500-token prompt: a cold turn costs 7,317 ms
 TTFT, an identical resend 2,137 ms with 8,192 tokens cached, and a
 continuation 186 ms with 10,528 tokens cached and 15 written.
+
+## Served speed, draft 2
+
+8,192 prompt tokens, chunk 2,048, pool 3,072 MiB, q8_0 K/V, 128 greedy tokens.
+
+| Path | Prefill tok/s | Decode tok/s | Pool hit |
+|---|---:|---:|---:|
+| ds4-bench, value tile on | 2,008.8 | 83.3 (85.2 steady) | 96.4% |
+| ds4-server over HTTP, value tile on | 1,411.4 | 51.1 | same pool |
+
+Both rows draft from the artifact's own nextn head at `--mtp-draft 2`. Before
+the family was named in the two gates that enable an embedded drafter, the
+same bench measured 25.4 tok/s: it was plain decode, not the served path.
+Those gates are `use_mtp_spec` in crates/ds4-cli/src/bench.rs and
+`serial_mtp_ready` in crates/ds4-server/src/generate.rs, and both now take
+`ModelFamily::Qwen4` beside `Qwen4Exp`.
+
+The HTTP row is the coarse request shape; the bench row is one uninterrupted
+decode, which is why steady-state is higher. Neither is a throughput ceiling:
+the expert pool still misses 3.6 percent of the time at 3,072 MiB.
 
 ## Rejected
 
