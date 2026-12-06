@@ -49,8 +49,10 @@ BIN="${BIN:-$SELF/bin/ds4-server}"
 MODEL="${MODEL:-$ART/Qwen4-35B-A3B-MQ-Q4K-SSD-PLE-BF16.gguf}"
 PLE_DIR="${PLE_DIR:-$ART/ple}"
 MODEL_ID="${MODEL_ID:-qwen4-35b-a3b}"
-# Vision is opt-in: the tower adds 0.84 GiB to the one-bank quote, so the
-# 128K lane pins a 1536 MiB pool and drops partial reuse to fit 12 GiB.
+# Vision is opt-in: the 0.84 GiB tower and the 2 GiB partial-reuse
+# checkpoint pool do not fit the 128K one-bank quote together. Vision keeps
+# the 2560 MiB pool and drops partial reuse; measured decode is unchanged
+# from the pre-vision lane (51-54 short, 58-60 long).
 VISION="${VISION:-0}"
 VISION_FILE="${VISION_FILE:-$ROOT/mmproj-BF16.gguf}"
 VFLAG=()
@@ -148,7 +150,7 @@ admits() {
 
 pool() {
     if [ "$VISION" = "1" ]; then
-        echo 1536
+        echo 2560
         return
     fi
     if [ -n "${MOE_CACHE_MIB:-}" ]; then
