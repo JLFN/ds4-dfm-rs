@@ -26,7 +26,7 @@ THREADS="${THREADS:-10}"
 PARALLEL="${PARALLEL:-1}"
 PLE_CACHE_MIB="${DS4_QWEN_PLE_CACHE_MB:-512}"
 KVD="${DS4_QWEN4_KV:-q8_0}"
-INDEX_KVD="${DS4_QWEN4_INDEX_KV:-f32}"
+INDEX_KVD="${DS4_QWEN4_INDEX_KV:-q8_0}"
 
 # The floor is a host-RAM reserve. On a discrete card it must not be charged
 # to the device budget: 1 GiB here held the 128K chunk at 256 rows. The
@@ -58,12 +58,17 @@ if [ -n "${MOE_CACHE_MIB:-}" ]; then
     fi
 else
     POOL=""
-    # --check-config admits more than a 128K session's lazy graph can take:
-    # 4096 MiB leaves 3.15 GiB free against the graph's 3.11 GiB + 256 MiB,
-    # so the first request is refused. QWEN4_POOL_CAP overrides the ceiling.
     cap="${QWEN4_POOL_CAP:-0}"
     if [ "$cap" = 0 ] && [ "$CTX" -ge 131072 ]; then
-        cap=3584
+        # q8_0 index caches free 646 MiB of the 128K graph. This lane runs no
+        # partial reuse, so the 2 GiB checkpoint pool is absent: 5120 MiB
+        # leaves the same ~345 MB margin the MTP lane keeps at 3072. f32
+        # keeps the old 3584 ceiling. QWEN4_POOL_CAP overrides.
+        if [ "$INDEX_KVD" = "q8_0" ] || [ "$INDEX_KVD" = "q8" ]; then
+            cap=5120
+        else
+            cap=3584
+        fi
     fi
     for p in 6144 5632 5120 4608 4096 3584 3072 2560 2048 1536 1024; do
         if [ "$cap" -gt 0 ] && [ "$p" -gt "$cap" ]; then

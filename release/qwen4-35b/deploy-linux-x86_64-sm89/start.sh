@@ -74,6 +74,9 @@ KV="${KV:-q8_0}"
 # Measured gate: top-1 identical at 2.7K/9K tokens, a correct 32K needle
 # (7,412) on both lanes, KL 1.6e-4 at 9K. f32 is the rollback.
 INDEX_KV="${INDEX_KV:-q8_0}"
+# q8_0 also sets the pool ceiling: it frees 646 MiB of the 128K graph, which
+# is 512 MiB more expert pool than f32 admits beside the session graph.
+index_q8() { [ "$INDEX_KV" = "q8_0" ] || [ "$INDEX_KV" = "q8" ]; }
 # MTP is the embedded nextn drafter: the bank lane drafts one token and the
 # two-row verify now routes both rows through the expert pool. MTP costs a
 # larger admission quote, so the pool ceiling drops when it is on.
@@ -119,10 +122,16 @@ fi
 # The pool ceiling is the session graph's, not the quote's: at 128K a 4096 MiB
 # pool passes --check-config and then the first request needs 3.11 GiB plus
 # 256 MiB headroom against the 3.15 GiB left. Measured on the reference card
-# (RTX 4070 SUPER, 12,282 MiB): 3584 MiB admits the 128K graph.
+# (RTX 4070 SUPER, 12,282 MiB): 3072 MiB admits the 128K graph with q8_0
+# index caches, 2560 MiB with f32; 3328 MiB leaves less than the 256 MiB
+# session headroom.
 pool_cap() {
     if [ "$CTX" -ge 131072 ]; then
-        if [ "$MTP" = "on" ]; then echo 3072; else echo 3584; fi
+        if [ "$MTP" = "on" ]; then
+            if index_q8; then echo 3072; else echo 2560; fi
+        else
+            echo 3584
+        fi
     else
         if [ "$MTP" = "on" ]; then echo 5632; else echo 6144; fi
     fi
@@ -155,8 +164,11 @@ admits() {
 }
 
 pool() {
+    # Vision drops partial reuse, so the 2 GiB checkpoint pool is absent and
+    # the 0.84 GiB tower is the extra cost. q8_0 index caches pay for the
+    # tower and still leave the 128K graph; f32 keeps the old 2560 MiB pin.
     if [ "$VISION" = "1" ]; then
-        echo 2560
+        if index_q8; then echo 3072; else echo 2560; fi
         return
     fi
     if [ -n "${MOE_CACHE_MIB:-}" ]; then

@@ -79,7 +79,13 @@ and [the q8_0 KV evidence](../../evidence/campaigns/2026-12/qwen4-35b-phase5b-q8
 `DS4_QWEN4_INDEX_KV=q8_0` stores the raw and pooled index caches in the
 same 34-byte blocks (128 values = 4 blocks = 136 B, against 512 B F32).
 At 128K with chunk 1024 and MTP on it saves 646 MiB of graph and moves the
-admission ladder from a 2,560 to a 3,072 MiB pool. Top-1 is unchanged at
+admission ladder from a 2,560 to a 3,072 MiB pool (1,820 expert slots
+against 1,517). The x86 launcher defaults to q8_0 and spends the saving on
+the pool; its vision lane, which drops partial reuse and adds the 0.84 GiB
+tower, moves from its old 2,560 pin to 3,072. A 2K-64K frontier measured
+decode 54.46 against 50.49 tok/s (paired +3.97, 26 of 32 points) with
+prefill unchanged; the `/app` launcher's no-MTP ceiling moves from 3,584 to
+5,120 MiB. Top-1 is unchanged at
 2.7K and 9K tokens, KL is 1.6e-4 at 9K, and a 32K needle answers correctly
 on both lanes; the greedy text can diverge at a near-tie after the answer.
 F32 stays the engine default and is the rollback. Numbers are in
