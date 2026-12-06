@@ -941,15 +941,52 @@ fn warm_partial_match_pick(
 }
 
 #[cfg(any(feature = "native", test))]
+/// The three bounds a partial admit checks beyond the bank identity.
+#[derive(Clone, Copy)]
+struct PartialLimits {
+    seq_cap: i32,
+    token_cap: usize,
+    cut_kind: PartialCut,
+}
+
+/// Qwen4-35B is the one family whose native runtime accepts a cut at the
+/// prompt end: it captures a boundary checkpoint with logits at every request
+/// end (ds4.c:68755) and, on an identical resend, copies the bank at the
+/// frontier it already holds, sampling the retained row with nothing
+/// prefilled (ds4.c:68146, guard ds4.c:68568). Every other family keeps the
+/// one-token-back cut that guarantees a suffix row to prefill.
+#[cfg(any(feature = "native", test))]
+fn partial_cut_floor(model_id: i32) -> PartialCut {
+    if model_id == ds4_core::Variant::Qwen4_35B as i32 {
+        PartialCut::WholePrefix
+    } else {
+        PartialCut::LeaveTailToken
+    }
+}
+
+/// How a partial cut treats the prompt's own last token.
+#[cfg(any(feature = "native", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PartialCut {
+    /// Leave one token for the head to write logits into. Every family whose
+    /// native runtime needs a suffix row.
+    LeaveTailToken,
+    /// Reuse the frontier whole; the family retains its logits row (Qwen4).
+    WholePrefix,
+}
+
+#[cfg(any(feature = "native", test))]
 fn warm_partial_token_cut(
     source: &[i32],
     prompt: &[i32],
     min_tokens: i32,
     token_cap: usize,
+    cut_kind: PartialCut,
 ) -> Option<i32> {
+    let keep_back = usize::from(cut_kind == PartialCut::LeaveTailToken);
     let cap = source
         .len()
-        .min(prompt.len().saturating_sub(1))
+        .min(prompt.len().saturating_sub(keep_back))
         .min(token_cap);
     let cut = source
         .iter()
@@ -1325,9 +1362,13 @@ fn warm_partial_admit_tokens(
     snapshot_tokens: &[i32],
     generation: u64,
     min_tokens: i32,
-    seq_cap: i32,
-    token_cap: usize,
+    limits: PartialLimits,
 ) -> Option<(Vec<i32>, i32)> {
+    let PartialLimits {
+        seq_cap,
+        token_cap,
+        cut_kind,
+    } = limits;
     let record = warm.record.as_ref()?;
     if record.generation != generation
         || i32::try_from(prompt_tokens.len())
@@ -1337,7 +1378,13 @@ fn warm_partial_admit_tokens(
     {
         return None;
     }
-    let cached = warm_partial_token_cut(snapshot_tokens, prompt_tokens, min_tokens, token_cap)?;
+    let cached = warm_partial_token_cut(
+        snapshot_tokens,
+        prompt_tokens,
+        min_tokens,
+        token_cap,
+        cut_kind,
+    )?;
     Some((prompt_tokens.to_vec(), cached))
 }
 
@@ -2565,6 +2612,7 @@ mod native {
                 return None;
             }
             let min_prefix = usize::try_from(self.warm_partial_min).ok()?;
+            let cut_kind = partial_cut_floor(self.model_id);
             if let Some((source, cache_lcp)) =
                 warm_partial_match_pick(&self.warm, prompt, cache_prompt, min_prefix)
             {
@@ -2575,8 +2623,11 @@ mod native {
                     &snapshot.tokens,
                     snapshot.generation,
                     self.warm_partial_min,
-                    batch.seq_cap(),
-                    qwen_image_cache_token_cap(cache_spans, cache_lcp),
+                    PartialLimits {
+                        seq_cap: batch.seq_cap(),
+                        token_cap: qwen_image_cache_token_cap(cache_spans, cache_lcp),
+                        cut_kind,
+                    },
                 ) {
                     self.warm[source].committed_tokens =
                         i32::try_from(snapshot.tokens.len()).ok()?;
@@ -2637,6 +2688,7 @@ mod native {
                     prompt_tokens,
                     self.warm_partial_min,
                     qwen_image_cache_token_cap(cache_spans, 0),
+                    cut_kind,
                 );
                 let Some(cached) = cut else {
                     continue;
@@ -2934,8 +2986,11 @@ mod native {
                 &snapshot.tokens,
                 snapshot.generation,
                 self.warm_partial_min,
-                batch.seq_cap(),
-                qwen_image_cache_token_cap(cache_spans, cache_lcp),
+                PartialLimits {
+                    seq_cap: batch.seq_cap(),
+                    token_cap: qwen_image_cache_token_cap(cache_spans, cache_lcp),
+                    cut_kind: partial_cut_floor(self.model_id),
+                },
             ) else {
                 if fits {
                     Self::note_miss(miss, ReuseMiss::BelowThreshold);
@@ -5053,18 +5108,52 @@ mod bank_tests {
 
     #[test]
     fn partial_cut_is_a_canonical_token_prefix_with_a_suffix_left_to_prefill() {
+        let keep = PartialCut::LeaveTailToken;
+        let whole = PartialCut::WholePrefix;
         assert_eq!(
-            warm_partial_token_cut(&[10, 11, 12, 13], &[10, 11, 12, 20], 3, usize::MAX),
+            warm_partial_token_cut(&[10, 11, 12, 13], &[10, 11, 12, 20], 3, usize::MAX, keep),
             Some(3)
         );
         assert_eq!(
-            warm_partial_token_cut(&[10, 11, 12, 13], &[10, 11, 12, 20], 4, usize::MAX),
+            warm_partial_token_cut(&[10, 11, 12, 13], &[10, 11, 12, 20], 4, usize::MAX, keep),
             None
         );
         assert_eq!(
-            warm_partial_token_cut(&[10, 11, 12], &[10, 11, 12], 2, usize::MAX),
+            warm_partial_token_cut(&[10, 11, 12], &[10, 11, 12], 2, usize::MAX, keep),
             Some(2)
         );
+        // Without the one-token reserve an identical prompt reuses whole; this
+        // is the Qwen4 path, where native keeps the boundary logits row.
+        assert_eq!(
+            warm_partial_token_cut(&[10, 11, 12, 13], &[10, 11, 12, 13], 3, usize::MAX, whole),
+            Some(4)
+        );
+        assert_eq!(
+            warm_partial_token_cut(&[10, 11, 12], &[10, 11, 12], 2, usize::MAX, whole),
+            Some(3)
+        );
+        // A divergent tail still stops at the first mismatch.
+        assert_eq!(
+            warm_partial_token_cut(&[10, 11, 12, 13], &[10, 11, 12, 20], 3, usize::MAX, whole),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn the_full_prefix_cut_is_qwen4_only() {
+        assert_eq!(
+            partial_cut_floor(ds4_core::Variant::Qwen4_35B as i32),
+            PartialCut::WholePrefix
+        );
+        for model_id in [
+            2,
+            ds4_core::Variant::Qwen38FlashNext as i32,
+            ds4_core::Variant::SolarOpen2_250B as i32,
+            ds4_core::Variant::Motif3 as i32,
+            ds4_core::Variant::DeepSeek41Flash as i32,
+        ] {
+            assert_eq!(partial_cut_floor(model_id), PartialCut::LeaveTailToken);
+        }
     }
 
     #[test]
@@ -5143,14 +5232,19 @@ mod bank_tests {
     #[test]
     fn partial_admit_uses_canonical_prompt_tokens_and_validates_generation() {
         let warm = warm("shared system alpha", 7);
+        let limits = |seq_cap, cut_kind| PartialLimits {
+            seq_cap,
+            token_cap: usize::MAX,
+            cut_kind,
+        };
+        let keep = PartialCut::LeaveTailToken;
         let (tokens, cached) = warm_partial_admit_tokens(
             &warm,
             &[10, 11, 12, 20, 21],
             &[10, 11, 12, 13],
             1,
             3,
-            8,
-            usize::MAX,
+            limits(8, keep),
         )
         .unwrap();
         assert_eq!(tokens, [10, 11, 12, 20, 21]);
@@ -5161,8 +5255,7 @@ mod bank_tests {
             &[10, 11, 12, 13],
             2,
             3,
-            8,
-            usize::MAX,
+            limits(8, keep),
         )
         .is_none());
         assert!(warm_partial_admit_tokens(
@@ -5171,10 +5264,21 @@ mod bank_tests {
             &[10, 11, 12, 13],
             1,
             3,
-            3,
-            usize::MAX,
+            limits(3, keep),
         )
         .is_none());
+        // The Qwen4 full-prefix arm admits the identical resend whole.
+        let (tokens, cached) = warm_partial_admit_tokens(
+            &warm,
+            &[10, 11, 12, 13],
+            &[10, 11, 12, 13],
+            1,
+            3,
+            limits(8, PartialCut::WholePrefix),
+        )
+        .unwrap();
+        assert_eq!(tokens, [10, 11, 12, 13]);
+        assert_eq!(cached, 4);
     }
 
     #[test]
