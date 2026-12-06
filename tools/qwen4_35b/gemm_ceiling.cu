@@ -144,8 +144,13 @@ int main(int argc, char **argv) {
     const int iters = argc > 1 ? atoi(argv[1]) : 50;
 
     const uint32_t shapes[][3] = {
+        /* decode: one token x 8 experts, a couple of rows per GEMM call */
+        {8u, 512u, 2048u},
+        {16u, 512u, 2048u},
+        {32u, 512u, 2048u},
+        {128u, 512u, 2048u},
+        {1024u, 512u, 2048u},
         {4096u, 512u, 2048u},
-        {4096u, 2048u, 512u},
         {16384u, 512u, 2048u},
     };
     for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++) {
