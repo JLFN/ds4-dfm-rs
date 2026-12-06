@@ -2086,10 +2086,8 @@ fn qwen_graph_bytes(shape: Shape, ctx: u32, cap: u32, kv_q8: bool, index_q8: boo
     } else {
         kv.saturating_mul(SIZEOF_F32)
     };
-    bytes = bytes.saturating_add(
-        qsa_layers
-            .saturating_mul(ctx.saturating_mul(kv_row).saturating_mul(2)),
-    );
+    bytes = bytes
+        .saturating_add(qsa_layers.saturating_mul(ctx.saturating_mul(kv_row).saturating_mul(2)));
     bytes = bytes.saturating_add(
         p.saturating_mul(u64::from(shape.n_expert))
             .saturating_mul(SIZEOF_F32),
@@ -2140,13 +2138,7 @@ fn qwen_qsa_state_bytes(shape: Shape, ctx: u32, kv_q8: bool, index_q8: bool) -> 
 }
 
 // C `qwen4exp_graph_mtp_enable`: extra QSA + capacity hidden + pending HC.
-fn qwen_mtp_enable_bytes(
-    shape: Shape,
-    ctx: u32,
-    cap: u32,
-    kv_q8: bool,
-    index_q8: bool,
-) -> u64 {
+fn qwen_mtp_enable_bytes(shape: Shape, ctx: u32, cap: u32, kv_q8: bool, index_q8: bool) -> u64 {
     let width = u64::from(shape.n_embd).saturating_mul(u64::from(shape.n_hc));
     let hidden = u64::from(cap)
         .saturating_mul(width)
@@ -8915,7 +8907,8 @@ exit 1
     }
 
     #[test]
-    fn qwen4_quote_keeps_the_f32_graph_without_the_kv_switch() {        let _env = lock_test_env();
+    fn qwen4_quote_keeps_the_f32_graph_without_the_kv_switch() {
+        let _env = lock_test_env();
         let _kv = EnvGuard::unset(QWEN4_KV_ENV);
         let _idx = EnvGuard::unset(QWEN4_INDEX_KV_ENV);
         let _pool = EnvGuard::set(QWEN4_CACHE_MIB_ENV, "4608");

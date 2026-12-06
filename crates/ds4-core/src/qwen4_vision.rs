@@ -9,8 +9,8 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{Error, Result};
 use crate::tensors::TensorInventory;
+use crate::{Error, Result};
 
 /// The sidecar name used by the release and the launchers.
 pub const SIDECAR_FILE: &str = "mmproj-BF16.gguf";
@@ -31,8 +31,12 @@ fn fail(path: &Path, what: &str) -> Error {
 /// `mmproj-F16.gguf` beside the model, then the common aliases.
 pub fn discover(model: &Path) -> Option<PathBuf> {
     let dir = model.parent()?;
-    for name in [SIDECAR_FILE, "mmproj-F16.gguf", "mmproj.gguf",
-                 "mmproj-model-f16.gguf"] {
+    for name in [
+        SIDECAR_FILE,
+        "mmproj-F16.gguf",
+        "mmproj.gguf",
+        "mmproj-model-f16.gguf",
+    ] {
         let candidate = dir.join(name);
         if candidate.is_file() {
             return Some(candidate);
@@ -57,13 +61,14 @@ pub fn probe(path: &Path) -> Result<()> {
             t.typ == typ
         };
         if !ok {
-            return Err(fail(path, &format!(
-                "{name} has type {} (want {typ})", t.typ)));
+            return Err(fail(
+                path,
+                &format!("{name} has type {} (want {typ})", t.typ),
+            ));
         }
         let got = &t.dim[..t.ndim as usize];
         if got != dims {
-            return Err(fail(path, &format!(
-                "{name} dims {got:?} != {dims:?}")));
+            return Err(fail(path, &format!("{name} dims {got:?} != {dims:?}")));
         }
         Ok(())
     };
@@ -78,15 +83,31 @@ pub fn probe(path: &Path) -> Result<()> {
     for il in 0..27u32 {
         require(&format!("v.blk.{il}.ln1.weight"), FN_F32, &[1152])?;
         require(&format!("v.blk.{il}.ln1.bias"), FN_F32, &[1152])?;
-        require(&format!("v.blk.{il}.attn_qkv.weight"), FN_MATRIX, &[1152, 3456])?;
+        require(
+            &format!("v.blk.{il}.attn_qkv.weight"),
+            FN_MATRIX,
+            &[1152, 3456],
+        )?;
         require(&format!("v.blk.{il}.attn_qkv.bias"), FN_F32, &[3456])?;
-        require(&format!("v.blk.{il}.attn_out.weight"), FN_MATRIX, &[1152, 1152])?;
+        require(
+            &format!("v.blk.{il}.attn_out.weight"),
+            FN_MATRIX,
+            &[1152, 1152],
+        )?;
         require(&format!("v.blk.{il}.attn_out.bias"), FN_F32, &[1152])?;
         require(&format!("v.blk.{il}.ln2.weight"), FN_F32, &[1152])?;
         require(&format!("v.blk.{il}.ln2.bias"), FN_F32, &[1152])?;
-        require(&format!("v.blk.{il}.ffn_up.weight"), FN_MATRIX, &[1152, 4304])?;
+        require(
+            &format!("v.blk.{il}.ffn_up.weight"),
+            FN_MATRIX,
+            &[1152, 4304],
+        )?;
         require(&format!("v.blk.{il}.ffn_up.bias"), FN_F32, &[4304])?;
-        require(&format!("v.blk.{il}.ffn_down.weight"), FN_MATRIX, &[4304, 1152])?;
+        require(
+            &format!("v.blk.{il}.ffn_down.weight"),
+            FN_MATRIX,
+            &[4304, 1152],
+        )?;
         require(&format!("v.blk.{il}.ffn_down.bias"), FN_F32, &[1152])?;
     }
 

@@ -169,9 +169,7 @@ impl Release {
     fn controls(self) -> Option<([u64; 3], [u64; HEADS])> {
         match self {
             Self::Qwen38Fp8 => Some((FP8_MULTIPLIERS, FP8_HEAD_VOCAB)),
-            Self::Qwen4Bf16 | Self::Qwen4Fp8 => {
-                Some((QWEN4_MULTIPLIERS, QWEN4_HEAD_VOCAB))
-            }
+            Self::Qwen4Bf16 | Self::Qwen4Fp8 => Some((QWEN4_MULTIPLIERS, QWEN4_HEAD_VOCAB)),
             Self::Qwen38Bf16 => None,
         }
     }
@@ -829,7 +827,9 @@ mod tests {
             ("usable rows", |m| {
                 m["usable_vocabulary_rows"] = (QWEN4_USABLE_ROWS - 1).into()
             }),
-            ("part rows", |m| m["logical_parts"][3]["rows"] = 1_250_027u64.into()),
+            ("part rows", |m| {
+                m["logical_parts"][3]["rows"] = 1_250_027u64.into()
+            }),
             ("part offset", |m| {
                 m["logical_parts"][33]["file_offset"] = 4096.into()
             }),
