@@ -29247,6 +29247,52 @@ static bool qwen4exp_graph_ensure_mrope(
 static bool qwen4exp_graph_verify_ready_up_to(
         const ds4_qwen_gpu_graph *graph, uint32_t pos, uint32_t rows);
 
+/* Publish per-token and per-layer decode scalars for Qwen4 single-session
+ * decode (rows == 1) and consecutive-position MTP verify (rows <= ratio).
+ * Follows the sparse-family publisher (ds4.c:31025-31068) and the QSA emit
+ * schedule (ds4.c:26571-26572): pre-emit index_row = pos0 / ratio,
+ * post-emit n_index_comp = (pos0 + rows) / ratio, and zeros on non-QSA
+ * layers.  Prefill chunks (rows > ratio) and two-bank independent sessions
+ * (qwen4exp_graph_forward_decode_rows) stay on inline args. */
+static void qwen4exp_publish_decode_scalars(
+        const ds4_qwen_gpu_graph *graph,
+        uint32_t                  pos0,
+        uint32_t                  rows,
+        int                       token0) {
+    if (!graph || rows == 0u) return;
+    const uint32_t ratio = graph->qsa_ws.ratio ? graph->qsa_ws.ratio : 4u;
+    if (rows > ratio) return;
+    const uint32_t old_blocks = pos0 / ratio;
+    const uint32_t max_blocks = (pos0 + rows) / ratio;
+    const uint32_t emit_flag = (max_blocks > old_blocks) ? 1u : 0u;
+    ds4_gpu_decode_scalars_init();
+    ds4_gpu_decode_scalars_set(pos0,
+                               graph->context_cap,
+                               graph->context_cap,
+                               ratio,
+                               max_blocks,
+                               emit_flag,
+                               (uint32_t)token0);
+    ds4_gpu_decode_scalars_flush();
+    ds4_gpu_decode_layer_scalars_init();
+    for (uint32_t il = 0u; il < DS4_N_LAYER; il++) {
+        if (ds4_qwen4exp_layer_is_full_attention(il)) {
+            const uint32_t il_ratio = graph->qsa_state[il].ratio
+                ? graph->qsa_state[il].ratio : ratio;
+            const uint32_t il_old = pos0 / il_ratio;
+            const uint32_t il_max = (pos0 + rows) / il_ratio;
+            ds4_gpu_decode_layer_scalars_set(il,
+                                             il_max,
+                                             il_max,
+                                             il_old,
+                                             il_old);
+        } else {
+            ds4_gpu_decode_layer_scalars_set(il, 0u, 0u, 0u, 0u);
+        }
+    }
+    ds4_gpu_decode_layer_scalars_flush();
+}
+
 static bool qwen4exp_graph_forward_chunk_impl(
         ds4_qwen_gpu_graph *graph,
         const ds4_model *model,
@@ -29285,6 +29331,7 @@ static bool qwen4exp_graph_forward_chunk_impl(
                 ple_error[0] ? ple_error : "unknown error");
         return false;
     }
+    qwen4exp_publish_decode_scalars(graph, pos0, rows, tokens[0]);
     if (!ds4_gpu_tensor_write(
             graph->tokens, 0, tokens, (uint64_t)rows * sizeof(int32_t)) ||
         !ds4_gpu_embed_tokens_quant_tensor(
