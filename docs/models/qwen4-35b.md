@@ -76,6 +76,15 @@ frontier and the numerical gate are in
 [the Phase 5 evidence](../../evidence/campaigns/2026-12/qwen4-35b-phase5-expert-cache.md)
 and [the q8_0 KV evidence](../../evidence/campaigns/2026-12/qwen4-35b-phase5b-q8-kv.md).
 
+`DS4_QWEN4_INDEX_KV=q8_0` stores the raw and pooled index caches in the
+same 34-byte blocks (128 values = 4 blocks = 136 B, against 512 B F32).
+At 128K with chunk 1024 and MTP on it saves 646 MiB of graph and moves the
+admission ladder from a 2,560 to a 3,072 MiB pool. Top-1 is unchanged at
+2.7K and 9K tokens, KL is 1.6e-4 at 9K, and a 32K needle answers correctly
+on both lanes; the greedy text can diverge at a near-tie after the answer.
+F32 stays the engine default and is the rollback. Numbers are in
+[the q8_0 index evidence](../../evidence/campaigns/2026-12/qwen4-35b-phase5f-index-q8.md).
+
 ## Tensor contract
 
 The 911 names are exactly `crates/ds4-core/src/qwen4_35b/bind.rs` and

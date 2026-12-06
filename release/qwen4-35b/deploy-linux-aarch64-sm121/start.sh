@@ -12,7 +12,7 @@
 #   ./start.sh start|stop|restart|status|logs [n]|chat [text]|plan|check
 #
 # Defaults are the qualified Spark shape; every knob can be overridden from the
-# environment: CTX, PREFILL, MOE_CACHE_MIB, PLE_CACHE_MIB, KV, TOK, THREADS,
+# environment: CTX, PREFILL, MOE_CACHE_MIB, PLE_CACHE_MIB, KV, INDEX_KV, TOK, THREADS,
 # PORT, HOST, BIN, ART, MODEL.
 #
 #   ./start.sh start                      # 128K, q8_0 K/V, all experts resident
@@ -66,6 +66,10 @@ CTX="${CTX:-131072}"
 PREFILL="${PREFILL:-2048}"
 PLE_CACHE_MIB="${PLE_CACHE_MIB:-2048}"
 KV="${KV:-q8_0}"
+# Index-cache storage: f32 is the reference; the 4070's 32K needle gate
+# passed for q8_0. The Spark keeps f32 until its sm_121 build runs the same
+# gate (the full 17,280 MiB pool leaves no admission gain here).
+INDEX_KV="${INDEX_KV:-f32}"
 # MTP is the embedded nextn drafter: the bank lane drafts one token and the
 # two-row verify now routes both rows through the expert pool. MTP costs a
 # larger admission quote, so the pool ceiling drops when it is on.
@@ -87,6 +91,7 @@ KNOBS=(
     DS4_MEM_FLOOR_GB=1
     DS4_SESSION_GRAPH_HEADROOM_MB=256
     DS4_QWEN4_KV="$KV"
+    DS4_QWEN4_INDEX_KV="$INDEX_KV"
     DS4_QWEN_PLE_CACHE_MB="$PLE_CACHE_MIB"
     DS4_QWEN_PREFILL_CHUNK="$PREFILL"
 )

@@ -1706,8 +1706,7 @@ int ds4_gpu_qwen4exp_gdn_gated_rms_norm_tensor(
 /* Qwen Sparse Attention (QSA) text path. These entries preserve the
  * reference's four-token index blocks, score-sorted selection converted back
  * to ascending token order, first-dimension half-split RoPE, GQA KV mapping,
- * and sigmoid output gate. Caches and activations are F32 in this
- * correctness-first implementation; packed storage is a later optimization. */
+ * and sigmoid output gate. Caches are F32, or Q8_0 when index_q8 is set. */
 int ds4_gpu_qwen4exp_qsa_split_index_tensor(
         ds4_gpu_tensor       *query,
         ds4_gpu_tensor       *raw_key_cache,
@@ -1716,7 +1715,8 @@ int ds4_gpu_qwen4exp_qsa_split_index_tensor(
         uint32_t                pos0,
         uint32_t                cache_cap,
         uint32_t                q_heads,
-        uint32_t                head_dim);
+        uint32_t                head_dim,
+        uint32_t                index_q8);
 
 /* Qwen4-35B has separate indexer q/k projections: store the k rows. */
 int ds4_gpu_qwen4exp_qsa_store_index_k_tensor(
@@ -1725,7 +1725,8 @@ int ds4_gpu_qwen4exp_qsa_store_index_k_tensor(
         uint32_t                rows,
         uint32_t                pos0,
         uint32_t                cache_cap,
-        uint32_t                head_dim);
+        uint32_t                head_dim,
+        uint32_t                index_q8);
 
 int ds4_gpu_qwen4exp_qsa_split_q_gate_tensor(
         ds4_gpu_tensor       *query,
@@ -1774,7 +1775,8 @@ int ds4_gpu_qwen4exp_qsa_pool_blocks_tensor(
         float                   freq_base,
         float                   scale_factor,
         uint32_t                n_ctx_orig,
-        float                   eps);
+        float                   eps,
+        uint32_t                index_q8);
 
 int ds4_gpu_qwen4exp_qsa_block_scores_tensor(
         ds4_gpu_tensor       *scores,
@@ -1785,7 +1787,8 @@ int ds4_gpu_qwen4exp_qsa_block_scores_tensor(
         uint32_t                max_blocks,
         uint32_t                q_heads,
         uint32_t                head_dim,
-        uint32_t                ratio);
+        uint32_t                ratio,
+        uint32_t                index_q8);
 
 int ds4_gpu_qwen4exp_qsa_expand_selection_tensor(
         ds4_gpu_tensor       *tokens,

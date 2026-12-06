@@ -26,6 +26,7 @@ THREADS="${THREADS:-10}"
 PARALLEL="${PARALLEL:-1}"
 PLE_CACHE_MIB="${DS4_QWEN_PLE_CACHE_MB:-512}"
 KVD="${DS4_QWEN4_KV:-q8_0}"
+INDEX_KVD="${DS4_QWEN4_INDEX_KV:-f32}"
 
 # The floor is a host-RAM reserve. On a discrete card it must not be charged
 # to the device budget: 1 GiB here held the 128K chunk at 256 rows. The
@@ -33,6 +34,7 @@ KVD="${DS4_QWEN4_KV:-q8_0}"
 export DS4_MEM_FLOOR_GB="${DS4_MEM_FLOOR_GB:-0}"
 export DS4_SESSION_GRAPH_HEADROOM_MB="${DS4_SESSION_GRAPH_HEADROOM_MB:-256}"
 export DS4_QWEN4_KV="$KVD"
+export DS4_QWEN4_INDEX_KV="$INDEX_KVD"
 export DS4_QWEN_PLE_CACHE_MB="$PLE_CACHE_MIB"
 export DS4_QWEN_PREFILL_CHUNK="$PREFILL_CHUNK"
 

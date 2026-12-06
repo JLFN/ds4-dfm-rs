@@ -10568,6 +10568,14 @@ __global__ static void qwen4exp_gdn_gated_rms_norm_kernel(
     out[base + d] = x * scale * weight[d] * sigmoid;
 }
 
+/* One value of a q8_0 cache row: `blocks_per_row` blocks of 32 values. */
+__device__ static inline float qwen4exp_q8_cache_value(
+        const cuda_block_q8_0 *base, uint64_t blocks_per_row,
+        uint64_t row, uint32_t col) {
+    const cuda_block_q8_0 *b = base + row * blocks_per_row + (col >> 5u);
+    return __half2float(__ushort_as_half(b->d)) * (float)b->qs[col & 31u];
+}
+
 /* QSA index projection layout is [four query heads, one raw key]. Store the
  * raw key at its absolute token position and compact the query heads into a
  * standalone tensor for zero-centred RMSNorm and RoPE. */
@@ -10581,7 +10589,7 @@ __global__ static void qwen4exp_qsa_split_index_kernel(
     const uint32_t d = (uint32_t)(i % width);
     const uint32_t row = (uint32_t)(i / width);
     query[i] = qk[(uint64_t)row * (width + head_dim) + d];
-    if (d < head_dim) {
+    if (raw_key_cache && d < head_dim) {
         raw_key_cache[(uint64_t)(pos0 + row) * head_dim + d] =
             qk[(uint64_t)row * (width + head_dim) + width + d];
     }
@@ -10724,14 +10732,21 @@ __global__ static void qwen4exp_qsa_pool_blocks_kernel(
         const int32_t *positions,
         uint32_t first_block, uint32_t n_blocks, uint32_t ratio,
         uint32_t head_dim, uint32_t rotary_dim, qwen4exp_rope_freqs freqs,
-        float eps) {
+        float eps, uint32_t index_q8) {
     const uint32_t local_block = blockIdx.x;
     const uint32_t d = threadIdx.x;
     if (local_block >= n_blocks || d >= head_dim) return;
     const uint32_t block = first_block + local_block;
+    const uint32_t blocks_per_row = head_dim >> 5u;
     float mean = 0.0f;
-    for (uint32_t r = 0; r < ratio; r++)
-        mean += raw_key_cache[((uint64_t)block * ratio + r) * head_dim + d];
+    for (uint32_t r = 0; r < ratio; r++) {
+        const float raw = index_q8
+            ? qwen4exp_q8_cache_value(
+                  (const cuda_block_q8_0 *)raw_key_cache, blocks_per_row,
+                  (uint64_t)block * ratio + r, d)
+            : raw_key_cache[((uint64_t)block * ratio + r) * head_dim + d];
+        mean += raw;
+    }
     mean /= (float)ratio;
     extern __shared__ float shared[];
     float *value = shared;
@@ -10760,10 +10775,36 @@ __global__ static void qwen4exp_qsa_pool_blocks_kernel(
         s *= freqs.attn_factor;
         const float x0 = value[d];
         const float x1 = value[d + half];
-        pooled_cache[out_base + d] = x0 * c - x1 * s;
-        pooled_cache[out_base + d + half] = x1 * c + x0 * s;
-    } else if (d >= rotary_dim) {
+        if (index_q8) {
+            value[d] = x0 * c - x1 * s;
+            value[d + half] = x1 * c + x0 * s;
+        } else {
+            pooled_cache[out_base + d] = x0 * c - x1 * s;
+            pooled_cache[out_base + d + half] = x1 * c + x0 * s;
+        }
+    } else if (d >= rotary_dim && !index_q8) {
         pooled_cache[out_base + d] = value[d];
+    }
+    /* q8_0 pooled row: each warp owns one 32-value block, so the amax is a
+     * warp reduction and lane 0 writes the half scale. */
+    if (index_q8) {
+        __syncthreads();
+        const uint32_t sub = d >> 5u;
+        const uint32_t lane = d & 31u;
+        float amax = fabsf(value[d]);
+        for (uint32_t offset = 16u; offset > 0u; offset >>= 1u) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+        }
+        const float scale = amax / 127.0f;
+        const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+        cuda_block_q8_0 *dst =
+            (cuda_block_q8_0 *)pooled_cache +
+            (uint64_t)block * blocks_per_row + sub;
+        if (lane == 0u) {
+            dst->d = __half_as_ushort(__float2half_rn(scale));
+        }
+        dst->qs[lane] = (int8_t)lrintf(
+            fminf(127.0f, fmaxf(-127.0f, value[d] * inv)));
     }
 }
 
@@ -10773,7 +10814,8 @@ __global__ static void qwen4exp_qsa_pool_blocks_kernel(
 __global__ static void qwen4exp_qsa_block_scores_kernel(
         float *scores, const float *query, const float *pooled_cache,
         uint32_t rows, uint32_t pos0, uint32_t max_blocks,
-        uint32_t q_heads, uint32_t head_dim, uint32_t ratio) {
+        uint32_t q_heads, uint32_t head_dim, uint32_t ratio,
+        uint32_t index_q8) {
     const uint32_t block = blockIdx.x;
     const uint32_t row = blockIdx.y;
     const uint32_t d = threadIdx.x;
@@ -10785,7 +10827,11 @@ __global__ static void qwen4exp_qsa_block_scores_kernel(
         return;
     }
     extern __shared__ float partial[];
-    const float key = pooled_cache[(uint64_t)block * head_dim + d];
+    const float key = index_q8
+        ? qwen4exp_q8_cache_value(
+              (const cuda_block_q8_0 *)pooled_cache, head_dim >> 5u,
+              block, d)
+        : pooled_cache[(uint64_t)block * head_dim + d];
     const uint64_t qbase = (uint64_t)row * q_heads * head_dim;
     for (uint32_t h = 0; h < q_heads; h++)
         partial[(uint64_t)h * head_dim + d] =
@@ -10828,7 +10874,7 @@ __global__ __launch_bounds__(TILE_ROWS * 32u)
 static void qwen4exp_qsa_block_scores_tiled_kernel(
         float *scores, const float *query, const float *pooled_cache,
         uint32_t rows, uint32_t pos0, uint32_t max_blocks,
-        uint32_t ratio) {
+        uint32_t ratio, uint32_t index_q8) {
     static_assert(TILE_ROWS * 32u <= 1024u, "QSA tile exceeds CUDA block");
     static_assert(TILE_BLOCKS % QSA_SCORE_BLOCKS_PER_STEP == 0u,
                   "QSA tile must hold whole block steps");
@@ -10845,13 +10891,24 @@ static void qwen4exp_qsa_block_scores_tiled_kernel(
     const uint32_t tile_blocks =
         min(TILE_BLOCKS, max_blocks - first_block);
 
-    const float4 *pooled4 = reinterpret_cast<const float4 *>(
-        pooled_cache + (uint64_t)first_block * 128u);
-    for (uint32_t i = tid; i < tile_blocks * 32u; i += blockDim.x) {
-        const uint32_t b = i >> 5u;
-        const uint32_t c = i & 31u;
-        *reinterpret_cast<float4 *>(
-            key_tile + b * QSA_SCORE_KEY_STRIDE + c * 4u) = pooled4[i];
+    if (index_q8) {
+        const cuda_block_q8_0 *pooled8 =
+            reinterpret_cast<const cuda_block_q8_0 *>(pooled_cache);
+        for (uint32_t i = tid; i < tile_blocks * 128u; i += blockDim.x) {
+            const uint32_t b = i >> 7u;
+            const uint32_t c = i & 127u;
+            key_tile[b * QSA_SCORE_KEY_STRIDE + c] =
+                qwen4exp_q8_cache_value(pooled8, 4u, first_block + b, c);
+        }
+    } else {
+        const float4 *pooled4 = reinterpret_cast<const float4 *>(
+            pooled_cache + (uint64_t)first_block * 128u);
+        for (uint32_t i = tid; i < tile_blocks * 32u; i += blockDim.x) {
+            const uint32_t b = i >> 5u;
+            const uint32_t c = i & 31u;
+            *reinterpret_cast<float4 *>(
+                key_tile + b * QSA_SCORE_KEY_STRIDE + c * 4u) = pooled4[i];
+        }
     }
     float4 q[4][QSA_SCORE_VEC_PER_LANE];
 #pragma unroll
@@ -11046,14 +11103,6 @@ __global__ static void qwen4exp_qsa_store_kv_q8_kernel(
     const uint64_t dst = (uint64_t)(pos0 + row) * blocks + b;
     k_cache[dst] = kb;
     v_cache[dst] = vb;
-}
-
-/* One value of a q8_0 cache row: `blocks_per_row` blocks of 32 values. */
-__device__ static inline float qwen4exp_q8_cache_value(
-        const cuda_block_q8_0 *base, uint64_t blocks_per_row,
-        uint64_t row, uint32_t col) {
-    const cuda_block_q8_0 *b = base + row * blocks_per_row + (col >> 5u);
-    return __half2float(__ushort_as_half(b->d)) * (float)b->qs[col & 31u];
 }
 
 __global__ static void qwen4exp_qsa_attention_scores_kernel(
@@ -28725,10 +28774,16 @@ extern "C" int ds4_gpu_qwen4exp_gdn_gated_rms_norm_tensor(
                    "Qwen4Exp Gated DeltaNet gated RMSNorm launch");
 }
 
+__global__ static void qwen4exp_qsa_store_index_k_q8_kernel(
+        cuda_block_q8_0 *raw_key_cache, const float *k, uint32_t rows,
+        uint32_t pos0, uint32_t head_dim, uint32_t src_stride,
+        uint64_t count);
+
 extern "C" int ds4_gpu_qwen4exp_qsa_split_index_tensor(
         ds4_gpu_tensor *query, ds4_gpu_tensor *raw_key_cache,
         const ds4_gpu_tensor *qk, uint32_t rows, uint32_t pos0,
-        uint32_t cache_cap, uint32_t q_heads, uint32_t head_dim) {
+        uint32_t cache_cap, uint32_t q_heads, uint32_t head_dim,
+        uint32_t index_q8) {
     if (!query || !raw_key_cache || !qk || rows == 0u || q_heads == 0u ||
         head_dim == 0u || pos0 > cache_cap || rows > cache_cap - pos0 ||
         query->ptr == qk->ptr || raw_key_cache->ptr == qk->ptr) {
@@ -28737,21 +28792,38 @@ extern "C" int ds4_gpu_qwen4exp_qsa_split_index_tensor(
     const uint64_t q_width = (uint64_t)q_heads * head_dim;
     const uint64_t qk_width = q_width + head_dim;
     const uint64_t count = (uint64_t)rows * q_width;
-    if (q_width > UINT32_MAX || count > UINT64_MAX / sizeof(float) ||
+    const uint64_t index_row = index_q8
+        ? (uint64_t)(head_dim / 32u) * 34u
+        : (uint64_t)head_dim * sizeof(float);
+    if ((index_q8 && (head_dim & 31u) != 0u) || index_row == 0u ||
+        q_width > UINT32_MAX || count > UINT64_MAX / sizeof(float) ||
         (uint64_t)rows * qk_width > UINT64_MAX / sizeof(float) ||
-        (uint64_t)cache_cap * head_dim > UINT64_MAX / sizeof(float) ||
+        (uint64_t)cache_cap > UINT64_MAX / index_row ||
         (count + 255u) / 256u > (uint64_t)INT_MAX ||
         query->bytes < count * sizeof(float) ||
         qk->bytes < (uint64_t)rows * qk_width * sizeof(float) ||
-        raw_key_cache->bytes <
-            (uint64_t)cache_cap * head_dim * sizeof(float)) {
+        raw_key_cache->bytes < (uint64_t)cache_cap * index_row) {
         return 0;
     }
-    qwen4exp_qsa_split_index_kernel<<<
-        (count + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
-        (float *)query->ptr, (float *)raw_key_cache->ptr,
-        (const float *)qk->ptr, rows, pos0, q_heads, head_dim,
-        cache_cap, count);
+    if (index_q8) {
+        /* The query half stays F32; the key half is quantized blockwise. */
+        qwen4exp_qsa_split_index_kernel<<<
+            (count + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
+            (float *)query->ptr, NULL, (const float *)qk->ptr,
+            rows, pos0, q_heads, head_dim, cache_cap, count);
+        const uint64_t blocks = (uint64_t)rows * (head_dim >> 5u);
+        qwen4exp_qsa_store_index_k_q8_kernel<<<
+            (blocks + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
+            (cuda_block_q8_0 *)raw_key_cache->ptr,
+            (const float *)qk->ptr + q_width, rows, pos0, head_dim,
+            (uint32_t)qk_width, blocks);
+    } else {
+        qwen4exp_qsa_split_index_kernel<<<
+            (count + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
+            (float *)query->ptr, (float *)raw_key_cache->ptr,
+            (const float *)qk->ptr, rows, pos0, q_heads, head_dim,
+            cache_cap, count);
+    }
     return cuda_ok(cudaGetLastError(), "Qwen4Exp QSA index split/store launch");
 }
 
@@ -28767,25 +28839,69 @@ __global__ static void qwen4exp_qsa_store_index_k_kernel(
     raw_key_cache[(uint64_t)(pos0 + row) * head_dim + d] = k[i];
 }
 
+/* q8_0 store: one thread per 32-value block of one row. src_stride lets the
+ * fused qk layout hand over a key that starts after the query heads. */
+__global__ static void qwen4exp_qsa_store_index_k_q8_kernel(
+        cuda_block_q8_0 *raw_key_cache, const float *k, uint32_t rows,
+        uint32_t pos0, uint32_t head_dim, uint32_t src_stride,
+        uint64_t count) {
+    const uint32_t blocks = head_dim >> 5u;
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const uint32_t row = (uint32_t)(i / blocks);
+    const uint32_t b = (uint32_t)(i % blocks);
+    const float *src = k + (uint64_t)row * src_stride + (uint64_t)b * 32u;
+    float values[32];
+    float amax = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < 32u; j++) {
+        values[j] = src[j];
+        amax = fmaxf(amax, fabsf(values[j]));
+    }
+    const float scale = amax / 127.0f;
+    const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+    cuda_block_q8_0 block;
+    block.d = __half_as_ushort(__float2half_rn(scale));
+#pragma unroll
+    for (uint32_t j = 0; j < 32u; j++) {
+        block.qs[j] = (int8_t)lrintf(
+            fminf(127.0f, fmaxf(-127.0f, values[j] * inv)));
+    }
+    raw_key_cache[(uint64_t)(pos0 + row) * blocks + b] = block;
+}
+
 extern "C" int ds4_gpu_qwen4exp_qsa_store_index_k_tensor(
         ds4_gpu_tensor *raw_key_cache, const ds4_gpu_tensor *k,
         uint32_t rows, uint32_t pos0, uint32_t cache_cap,
-        uint32_t head_dim) {
+        uint32_t head_dim, uint32_t index_q8) {
     if (!raw_key_cache || !k || rows == 0u || head_dim == 0u ||
         pos0 > cache_cap || rows > cache_cap - pos0) {
         return 0;
     }
     const uint64_t count = (uint64_t)rows * head_dim;
-    if (count > UINT64_MAX / sizeof(float) ||
+    const uint64_t index_row = index_q8
+        ? (uint64_t)(head_dim / 32u) * 34u
+        : (uint64_t)head_dim * sizeof(float);
+    if ((index_q8 && (head_dim & 31u) != 0u) || index_row == 0u ||
+        count > UINT64_MAX / sizeof(float) ||
         (count + 255u) / 256u > (uint64_t)INT_MAX ||
+        (uint64_t)cache_cap > UINT64_MAX / index_row ||
         k->bytes < count * sizeof(float) ||
-        raw_key_cache->bytes < (uint64_t)cache_cap * head_dim * sizeof(float)) {
+        raw_key_cache->bytes < (uint64_t)cache_cap * index_row) {
         return 0;
     }
-    qwen4exp_qsa_store_index_k_kernel<<<
-        (count + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
-        (float *)raw_key_cache->ptr, (const float *)k->ptr, rows, pos0,
-        head_dim, cache_cap, count);
+    if (index_q8) {
+        const uint64_t blocks = (uint64_t)rows * (head_dim >> 5u);
+        qwen4exp_qsa_store_index_k_q8_kernel<<<
+            (blocks + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
+            (cuda_block_q8_0 *)raw_key_cache->ptr, (const float *)k->ptr,
+            rows, pos0, head_dim, head_dim, blocks);
+    } else {
+        qwen4exp_qsa_store_index_k_kernel<<<
+            (count + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
+            (float *)raw_key_cache->ptr, (const float *)k->ptr, rows, pos0,
+            head_dim, cache_cap, count);
+    }
     return cuda_ok(cudaGetLastError(), "Qwen4Exp QSA index-k store launch");
 }
 
@@ -28880,12 +28996,14 @@ extern "C" int ds4_gpu_qwen4exp_qsa_pool_blocks_tensor(
         uint64_t norm_weight_offset, uint32_t first_block,
         uint32_t n_blocks, uint32_t block_cap, uint32_t ratio,
         uint32_t head_dim, uint32_t rotary_dim, float freq_base,
-        float scale_factor, uint32_t n_ctx_orig, float eps) {
+        float scale_factor, uint32_t n_ctx_orig, float eps,
+        uint32_t index_q8) {
     if (!pooled_cache || !raw_key_cache || !model_map || n_blocks == 0u ||
         ratio == 0u || head_dim == 0u || head_dim > 1024u ||
         (head_dim & (head_dim - 1u)) != 0u || rotary_dim == 0u ||
         rotary_dim > head_dim ||
         rotary_dim > QWEN4EXP_QSA_MAX_ROTARY_DIM || (rotary_dim & 1u) ||
+        (index_q8 && (head_dim & 31u) != 0u) ||
         first_block > block_cap || n_blocks > block_cap - first_block ||
         !isfinite(freq_base) || freq_base <= 0.0f ||
         !isfinite(scale_factor) || scale_factor < 1.0f || n_ctx_orig == 0u ||
@@ -28893,13 +29011,13 @@ extern "C" int ds4_gpu_qwen4exp_qsa_pool_blocks_tensor(
         return 0;
     }
     const uint64_t weight_bytes = (uint64_t)head_dim * sizeof(float);
-    const uint64_t pooled_values = (uint64_t)block_cap * head_dim;
-    const uint64_t raw_values = (uint64_t)block_cap * ratio * head_dim;
+    const uint64_t index_row = index_q8
+        ? (uint64_t)(head_dim / 32u) * 34u
+        : (uint64_t)head_dim * sizeof(float);
     if (weight_bytes > model_size - norm_weight_offset ||
-        pooled_values > UINT64_MAX / sizeof(float) ||
-        raw_values > UINT64_MAX / sizeof(float) ||
-        pooled_cache->bytes < pooled_values * sizeof(float) ||
-        raw_key_cache->bytes < raw_values * sizeof(float) ||
+        (uint64_t)block_cap > UINT64_MAX / index_row ||
+        pooled_cache->bytes < (uint64_t)block_cap * index_row ||
+        raw_key_cache->bytes < (uint64_t)block_cap * ratio * index_row ||
         (positions && positions->bytes <
             (uint64_t)(first_block + n_blocks) * ratio * 3u * sizeof(int32_t))) {
         return 0;
@@ -28917,7 +29035,7 @@ extern "C" int ds4_gpu_qwen4exp_qsa_pool_blocks_tensor(
         (float *)pooled_cache->ptr, (const float *)raw_key_cache->ptr,
         weight, positions ? (const int32_t *)positions->ptr : NULL,
         first_block, n_blocks, ratio, head_dim, rotary_dim,
-        freqs, eps);
+        freqs, eps, index_q8);
     return cuda_ok(cudaGetLastError(), "Qwen4Exp QSA pooled blocks launch");
 }
 
@@ -28925,22 +29043,25 @@ extern "C" int ds4_gpu_qwen4exp_qsa_block_scores_tensor(
         ds4_gpu_tensor *scores, const ds4_gpu_tensor *query,
         const ds4_gpu_tensor *pooled_cache, uint32_t rows,
         uint32_t pos0, uint32_t max_blocks, uint32_t q_heads,
-        uint32_t head_dim, uint32_t ratio) {
+        uint32_t head_dim, uint32_t ratio, uint32_t index_q8) {
     if (!scores || !query || !pooled_cache || rows == 0u ||
         max_blocks == 0u || q_heads == 0u || head_dim == 0u ||
         head_dim > 1024u || (head_dim & (head_dim - 1u)) != 0u ||
+        (index_q8 && (head_dim & 31u) != 0u) ||
         ratio == 0u || max_blocks > (pos0 + rows) / ratio) {
         return 0;
     }
     const uint64_t score_count = (uint64_t)rows * max_blocks;
     const uint64_t query_count = (uint64_t)rows * q_heads * head_dim;
-    const uint64_t pooled_count = (uint64_t)max_blocks * head_dim;
+    const uint64_t index_row = index_q8
+        ? (uint64_t)(head_dim / 32u) * 34u
+        : (uint64_t)head_dim * sizeof(float);
     if (score_count > UINT64_MAX / sizeof(float) ||
         query_count > UINT64_MAX / sizeof(float) ||
-        pooled_count > UINT64_MAX / sizeof(float) ||
+        (uint64_t)max_blocks > UINT64_MAX / index_row ||
         scores->bytes < score_count * sizeof(float) ||
         query->bytes < query_count * sizeof(float) ||
-        pooled_cache->bytes < pooled_count * sizeof(float)) {
+        pooled_cache->bytes < (uint64_t)max_blocks * index_row) {
         return 0;
     }
     if (rows >= 16u && q_heads == 4u && head_dim == 128u &&
@@ -28953,7 +29074,7 @@ extern "C" int ds4_gpu_qwen4exp_qsa_block_scores_tensor(
             grid, tile_rows * 32u, 0, ds4_current_stream()>>>(
             (float *)scores->ptr, (const float *)query->ptr,
             (const float *)pooled_cache->ptr, rows, pos0, max_blocks,
-            ratio);
+            ratio, index_q8);
     } else {
         dim3 grid(max_blocks, rows, 1u);
         qwen4exp_qsa_block_scores_kernel<<<
@@ -28961,7 +29082,7 @@ extern "C" int ds4_gpu_qwen4exp_qsa_block_scores_tensor(
             ds4_current_stream()>>>(
             (float *)scores->ptr, (const float *)query->ptr,
             (const float *)pooled_cache->ptr, rows, pos0, max_blocks,
-            q_heads, head_dim, ratio);
+            q_heads, head_dim, ratio, index_q8);
     }
     return cuda_ok(cudaGetLastError(), "Qwen4Exp QSA block scores launch");
 }

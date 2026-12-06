@@ -13,7 +13,7 @@
 #   ./start.sh start|stop|restart|status|logs [n]|chat [text]|plan|check
 #
 # Defaults are the qualified 128K shape; every knob can be overridden from the
-# environment: CTX, PREFILL, MOE_CACHE_MIB, PLE_CACHE_MIB, KV, TOK, THREADS,
+# environment: CTX, PREFILL, MOE_CACHE_MIB, PLE_CACHE_MIB, KV, INDEX_KV, TOK, THREADS,
 # PORT, HOST, BIN, ART, MODEL.
 #
 #   ./start.sh start                      # 128K, q8_0 K/V, 1024-row chunks
@@ -69,6 +69,11 @@ CTX="${CTX:-131072}"
 PREFILL="${PREFILL:-1024}"
 PLE_CACHE_MIB="${PLE_CACHE_MIB:-512}"
 KV="${KV:-q8_0}"
+# Index-cache storage: q8_0 saves 646 MiB of 128K graph at chunk 1024 with
+# MTP on, which moves the 128K ladder from a 2,560 to a 3,072 MiB pool.
+# Measured gate: top-1 identical at 2.7K/9K tokens, a correct 32K needle
+# (7,412) on both lanes, KL 1.6e-4 at 9K. f32 is the rollback.
+INDEX_KV="${INDEX_KV:-q8_0}"
 # MTP is the embedded nextn drafter: the bank lane drafts one token and the
 # two-row verify now routes both rows through the expert pool. MTP costs a
 # larger admission quote, so the pool ceiling drops when it is on.
@@ -90,6 +95,7 @@ KNOBS=(
     DS4_MEM_FLOOR_GB=0
     DS4_SESSION_GRAPH_HEADROOM_MB=256
     DS4_QWEN4_KV="$KV"
+    DS4_QWEN4_INDEX_KV="$INDEX_KV"
     DS4_QWEN_PLE_CACHE_MB="$PLE_CACHE_MIB"
     DS4_QWEN_PREFILL_CHUNK="$PREFILL"
 )

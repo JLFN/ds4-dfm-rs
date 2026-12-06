@@ -2051,6 +2051,30 @@ static uint64_t qwen4exp_kv_row_bytes(uint32_t kv_heads, uint32_t head_dim) {
     }
     return values * sizeof(float);
 }
+
+/* DS4_QWEN4_INDEX_KV=q8_0: the raw and pooled index caches in the same
+ * 34-byte blocks. qwen4exp.cpp stores the index cells at the K/V cell
+ * type; F32 stays the default until the top-k agreement gate passes. */
+static bool qwen4exp_index_q8(void) {
+    if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_QWEN4) return false;
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("DS4_QWEN4_INDEX_KV");
+        on = v && (strcmp(v, "q8_0") == 0 || strcmp(v, "q8") == 0);
+    }
+    return on != 0;
+}
+
+/* One index row, raw or pooled. Qwen4's index head is 128 values, so a q8_0
+ * row is four blocks of 34 bytes against 512 bytes of F32. */
+static uint64_t qwen4exp_index_row_bytes(uint32_t head_dim) {
+    if (head_dim == 0u) return 0u;
+    if (qwen4exp_index_q8()) {
+        if ((head_dim & 31u) != 0u) return 0u;
+        return (uint64_t)(head_dim / 32u) * 34u;
+    }
+    return (uint64_t)head_dim * sizeof(float);
+}
 static uint32_t qwen4exp_qsa_score_rows(uint32_t capacity) {
     if (getenv("DS4_QWEN_QSA_NO_FUSED") ||
         !qwen4exp_qsa_fused_shape()) return capacity;
@@ -2118,8 +2142,8 @@ static uint64_t qwen4exp_graph_bytes_estimate(uint32_t context_cap,
     bytes += (uint64_t)qwen4exp_qsa_score_rows(capacity) * DS4_N_HEAD *
              selected_tokens * sizeof(float);
     bytes += qsa_layers *
-             (ctx * DS4_N_INDEXER_HEAD_DIM +
-              blocks * DS4_N_INDEXER_HEAD_DIM) * sizeof(float);
+             ((uint64_t)ctx + blocks) *
+             qwen4exp_index_row_bytes(DS4_N_INDEXER_HEAD_DIM);
     /* The K/V pair is F32, or q8_0 in the 12 GiB lane's DS4_QWEN4_KV=q8_0
      * shape (llama.cpp's -ctk/-ctv). The fit gate must price what the
      * allocator will actually reserve. */
@@ -26261,18 +26285,17 @@ static bool qwen4exp_qsa_state_alloc(
     state->index_head_dim = index_head_dim;
     state->kv_heads = kv_heads;
     state->head_dim = head_dim;
-    const uint64_t raw_values = (uint64_t)context_cap * index_head_dim;
-    const uint64_t pooled_values =
-        (uint64_t)state->block_cap * index_head_dim;
+    const uint64_t index_row = qwen4exp_index_row_bytes(index_head_dim);
     const uint64_t kv_values =
         (uint64_t)context_cap * kv_heads * head_dim;
-    if (raw_values > UINT64_MAX / sizeof(float) ||
-        pooled_values > UINT64_MAX / sizeof(float) ||
+    if (index_row == 0u ||
+        (uint64_t)context_cap > UINT64_MAX / index_row ||
+        (uint64_t)state->block_cap > UINT64_MAX / index_row ||
         kv_values > UINT64_MAX / sizeof(float)) {
         return false;
     }
-    const uint64_t raw_bytes = raw_values * sizeof(float);
-    const uint64_t pooled_bytes = pooled_values * sizeof(float);
+    const uint64_t raw_bytes = (uint64_t)context_cap * index_row;
+    const uint64_t pooled_bytes = (uint64_t)state->block_cap * index_row;
     const uint64_t kv_bytes =
         (uint64_t)context_cap * qwen4exp_kv_row_bytes(kv_heads, head_dim);
     state->raw_index = qwen4exp_qsa_state_reserve(raw_bytes);
@@ -26294,7 +26317,8 @@ static bool qwen4exp_qsa_state_ensure(ds4_qwen_qsa_state *state,
     if (!state || n_tokens == 0u || pos0 > state->context_cap ||
         n_tokens > state->context_cap - pos0) return false;
     const uint64_t index_row_bytes =
-        (uint64_t)state->index_head_dim * sizeof(float);
+        qwen4exp_index_row_bytes(state->index_head_dim);
+    if (index_row_bytes == 0u) return false;
     const uint64_t kv_row_bytes =
         qwen4exp_kv_row_bytes(state->kv_heads, state->head_dim);
     const uint32_t old_blocks = pos0 / state->ratio;
@@ -26483,6 +26507,7 @@ static bool qwen4exp_qsa_forward_impl(
     if (!qwen4exp_qsa_state_ensure(state, pos0, n_tokens)) return false;
     const bool kv_q8 =
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4 && qwen4exp_kv_q8();
+    const bool index_q8 = qwen4exp_index_q8();
 
     if (index_fused) {
         if (!plain_graph_matmul_tensor(
@@ -26491,7 +26516,7 @@ static bool qwen4exp_qsa_forward_impl(
             !ds4_gpu_qwen4exp_qsa_split_index_tensor(
                     ws->index_query, state->raw_index, ws->index_qk,
                     n_tokens, pos0, state->context_cap,
-                    index_heads, index_head_dim)) {
+                    index_heads, index_head_dim, index_q8)) {
             return false;
         }
     } else if (!plain_graph_matmul_tensor(
@@ -26502,7 +26527,7 @@ static bool qwen4exp_qsa_forward_impl(
                    hidden, index_head_dim, input, n_tokens) ||
                !ds4_gpu_qwen4exp_qsa_store_index_k_tensor(
                    state->raw_index, ws->index_key, n_tokens, pos0,
-                   state->context_cap, index_head_dim)) {
+                   state->context_cap, index_head_dim, index_q8)) {
         return false;
     }
     if (output_needed &&
@@ -26533,7 +26558,7 @@ static bool qwen4exp_qsa_forward_impl(
                 old_blocks, max_blocks - old_blocks, state->block_cap,
                 ws->ratio, index_head_dim, ws->rotary_dim,
                 DS4_ROPE_FREQ_BASE, yarn_factor,
-                (uint32_t)DS4_ROPE_ORIG_CTX, DS4_RMS_EPS)) {
+                (uint32_t)DS4_ROPE_ORIG_CTX, DS4_RMS_EPS, index_q8)) {
         return false;
     }
 
@@ -26542,7 +26567,7 @@ static bool qwen4exp_qsa_forward_impl(
         (!ds4_gpu_qwen4exp_qsa_block_scores_tensor(
                  ws->block_scores, ws->index_query, state->pooled_index,
                  n_tokens, pos0, max_blocks, index_heads,
-                 index_head_dim, ws->ratio) ||
+                 index_head_dim, ws->ratio, index_q8) ||
          !ds4_gpu_indexer_topk_tensor(
                  ws->selected_blocks, ws->block_scores,
                  max_blocks, n_tokens, topk_blocks, 0u, UINT32_MAX))) {
@@ -48124,9 +48149,9 @@ static bool qwen4exp_graph_copy_qsa_prefix(
         ds4_qwen_qsa_state *d = &dst->qsa_state[il];
         const ds4_qwen_qsa_state *s = &src->qsa_state[il];
         const uint64_t index_row =
-            (uint64_t)s->index_head_dim * sizeof(float);
+            qwen4exp_index_row_bytes(s->index_head_dim);
         const uint64_t kv_row =
-            (uint64_t)s->kv_heads * s->head_dim * sizeof(float);
+            qwen4exp_kv_row_bytes(s->kv_heads, s->head_dim);
         if (s->length < tokens || !qwen4exp_qsa_state_ensure(d, 0u, tokens) ||
             ds4_gpu_tensor_copy(
                 d->raw_index, 0, s->raw_index, 0,
@@ -53549,9 +53574,9 @@ static uint64_t qwen4exp_payload_bytes_for_graph(
                 s->ratio == 0u || s->index_head_dim == 0u ||
                 s->kv_heads == 0u || s->head_dim == 0u) return 0u;
             const uint64_t index_row =
-                (uint64_t)s->index_head_dim * sizeof(float);
+                qwen4exp_index_row_bytes(s->index_head_dim);
             const uint64_t kv_row =
-                (uint64_t)s->kv_heads * s->head_dim * sizeof(float);
+                qwen4exp_kv_row_bytes(s->kv_heads, s->head_dim);
             if (!payload_u64_add(&bytes, (uint64_t)n_tokens * index_row) ||
                 !payload_u64_add(
                     &bytes, (uint64_t)(n_tokens / s->ratio) * index_row) ||
@@ -53646,9 +53671,9 @@ static int qwen4exp_payload_save_graph(
         if (ds4_qwen4exp_layer_is_full_attention(il)) {
             const ds4_qwen_qsa_state *s = &g->qsa_state[il];
             const uint64_t index_row =
-                (uint64_t)s->index_head_dim * sizeof(float);
+                qwen4exp_index_row_bytes(s->index_head_dim);
             const uint64_t kv_row =
-                (uint64_t)s->kv_heads * s->head_dim * sizeof(float);
+                qwen4exp_kv_row_bytes(s->kv_heads, s->head_dim);
             rc = payload_write_tensor_span(
                 fp, s->raw_index, 0, (uint64_t)n_tokens * index_row,
                 buf, DS4_SESSION_IO_CHUNK, err, errlen);
@@ -53740,9 +53765,9 @@ static int qwen4exp_payload_restore_graph(
         if (ds4_qwen4exp_layer_is_full_attention(il)) {
             ds4_qwen_qsa_state *s = &g->qsa_state[il];
             const uint64_t index_row =
-                (uint64_t)s->index_head_dim * sizeof(float);
+                qwen4exp_index_row_bytes(s->index_head_dim);
             const uint64_t kv_row =
-                (uint64_t)s->kv_heads * s->head_dim * sizeof(float);
+                qwen4exp_kv_row_bytes(s->kv_heads, s->head_dim);
             if (!qwen4exp_qsa_state_ensure(s, 0u, n_tokens)) {
                 payload_set_err(err, errlen,
                                 "failed to map Qwen4Exp QSA restore rows");

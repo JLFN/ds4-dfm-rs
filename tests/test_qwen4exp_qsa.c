@@ -300,6 +300,229 @@ static void select_tokens(int32_t *tokens, uint32_t *counts,
     }
 }
 
+/* q8_0 index-cache parity: the 35B lane stores the index-k rows through the
+ * separate projection entry, then pools and scores them through the q8
+ * reads. The CPU reference uses the same round-to-nearest-even f16 scale and
+ * lrintf clamp as the kernel, so the raw bytes compare exactly. */
+typedef struct {
+    uint16_t d;
+    int8_t qs[32];
+} test_q8_block;
+
+static uint16_t f32_to_half_bits(float f) {
+    uint32_t x;
+    memcpy(&x, &f, sizeof(x));
+    const uint16_t sign = (uint16_t)((x >> 16) & 0x8000u);
+    const uint32_t mant = x & 0x7fffffu;
+    int exp = (int)((x >> 23) & 0xffu) - 127;
+    if (exp > 15) return (uint16_t)(sign | 0x7c00u);
+    if (exp < -24) return sign;
+    if (exp < -14) {
+        const uint32_t shift = (uint32_t)(-14 - exp) + 13u;
+        uint32_t m = (mant | 0x800000u) >> shift;
+        const uint32_t rem = (mant | 0x800000u) & ((1u << shift) - 1u);
+        const uint32_t halfway = 1u << (shift - 1u);
+        if (rem > halfway || (rem == halfway && (m & 1u))) m++;
+        return (uint16_t)(sign | m);
+    }
+    uint32_t m = mant >> 13;
+    const uint32_t rem = mant & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (m & 1u))) {
+        m++;
+        if (m == 0x400u) {
+            m = 0u;
+            exp++;
+            if (exp > 15) return (uint16_t)(sign | 0x7c00u);
+        }
+    }
+    return (uint16_t)(sign | ((uint16_t)(exp + 15) << 10) | (uint16_t)m);
+}
+
+static float half_bits_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1fu;
+    uint32_t mant = h & 0x3ffu;
+    uint32_t out;
+    if (exp == 0u && mant == 0u) {
+        out = sign;
+    } else if (exp == 0u) {
+        exp = 127u - 15u + 1u;
+        while ((mant & 0x400u) == 0u) {
+            mant <<= 1u;
+            exp--;
+        }
+        mant &= 0x3ffu;
+        out = sign | (exp << 23) | (mant << 13);
+    } else if (exp == 31u) {
+        out = sign | 0x7f800000u | (mant << 13);
+    } else {
+        out = sign | ((exp - 15u + 127u) << 23) | (mant << 13);
+    }
+    float f;
+    memcpy(&f, &out, sizeof(f));
+    return f;
+}
+
+static void q8_quantize(const float *src, uint32_t rows, uint32_t dim,
+                        test_q8_block *dst) {
+    const uint32_t blocks = dim / 32u;
+    for (uint32_t row = 0; row < rows; row++) {
+        for (uint32_t b = 0; b < blocks; b++) {
+            const float *s = src + (uint64_t)row * dim + (uint64_t)b * 32u;
+            float amax = 0.0f;
+            for (uint32_t j = 0; j < 32u; j++)
+                amax = fmaxf(amax, fabsf(s[j]));
+            const float scale = amax / 127.0f;
+            const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+            test_q8_block *block = dst + (uint64_t)row * blocks + b;
+            block->d = f32_to_half_bits(scale);
+            for (uint32_t j = 0; j < 32u; j++)
+                block->qs[j] = (int8_t)lrintf(
+                    fminf(127.0f, fmaxf(-127.0f, s[j] * inv)));
+        }
+    }
+}
+
+static void q8_dequant(const test_q8_block *src, uint32_t rows,
+                       uint32_t dim, float *dst) {
+    const uint32_t blocks = dim / 32u;
+    for (uint32_t row = 0; row < rows; row++) {
+        for (uint32_t b = 0; b < blocks; b++) {
+            const test_q8_block *block = src + (uint64_t)row * blocks + b;
+            const float scale = half_bits_to_f32(block->d);
+            for (uint32_t j = 0; j < 32u; j++)
+                dst[(uint64_t)row * dim + (uint64_t)b * 32u + j] =
+                    scale * (float)block->qs[j];
+        }
+    }
+}
+
+static void check_q8_index(const void *model_map, uint64_t model_size,
+                           uint64_t index_k_norm_offset,
+                           const float *index_k_weight,
+                           const float *key_rows,
+                           const float *index_query) {
+    const uint32_t blocks_per_row = INDEX_DIM / 32u;
+    REQUIRE(sizeof(test_q8_block) == 34, "QSA q8 block layout");
+    const uint64_t q8_row_bytes = (uint64_t)blocks_per_row * sizeof(test_q8_block);
+    const uint64_t raw_bytes = (uint64_t)CACHE_CAP * q8_row_bytes;
+    const uint64_t pool_bytes = (uint64_t)BLOCK_CAP * q8_row_bytes;
+    const uint64_t score_count = (uint64_t)ROWS * BLOCK_CAP;
+    const uint64_t key_count = (uint64_t)ROWS * INDEX_DIM;
+    const uint64_t raw_count = (uint64_t)CACHE_CAP * INDEX_DIM;
+    const uint64_t pool_count = (uint64_t)BLOCK_CAP * INDEX_DIM;
+    const uint64_t query_count = (uint64_t)ROWS * INDEX_HEADS * INDEX_DIM;
+
+    test_q8_block *raw_want = calloc((size_t)(CACHE_CAP * blocks_per_row),
+                                     sizeof(*raw_want));
+    test_q8_block *raw_got = malloc((size_t)(CACHE_CAP * blocks_per_row) *
+                                    sizeof(*raw_got));
+    test_q8_block *pool_want = calloc((size_t)(BLOCK_CAP * blocks_per_row),
+                                      sizeof(*pool_want));
+    test_q8_block *pool_got = malloc((size_t)(BLOCK_CAP * blocks_per_row) *
+                                     sizeof(*pool_got));
+    float *raw_dq = calloc((size_t)raw_count, sizeof(float));
+    float *pool_ref = malloc((size_t)pool_count * sizeof(float));
+    float *pool_dq = malloc((size_t)pool_count * sizeof(float));
+    float *scores_ref = malloc((size_t)score_count * sizeof(float));
+    float *scores_got = malloc((size_t)score_count * sizeof(float));
+    REQUIRE(raw_want && raw_got && pool_want && pool_got && raw_dq &&
+                pool_ref && pool_dq && scores_ref && scores_got,
+            "QSA q8 host allocation");
+
+    /* The CPU image holds the key rows at their absolute positions; rows
+     * below POS0 stay zero in both the device buffer and this reference. */
+    q8_quantize(key_rows, ROWS, INDEX_DIM,
+                raw_want + (uint64_t)POS0 * blocks_per_row);
+    q8_dequant(raw_want + (uint64_t)POS0 * blocks_per_row, ROWS, INDEX_DIM,
+               raw_dq + (uint64_t)POS0 * INDEX_DIM);
+    pool_blocks(pool_ref, raw_dq, index_k_weight, NULL, 1.0f);
+    q8_quantize(pool_ref, BLOCK_CAP, INDEX_DIM, pool_want);
+    q8_dequant(pool_want, BLOCK_CAP, INDEX_DIM, pool_dq);
+
+    ds4_gpu_tensor *dqraw = ds4_gpu_tensor_alloc(raw_bytes);
+    ds4_gpu_tensor *dqpool = ds4_gpu_tensor_alloc(pool_bytes);
+    ds4_gpu_tensor *dkey = ds4_gpu_tensor_alloc(key_count * sizeof(float));
+    ds4_gpu_tensor *dquery = ds4_gpu_tensor_alloc(query_count * sizeof(float));
+    ds4_gpu_tensor *dscores =
+        ds4_gpu_tensor_alloc(score_count * sizeof(float));
+    REQUIRE(dqraw && dqpool && dkey && dquery && dscores,
+            "QSA q8 device allocation");
+    REQUIRE(ds4_gpu_tensor_fill_f32(dqraw, 0.0f, raw_bytes / sizeof(float)),
+            "QSA q8 raw cache clear");
+    upload_f32(dkey, key_rows, key_count, "QSA q8 key upload");
+
+    REQUIRE(ds4_gpu_qwen4exp_qsa_store_index_k_tensor(
+                dqraw, dkey, ROWS, POS0, CACHE_CAP, INDEX_DIM, 1u),
+            "QSA q8 index-k store");
+    REQUIRE(ds4_gpu_tensor_read(dqraw, 0, raw_got, raw_bytes),
+            "QSA q8 raw cache download");
+    REQUIRE(memcmp(raw_got, raw_want, raw_bytes) == 0,
+            "QSA q8 index-k bytes exact");
+
+    REQUIRE(ds4_gpu_qwen4exp_qsa_pool_blocks_tensor(
+                dqpool, dqraw, NULL, model_map, model_size,
+                index_k_norm_offset, 0u, BLOCK_CAP, BLOCK_CAP, RATIO,
+                INDEX_DIM, ROTARY_DIM, QWEN_ROPE_BASE, 1.0f, YARN_ORIG_CTX,
+                1.0e-6f, 1u),
+            "QSA q8 pooled index blocks");
+    REQUIRE(ds4_gpu_tensor_read(dqpool, 0, pool_got, pool_bytes),
+            "QSA q8 pooled cache download");
+    q8_dequant(pool_got, BLOCK_CAP, INDEX_DIM, pool_dq);
+    /* Bind the pooled result to the reference within one Q8_0 step. */
+    compare_f32("QSA q8 pooled key cache", pool_dq, pool_ref,
+                pool_count, 2.0e-2f, 1.0e-2);
+
+    upload_f32(dquery, index_query, query_count, "QSA q8 query upload");
+    setenv("DS4_CUDA_QSA_SCORE_LEGACY", "1", 1);
+    REQUIRE(ds4_gpu_qwen4exp_qsa_block_scores_tensor(
+                dscores, dquery, dqpool, ROWS, POS0, BLOCK_CAP,
+                INDEX_HEADS, INDEX_DIM, RATIO, 1u),
+            "QSA q8 scalar block scores");
+    unsetenv("DS4_CUDA_QSA_SCORE_LEGACY");
+    REQUIRE(ds4_gpu_tensor_read(dscores, 0, scores_got,
+                                score_count * sizeof(float)),
+            "QSA q8 scalar scores download");
+    block_scores(scores_ref, index_query, pool_dq);
+    for (uint32_t row = 0; row < ROWS; row++) {
+        const uint32_t visible = (POS0 + row + 1u) / RATIO;
+        compare_f32("QSA q8 scalar block scores",
+                    scores_got + (uint64_t)row * BLOCK_CAP,
+                    scores_ref + (uint64_t)row * BLOCK_CAP,
+                    visible, 3.0e-5f, 4.0e-6);
+    }
+
+    REQUIRE(ds4_gpu_qwen4exp_qsa_block_scores_tensor(
+                dscores, dquery, dqpool, ROWS, POS0, BLOCK_CAP,
+                INDEX_HEADS, INDEX_DIM, RATIO, 1u),
+            "QSA q8 tiled block scores");
+    REQUIRE(ds4_gpu_tensor_read(dscores, 0, scores_got,
+                                score_count * sizeof(float)),
+            "QSA q8 tiled scores download");
+    for (uint32_t row = 0; row < ROWS; row++) {
+        const uint32_t visible = (POS0 + row + 1u) / RATIO;
+        compare_f32("QSA q8 tiled block scores",
+                    scores_got + (uint64_t)row * BLOCK_CAP,
+                    scores_ref + (uint64_t)row * BLOCK_CAP,
+                    visible, 3.0e-5f, 4.0e-6);
+    }
+
+    ds4_gpu_tensor_free(dscores);
+    ds4_gpu_tensor_free(dquery);
+    ds4_gpu_tensor_free(dkey);
+    ds4_gpu_tensor_free(dqpool);
+    ds4_gpu_tensor_free(dqraw);
+    free(scores_got);
+    free(scores_ref);
+    free(pool_dq);
+    free(pool_ref);
+    free(raw_dq);
+    free(pool_got);
+    free(pool_want);
+    free(raw_got);
+    free(raw_want);
+}
+
 static void attention_reference(float *out, const float *query,
                                 const float *gate, const float *k_cache,
                                 const float *v_cache, const int32_t *selected,
@@ -526,7 +749,7 @@ static void profile_qsa_block_scores(void) {
             "QSA scorer profile input initialization");
     REQUIRE(ds4_gpu_qwen4exp_qsa_block_scores_tensor(
                 scores, query, pool, profile_rows, profile_pos0,
-                profile_blocks, INDEX_HEADS, INDEX_DIM, RATIO),
+                profile_blocks, INDEX_HEADS, INDEX_DIM, RATIO, 0u),
             "QSA scorer production profile launch");
     REQUIRE(ds4_gpu_synchronize(), "QSA scorer production profile sync");
     float first = 0.0f, future = 0.0f, last = 0.0f;
@@ -751,7 +974,7 @@ int main(void) {
             "M-RoPE positions upload");
     REQUIRE(ds4_gpu_qwen4exp_qsa_split_index_tensor(
                 dindex_q, draw, dindex_qk, ROWS, POS0, CACHE_CAP,
-                INDEX_HEADS, INDEX_DIM),
+                INDEX_HEADS, INDEX_DIM, 0u),
             "QSA index split/store");
     REQUIRE(ds4_gpu_qwen4exp_shared_group_rms_norm_rows_tensor(
                 dindex_q, dindex_q, model_map, model_size,
@@ -764,11 +987,11 @@ int main(void) {
     REQUIRE(ds4_gpu_qwen4exp_qsa_pool_blocks_tensor(
                 dpool, draw, NULL, model_map, model_size, index_k_norm_offset,
                 0u, BLOCK_CAP, BLOCK_CAP, RATIO, INDEX_DIM,
-                ROTARY_DIM, QWEN_ROPE_BASE, 1.0f, YARN_ORIG_CTX, 1.0e-6f),
+                ROTARY_DIM, QWEN_ROPE_BASE, 1.0f, YARN_ORIG_CTX, 1.0e-6f, 0u),
             "QSA pooled index blocks");
     REQUIRE(ds4_gpu_qwen4exp_qsa_block_scores_tensor(
                 dscores, dindex_q, dpool, ROWS, POS0, BLOCK_CAP,
-                INDEX_HEADS, INDEX_DIM, RATIO),
+                INDEX_HEADS, INDEX_DIM, RATIO, 0u),
             "QSA block scores");
     REQUIRE(ds4_gpu_indexer_topk_tensor(
                 dblocks, dscores, BLOCK_CAP, ROWS, 512u, 0u, UINT32_MAX),
@@ -787,13 +1010,23 @@ int main(void) {
     compare_f32("QSA four-token pooled key cache", pooled_got, pooled_want,
                 pooled_count, 4.0e-6f, 4.0e-6);
 
+    {
+        float *key_rows = malloc((uint64_t)ROWS * INDEX_DIM * sizeof(float));
+        REQUIRE(key_rows, "QSA q8 key rows allocation");
+        memcpy(key_rows, raw + (uint64_t)POS0 * INDEX_DIM,
+               (uint64_t)ROWS * INDEX_DIM * sizeof(float));
+        check_q8_index(model_map, model_size, index_k_norm_offset,
+                       index_k_weight, key_rows, index_query_want);
+        free(key_rows);
+    }
+
     pool_blocks(pooled_want, raw_want, index_k_weight, mrope_positions,
                 QWEN_YARN_FACTOR);
     REQUIRE(ds4_gpu_qwen4exp_qsa_pool_blocks_tensor(
                 dpool, draw, dmrope, model_map, model_size,
                 index_k_norm_offset, 0u, BLOCK_CAP, BLOCK_CAP, RATIO,
                 INDEX_DIM, ROTARY_DIM, QWEN_ROPE_BASE, QWEN_YARN_FACTOR,
-                YARN_ORIG_CTX, 1.0e-6f),
+                YARN_ORIG_CTX, 1.0e-6f, 0u),
             "QSA M-RoPE pooled index blocks");
     read_f32(dpool, pooled_got, pooled_count, "QSA M-RoPE pool download");
     compare_f32("QSA M-RoPE pooled key cache", pooled_got, pooled_want,
