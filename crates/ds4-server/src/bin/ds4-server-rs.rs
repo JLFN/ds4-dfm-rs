@@ -4,7 +4,8 @@
 
 use ds4_core::{
     attach_host_quote, caps_from_ident, identify_gguf, probe_dspark_sidecar, probe_model_artifact,
-    probe_mtp_sidecar, probe_vision_sidecar, resolve_plan, Backend, DistributedConfig,
+    probe_mtp_sidecar, probe_vision_for, probe_vision_sidecar, resolve_plan, Backend,
+    DistributedConfig,
     DistributedRole, Distribution, EngineFacts, GgufFile, Identified, MaxSeqs, Model,
     ModelOpenOption, MtpMode, PrefixReuse, ProbeParts, ServingCaps, ServingRequest, Support, Vocab,
     WeightSlice,
@@ -497,7 +498,9 @@ fn main() {
         // model takes an encoder, and then the artifact itself is opened.
         if let Some(id) = ident.as_ref() {
             facts.vision_path_ok = Some(
-                match probe_vision_sidecar(id.shape, backend, dist_probe.as_ref(), path) {
+                /* probe_vision_for routes a Qwen4-35B mmproj to its own tower
+                 * probe; every other family keeps the external-encoder rules. */
+                match probe_vision_for(id.shape, backend, dist_probe.as_ref(), path) {
                     Ok(()) => true,
                     Err(error) => {
                         eprintln!("ds4-server-rs: --vision {path}: {error}");
