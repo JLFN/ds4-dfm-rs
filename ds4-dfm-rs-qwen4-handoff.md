@@ -40,8 +40,8 @@ PLAN, then advance `last_updated_commit`.
 - verified: Strata commit 209be8e6; the 5,700 tok/s tuple is a 24 GiB
   4090-class run with IQ3_XXS experts resident, 13.5 s implies ~77K tokens,
   15.4 GB is not a Strata VRAM figure.
-- verified: Spark campaign running at chunk 2048; BF16 sweeps 1 and 2 have 32
-  rows each, run 3 in flight.
+- verified: Spark campaign running at chunk 2048; BF16 sweeps 1-3 complete
+  (32 rows each); the MTP-off and 8K phases follow.
 - unverified: Spark Phase A build, Spark MTP-off row, Spark 256K window.
 - pre-existing: `qwen_invalid_ple_mb_falls_back` fails (code accepts 768 MiB,
   test expects the 2,048 fallback); `cargo fmt --all --check` diffs in
