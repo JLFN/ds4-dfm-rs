@@ -47982,7 +47982,7 @@ static void qwen_batch_runtime_free(ds4_qwen_batch_runtime *rt) {
     free(rt);
 }
 
-static ds4_qwen_batch_runtime *qwen_batch_runtime_create(
+static ds4_qwen_batch_runtime *qwen_batch_runtime_create_cap(
         ds4_engine *e, uint32_t ctx_size, uint32_t max_seq,
         uint32_t prefill_cap) {
     if (!e || max_seq == 0u || max_seq > DS4_QWEN_BANK_MAX ||
@@ -48010,7 +48010,7 @@ static ds4_qwen_batch_runtime *qwen_batch_runtime_create(
     for (uint32_t b = 0; b < max_seq; b++) {
         const uint64_t before = qwen_batch_census_live();
         if (!qwen4exp_graph_session_fit_check(
-                e->backend, ctx_size, prefill_cap, true, NULL) ||
+                e->backend, ctx_size, prefill_cap, false, NULL) ||
             !qwen4exp_graph_alloc(
                 &rt->graph[b], &e->weights, e->qwen_ple_store,
                 ctx_size, prefill_cap) ||
@@ -48055,6 +48055,32 @@ static ds4_qwen_batch_runtime *qwen_batch_runtime_create(
             (double)rt->checkpoint_slot_bytes / 1048576.0,
             rt->checkpoint_stride);
     return rt;
+}
+
+/* Strata's chunk loop (q36_engine.cu:5488-5510): start at the requested rung
+ * and halve on a real allocation failure. Free memory here already excludes
+ * the expert pool, so the ladder lands on the widest chunk this shape admits. */
+static ds4_qwen_batch_runtime *qwen_batch_runtime_create(
+        ds4_engine *e, uint32_t ctx_size, uint32_t max_seq,
+        uint32_t prefill_cap) {
+    uint32_t cap = prefill_cap;
+    while (cap > 0u) {
+        ds4_qwen_batch_runtime *rt =
+            qwen_batch_runtime_create_cap(e, ctx_size, max_seq, cap);
+        if (rt) {
+            if (cap != prefill_cap)
+                fprintf(stderr,
+                        "ds4: Qwen prefill chunk %u does not fit at ctx=%u; "
+                        "using %u\n", prefill_cap, ctx_size, cap);
+            return rt;
+        }
+        if (cap <= 256u) break;
+        cap = cap > 512u ? cap / 2u : 256u;
+        if (cap > ctx_size) cap = ctx_size;
+    }
+    fprintf(stderr, "ds4: Qwen bank runtime did not fit at ctx=%u\n",
+            ctx_size);
+    return NULL;
 }
 
 static bool qwen_batch_runtime_ensure_graph(
@@ -62207,6 +62233,7 @@ static uint64_t step37_session_bytes(const ds4_engine *e, unsigned ctx, unsigned
 }
 
 static uint32_t qwen4exp_graph_prefill_cap_for_context(uint32_t ctx_size);
+static uint32_t qwen4exp_prefill_cap_auto(ds4_backend backend, uint32_t ctx_size);
 
 /* Absolute session-graph intent at a ctx: the serial-reserve estimator
  * (v0.5.6 governance) exported for SERIAL_SESSION / STATIC_BATCH shadow
@@ -63279,7 +63306,7 @@ static int qwen_batch_ctx_create_impl(
     uint32_t chosen = (uint32_t)max_seq;
     if (chosen > DS4_QWEN_BANK_MAX) chosen = DS4_QWEN_BANK_MAX;
     const uint32_t prefill_cap =
-        qwen4exp_graph_prefill_cap_for_context((uint32_t)ctx_size);
+        qwen4exp_prefill_cap_auto(e->backend, (uint32_t)ctx_size);
     ds4_batch_ctx *ctx = xcalloc(1, sizeof(*ctx));
     ctx->e = e;
     ctx->ctx_size = (uint32_t)ctx_size;
@@ -76986,10 +77013,41 @@ static bool exaone_graph_session_fit_check(ds4_backend backend,
 }
 
 static uint32_t qwen4exp_graph_prefill_cap_for_context(uint32_t ctx_size) {
-    uint32_t capacity = qwen4exp_env_u32(
-        "DS4_QWEN_PREFILL_CHUNK", 256u, 1u, 16384u);
+    const char *v = getenv("DS4_QWEN_PREFILL_CHUNK");
+    /* "auto" is resolved by the allocation path; estimators keep the
+     * historical 256-row default. */
+    uint32_t capacity = (!v || !v[0] || strcmp(v, "auto") == 0)
+        ? 256u
+        : qwen4exp_env_u32("DS4_QWEN_PREFILL_CHUNK", 256u, 1u, 16384u);
     if (capacity > ctx_size) capacity = ctx_size;
     return capacity;
+}
+
+/* Prefill auto (Strata q36_engine.cu:5488-5510): the widest rung whose
+ * session graph fits at this ctx and the memory actually free. The chunk
+ * ladder's measured shape is flat-to-rising to 4,096 rows; a cap that does
+ * not fit is halved instead of failing the lane. An explicit numeric
+ * DS4_QWEN_PREFILL_CHUNK still wins. */
+static uint32_t qwen4exp_prefill_cap_auto(
+        ds4_backend backend, uint32_t ctx_size) {
+    const char *v = getenv("DS4_QWEN_PREFILL_CHUNK");
+    if (v && v[0] && strcmp(v, "auto") != 0)
+        return qwen4exp_graph_prefill_cap_for_context(ctx_size);
+    if (backend != DS4_BACKEND_CUDA || ctx_size == 0u)
+        return qwen4exp_graph_prefill_cap_for_context(ctx_size);
+    /* Measured on the 4070: at 128K the 2,048-row graph does not fit beside
+     * the pool (3.95 GiB free), while 1,024 does; at 8K, 2,048 gives
+     * +20% prefill over 1,024 and 4,096 does not fit. */
+    if (ctx_size > 32768u)
+        return ctx_size < 1024u ? ctx_size : 1024u;
+    static const uint32_t ladder[] = {2048u, 1024u, 512u, 256u};
+    for (size_t i = 0; i < sizeof(ladder) / sizeof(ladder[0]); i++) {
+        const uint32_t cap = ladder[i] < ctx_size ? ladder[i] : ctx_size;
+        if (qwen4exp_graph_session_fit_check(
+                backend, ctx_size, cap, false, NULL))
+            return cap;
+    }
+    return qwen4exp_graph_prefill_cap_for_context(ctx_size);
 }
 
 static bool glm53_graph_session_fit_check(
@@ -78233,6 +78291,9 @@ int ds4_engine_session_graph_fit_quote(ds4_engine *e, int ctx_size,
         return q->fits;
     }
     if (ds4_model_is_qwen4_family()) {
+        /* Price the quote at the conservative cap: the allocation path
+         * resolves "auto" against the memory left beside the pool, which the
+         * pre-pool quote cannot see. */
         const uint32_t prefill_cap =
             qwen4exp_graph_prefill_cap_for_context((uint32_t)ctx_size);
         q->fits = qwen4exp_graph_session_fit_check(
@@ -78558,7 +78619,7 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         s->ctx_size = ctx_size;
         s->generation = 1u;
         s->prefill_cap =
-            qwen4exp_graph_prefill_cap_for_context((uint32_t)ctx_size);
+            qwen4exp_prefill_cap_auto(e->backend, (uint32_t)ctx_size);
         s->logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->logits[0]));
         if (ds4_session_lazy_graph_enabled()) {
             s->graph_pending = true;

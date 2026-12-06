@@ -66,7 +66,7 @@ fi
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8120}"
 CTX="${CTX:-131072}"
-PREFILL="${PREFILL:-1024}"
+PREFILL="${PREFILL:-auto}"
 PLE_CACHE_MIB="${PLE_CACHE_MIB:-512}"
 KV="${KV:-q8_0}"
 # Index-cache storage: q8_0 saves 646 MiB of 128K graph at chunk 1024 with

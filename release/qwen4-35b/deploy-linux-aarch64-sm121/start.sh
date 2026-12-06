@@ -63,7 +63,7 @@ fi
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8121}"
 CTX="${CTX:-131072}"
-PREFILL="${PREFILL:-2048}"
+PREFILL="${PREFILL:-auto}"
 PLE_CACHE_MIB="${PLE_CACHE_MIB:-2048}"
 KV="${KV:-q8_0}"
 # Index-cache storage: f32 is the reference; the 4070's 32K needle gate
