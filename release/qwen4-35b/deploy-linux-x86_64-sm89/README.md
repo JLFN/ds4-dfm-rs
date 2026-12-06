@@ -82,6 +82,7 @@ The default is the qualified 12 GiB lane:
 | `PREFILL` | auto | 2048-row chunks below 32K context and 1024 above, where 2048 needs about 0.8 GB more per bank than the card has left beside the checkpoint pool; set a number to pin one rung |
 | `MOE_CACHE_MIB` | 3,072 with MTP on, 3,584 with it off | the launcher searches the largest pool the shape admits and pins it per card; the bank lane also reserves the 2 GiB checkpoint pool |
 | `PLE_CACHE_MIB` | 512 | host-pinned cache of PLE rows; 7.5 prefill chunks of lookahead |
+| `PLE` | BF16 | set to `FP8` to serve the 20.48 GB `E4M3FN` sidecar at `../PLE-FP8` instead of the 40.96 GB BF16 rows; `PLE_DIR` still wins when set |
 | `PORT` | 8120 | |
 
 Measured on the reference card through this launcher at ctx 131072, chunk

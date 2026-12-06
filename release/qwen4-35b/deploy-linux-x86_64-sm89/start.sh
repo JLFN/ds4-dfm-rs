@@ -19,6 +19,7 @@
 #   ./start.sh start                      # 128K, q8_0 K/V, 1024-row chunks
 #   CTX=65536 ./start.sh start            # smaller window for a busy card
 #   PREFILL=512 MOE_CACHE_MIB=2048 ...    # narrow chunk, smaller pool
+#   PLE=FP8 ./start.sh start              # the 20.48 GB E4M3FN sidecar
 #
 # The predictive latent embedding is the reason this artifact is split: the
 # 40.96 GB table stays on the SSD and only the rows a token routes to are
@@ -54,8 +55,18 @@ if [ -d "$ART/$VARIANT" ]; then
 fi
 BIN="${BIN:-$SELF/bin/ds4-server}"
 MODEL="${MODEL:-$ART/Qwen4-35B-A3B-MQ-Q4K-SSD-PLE-BF16.gguf}"
-PLE_DIR="${PLE_DIR:-$ART/ple}"
 MODEL_ID="${MODEL_ID:-qwen4-35b-a3b}"
+# PLE=FP8 serves the 20.48 GB E4M3FN twin instead of the 40.96 GB BF16 rows.
+# Same rows and the same token meaning, half the SSD traffic per gathered
+# row; the store reads format_version 2 and its scale sidecar on its own
+# (ds4_ple.c parse_fp8_quant). PLE_DIR still wins when set.
+PLE="${PLE:-BF16}"
+if [ "$PLE" = "FP8" ] && [ -z "${PLE_DIR:-}" ]; then
+    for d in "$ART/../PLE-FP8" "$ART/PLE-FP8" "$ART/ple-fp8"; do
+        [ -f "$d/ple-manifest.json" ] && { PLE_DIR="$d"; break; }
+    done
+fi
+PLE_DIR="${PLE_DIR:-$ART/ple}"
 # Vision is opt-in: the 0.84 GiB tower and the 2 GiB partial-reuse
 # checkpoint pool do not fit the 128K one-bank quote together. Vision keeps
 # the 2560 MiB pool and drops partial reuse; measured decode is unchanged

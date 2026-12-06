@@ -53,8 +53,18 @@ if [ -d "$ART/$VARIANT" ]; then
 fi
 BIN="${BIN:-$SELF/bin/ds4-server}"
 MODEL="${MODEL:-$ART/Qwen4-35B-A3B-MQ-Q4K-SSD-PLE-BF16.gguf}"
-PLE_DIR="${PLE_DIR:-$ART/ple}"
 MODEL_ID="${MODEL_ID:-qwen4-35b-a3b}"
+# PLE=FP8 serves the 20.48 GB E4M3FN twin instead of the 40.96 GB BF16 rows.
+# Same rows and the same token meaning, half the SSD traffic per gathered
+# row; the store reads format_version 2 and its scale sidecar on its own
+# (ds4_ple.c parse_fp8_quant). PLE_DIR still wins when set.
+PLE="${PLE:-BF16}"
+if [ "$PLE" = "FP8" ] && [ -z "${PLE_DIR:-}" ]; then
+    for d in "$ART/../PLE-FP8" "$ART/PLE-FP8" "$ART/ple-fp8"; do
+        [ -f "$d/ple-manifest.json" ] && { PLE_DIR="$d"; break; }
+    done
+fi
+PLE_DIR="${PLE_DIR:-$ART/ple}"
 # The 128 GiB unified host has room for the 0.84 GiB tower beside the lane's
 # pool; vision keeps the default shape and only adds the sidecar.
 VISION="${VISION:-0}"
