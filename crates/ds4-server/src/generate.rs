@@ -4417,8 +4417,11 @@ fn serial_mtp_ready(family: ds4_core::ModelFamily, sidecar: bool, dots3: bool, d
         | ds4_core::ModelFamily::Step37
         | ds4_core::ModelFamily::NaiveN05 => sidecar,
         // Beam's DFlash2 file binds natively (no sibling attach): an MTP-off
-        // open leaves the default one-token draft.
-        ds4_core::ModelFamily::Mimo2
+        // open leaves the default one-token draft. Qwen4's nextn head is part
+        // of its own artifact, like Qwen4Exp.
+        ds4_core::ModelFamily::Qwen4
+        | ds4_core::ModelFamily::Qwen4Exp
+        | ds4_core::ModelFamily::Mimo2
         | ds4_core::ModelFamily::BeamVq
         | ds4_core::ModelFamily::MinimaxVq
         | ds4_core::ModelFamily::Inkling2Vq
