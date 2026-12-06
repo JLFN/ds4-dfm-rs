@@ -96,6 +96,32 @@ prefix. On the 4070 at 128K, 10,500-token prompt: a cold turn costs 7,317 ms
 TTFT, an identical resend 2,137 ms with 8,192 tokens cached, and a
 continuation 186 ms with 10,528 tokens cached and 15 written.
 
+Those figures hid a floor. A cut stopped one token short of the prompt end
+(`warm_partial_token_cut` capped at `prompt.len() - 1`), so the frontier the
+bank had just recorded was never eligible, and a prompt shorter than one
+checkpoint stride fell through to a cold prefill: at 128K the stride is
+`ceil(131072/24)` aligned to 4096, i.e. 8,192 tokens, so every session turn
+under that size re-prefilled whole. The Qwen4 native lane does not need the
+reserve: it captures a checkpoint carrying logits at each request end
+(ds4.c:68755), and its exact-frontier arm copies the bank and samples that row
+with no suffix (ds4.c:68146, guard ds4.c:68568). The host now asks for the
+whole cut for `Variant::Qwen4_35B` alone and keeps the one-token-back cut
+every other family needs for a suffix row.
+
+4070 SUPER, ctx 131072, the same 1,418-token prose prompt sent three times:
+
+| Request | cached_tokens | wall |
+|---|---:|---:|
+| cold | 0 | 1.84 s |
+| resend 1 | 1,418 | 0.28 s |
+| resend 2 | 1,418 | 0.28 s |
+
+Output is byte-identical across the three (same content hash). A six-turn
+growing session is unchanged, 21 to 56 tokens prefilled per turn beyond the
+first, so the change adds the identical-resend case and nothing else. Diverging
+below the first stride still prefills cold, which is the checkpoint stride
+rather than this cut.
+
 ## Served speed, draft 2
 
 8,192 prompt tokens, chunk 2,048, pool 3,072 MiB, q8_0 K/V, 128 greedy tokens.
