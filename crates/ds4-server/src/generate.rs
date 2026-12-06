@@ -1320,6 +1320,10 @@ pub fn generation_blocked(parsed: &ParsedRequest, model_id: i32) -> Option<&'sta
     }
     let v41 =
         syntax == ModelSyntax::DeepSeek && model_id == ds4_core::Variant::DeepSeek41Flash as i32;
+    // Qwen4-35B carries its tower as an mmproj sidecar bound by the native
+    // open (--vision); this gate only knows the model id, so the open is what
+    // decides whether a tower is present, as it does for V4.1 below.
+    let qwen4 = model_id == ds4_core::Variant::Qwen4_35B as i32;
     let image_gate = match syntax {
         ModelSyntax::Glm53
         | ModelSyntax::Inkling
@@ -1333,6 +1337,7 @@ pub fn generation_blocked(parsed: &ParsedRequest, model_id: i32) -> Option<&'sta
         // sidecar is open is checked in prepare_serial_prompt, which knows
         // the engine (the 400 lives there, 80296d3).
         ModelSyntax::DeepSeek if v41 => None,
+        _ if qwen4 => None,
         _ => {
             Some("image input is supported only by Qwen4Exp, GLM-5.3, Inkling, Step, Ling, MiMo or MiniMax")
         }
