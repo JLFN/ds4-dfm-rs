@@ -374,6 +374,39 @@ static bool qwen4_cache_is_expert_off(const ds4_qwen4_cache *c, uint64_t off) {
            off == c->mtp_down_off;
 }
 
+/* Diagnostic: append a prefill layer's routing map to the file named by
+ * DS4_QWEN4_ROUTE_DUMP. The dump is the (layer, rows, ids) stream in
+ * execution order, so an offline simulator can replay any slot policy
+ * (LRU size, pinning, cross-chunk reuse) before one is implemented. Off by
+ * default; the readback syncs the stream, so it never runs in a timed pass. */
+static void qwen4_route_dump(const ds4_gpu_tensor *selected, uint32_t il,
+                             uint32_t n_rows, uint32_t n_used) {
+#ifdef DS4_NO_GPU
+    (void)selected; (void)il; (void)n_rows; (void)n_used;
+#else
+    const char *path = getenv("DS4_QWEN4_ROUTE_DUMP");
+    if (!path || !path[0] || !selected || n_rows == 0u || n_used == 0u) {
+        return;
+    }
+    static FILE *out;
+    static int failed;
+    if (!out && !failed) {
+        out = fopen(path, "wb");
+        if (out) { setvbuf(out, NULL, _IONBF, 0); }
+        else { failed = 1; }
+    }
+    if (!out) { return; }
+    const uint64_t bytes = (uint64_t)n_rows * n_used * sizeof(int32_t);
+    int32_t *ids = xmalloc((size_t)bytes);
+    if (ds4_gpu_tensor_read(selected, 0, ids, bytes)) {
+        const uint32_t hdr[3] = { il, n_rows, n_used };
+        fwrite(hdr, sizeof(hdr), 1, out);
+        fwrite(ids, 1, bytes, out);
+    }
+    free(ids);
+#endif
+}
+
 static int qwen4_cache_tensor_cmp(const void *a, const void *b) {
     const ds4_tensor *ta = *(const ds4_tensor *const *)a;
     const ds4_tensor *tb = *(const ds4_tensor *const *)b;

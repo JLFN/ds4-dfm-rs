@@ -27047,6 +27047,9 @@ static bool qwen4exp_moe_prepare(
                 n_expert, n_used, n_tokens))) {
         return false;
     }
+    if (!route_ready) {
+        qwen4_route_dump(ws->selected, il, n_tokens, n_used);
+    }
     /* Decode lane: the bounded expert cache translates the selected ids
      * into slot ids and fills what is missing. A prefill width, or a route
      * shared with another bank, keeps the resident map path -- the same
