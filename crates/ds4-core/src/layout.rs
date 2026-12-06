@@ -29,9 +29,10 @@ const T_Q6_K: u32 = 14;
 const T_IQ2_XXS: u32 = 16;
 const T_IQ2_XS: u32 = 17;
 const T_IQ1_S: u32 = 19;
-const T_IQ1_M: u32 = 29;
+const T_IQ4_XS: u32 = 23;
 const T_I32: u32 = 26;
 const T_I64: u32 = 27;
+const T_IQ1_M: u32 = 29;
 const T_BF16: u32 = 30;
 const T_VQBLOB: u32 = 42;
 const T_FP4X32: u32 = 43;
@@ -53,6 +54,11 @@ pub enum TypeClass {
     QwenMatrix,
     QwenPlain,
     QwenMtpRouted,
+    /// Qwen4-35B trunk matrix: the IQ4_XS artifact or a higher-precision
+    /// requant of it.
+    Qwen4Matrix,
+    /// Qwen4-35B norm, scale or router bias: F32 or BF16.
+    Qwen4Plain,
     GlmDense,
     /// GVQ1 keeps its original type or uses the named nonexpert Q4_K recipe.
     GlmVqNative(u32),
@@ -97,6 +103,8 @@ impl TypeClass {
             TypeClass::QwenMatrix => "qwen-matrix".into(),
             TypeClass::QwenPlain => "qwen-plain".into(),
             TypeClass::QwenMtpRouted => "qwen-mtp-routed".into(),
+            TypeClass::Qwen4Matrix => "qwen4-matrix".into(),
+            TypeClass::Qwen4Plain => "qwen4-plain".into(),
             TypeClass::GlmDense => "glm-dense".into(),
             TypeClass::GlmVqNative(t) => format!("glm-vq-native:{}|q4_K", tensor_type_name(t)),
             TypeClass::Xing41Native(t) => format!("xing41-native:{}|q4_K", tensor_type_name(t)),
@@ -252,6 +260,10 @@ fn type_ok(class: TypeClass, typ: u32) -> bool {
         ),
         TypeClass::QwenPlain => typ == T_F32 || typ == T_BF16,
         TypeClass::QwenMtpRouted => typ == T_Q8_0 || typ == T_BF16,
+        TypeClass::Qwen4Matrix => {
+            matches!(typ, T_IQ4_XS | T_Q8_0 | T_Q6_K | T_Q5_K | T_Q4_K | T_BF16)
+        }
+        TypeClass::Qwen4Plain => typ == T_F32 || typ == T_BF16,
         TypeClass::GlmDense => typ == T_BF16 || typ == T_Q8_0 || typ == T_Q4_K || typ == T_Q4_0,
         TypeClass::V41Skel => typ == T_FP4X32 || typ == T_Q4_K,
         TypeClass::V41Dense => typ == T_FP8_32X32 || typ == T_Q4_K || typ == T_FP4X32,
@@ -3823,6 +3835,7 @@ pub fn expected_layouts(shape: &Shape) -> Vec<LayoutSpec> {
         ModelFamily::Gemma4Vq => crate::gemma4_vq::layouts(),
         ModelFamily::Qwen35 => expected_qwen35(shape),
         ModelFamily::Qwen4Exp => expected_qwen4exp(shape),
+        ModelFamily::Qwen4 => crate::qwen4_35b::layout::layouts(shape),
         ModelFamily::Motif3 => expected_motif3(shape),
         ModelFamily::Dots3Note => expected_dots3(shape),
         ModelFamily::SolarOpen2 => expected_solar(shape),
@@ -3987,6 +4000,7 @@ pub fn validate_layouts(plan: &BindPlan) -> Result<(), LayoutError> {
         ModelFamily::DeepSeek4
             | ModelFamily::SolarOpen2
             | ModelFamily::Qwen4Exp
+            | ModelFamily::Qwen4
             | ModelFamily::Glm53
     ) {
         for il in 0..plan.shape.n_layer {

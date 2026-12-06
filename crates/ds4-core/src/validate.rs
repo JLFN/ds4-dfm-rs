@@ -14,11 +14,11 @@ use crate::gguf::{
     GgufError, GgufFile, GGUF_VALUE_BOOL, GGUF_VALUE_FLOAT32, GGUF_VALUE_FLOAT64, GGUF_VALUE_INT32,
     GGUF_VALUE_STRING, GGUF_VALUE_UINT32,
 };
-use crate::identify::{identify_file, IdentifyError};
+use crate::identify::{identify_file, route_architecture_gguf, IdentifyError};
 use crate::shape::{
-    route_architecture, ArchRoute, ModelFamily, Shape, Variant, SHAPE_DOTS3_NOTE_PREV, SHAPE_FLASH,
-    SHAPE_GLM53_FLASH, SHAPE_K2_HORIZON_375B, SHAPE_KEXAONE_236B, SHAPE_MOTIF3, SHAPE_PRO,
-    SHAPE_QWEN35, SHAPE_QWEN38_FLASH_NEXT, SHAPE_SOLAR_OPEN2_250B,
+    ArchRoute, ModelFamily, Shape, Variant, SHAPE_DOTS3_NOTE_PREV, SHAPE_FLASH, SHAPE_GLM53_FLASH,
+    SHAPE_K2_HORIZON_375B, SHAPE_KEXAONE_236B, SHAPE_MOTIF3, SHAPE_PRO, SHAPE_QWEN35,
+    SHAPE_QWEN38_FLASH_NEXT, SHAPE_QWEN4_35B, SHAPE_SOLAR_OPEN2_250B,
 };
 use crate::tensors::TensorInventory;
 
@@ -88,11 +88,11 @@ impl From<GgufError> for ValidateError {
     }
 }
 
-fn missing(key: &'static str) -> ValidateError {
+pub(crate) fn missing(key: &'static str) -> ValidateError {
     ValidateError::TokenKey("missing-key", key.into())
 }
 
-fn mismatch(name: &'static str) -> ValidateError {
+pub(crate) fn mismatch(name: &'static str) -> ValidateError {
     ValidateError::TokenKey("mismatch", name.into())
 }
 
@@ -117,19 +117,19 @@ fn f32_eq(got: f32, expected: f32) -> bool {
     (got - expected).abs() <= scale * 1.0e-6
 }
 
-fn req_u32(g: &GgufFile, key: &'static str) -> Result<u32, ValidateError> {
+pub(crate) fn req_u32(g: &GgufFile, key: &'static str) -> Result<u32, ValidateError> {
     g.get_u32(key).ok_or_else(|| missing(key))
 }
 
-fn req_u64c(g: &GgufFile, key: &'static str) -> Result<u64, ValidateError> {
+pub(crate) fn req_u64c(g: &GgufFile, key: &'static str) -> Result<u64, ValidateError> {
     g.get_u64_compat(key).ok_or_else(|| missing(key))
 }
 
-fn req_f32(g: &GgufFile, key: &'static str) -> Result<f32, ValidateError> {
+pub(crate) fn req_f32(g: &GgufFile, key: &'static str) -> Result<f32, ValidateError> {
     g.get_f32_compat(key).ok_or_else(|| missing(key))
 }
 
-fn req_bool(g: &GgufFile, key: &'static str) -> Result<bool, ValidateError> {
+pub(crate) fn req_bool(g: &GgufFile, key: &'static str) -> Result<bool, ValidateError> {
     g.get_bool(key).ok_or_else(|| missing(key))
 }
 
@@ -182,7 +182,7 @@ fn dots3_string<'a>(g: &'a GgufFile, suffix: &str) -> Result<&'a [u8], ValidateE
     g.get_string(&old).ok_or_else(|| missing_owned(old))
 }
 
-fn expect_u32(name: &'static str, got: u32, want: u32) -> Result<(), ValidateError> {
+pub(crate) fn expect_u32(name: &'static str, got: u32, want: u32) -> Result<(), ValidateError> {
     if got == want {
         Ok(())
     } else {
@@ -190,7 +190,7 @@ fn expect_u32(name: &'static str, got: u32, want: u32) -> Result<(), ValidateErr
     }
 }
 
-fn expect_u64(name: &'static str, got: u64, want: u64) -> Result<(), ValidateError> {
+pub(crate) fn expect_u64(name: &'static str, got: u64, want: u64) -> Result<(), ValidateError> {
     if got == want {
         Ok(())
     } else {
@@ -198,7 +198,7 @@ fn expect_u64(name: &'static str, got: u64, want: u64) -> Result<(), ValidateErr
     }
 }
 
-fn expect_f32(name: &'static str, got: f32, want: f32) -> Result<(), ValidateError> {
+pub(crate) fn expect_f32(name: &'static str, got: f32, want: f32) -> Result<(), ValidateError> {
     if f32_eq(got, want) {
         Ok(())
     } else {
@@ -206,7 +206,7 @@ fn expect_f32(name: &'static str, got: f32, want: f32) -> Result<(), ValidateErr
     }
 }
 
-fn expect_bool(name: &'static str, got: bool, want: bool) -> Result<(), ValidateError> {
+pub(crate) fn expect_bool(name: &'static str, got: bool, want: bool) -> Result<(), ValidateError> {
     if got == want {
         Ok(())
     } else {
@@ -222,13 +222,13 @@ fn expect_string(g: &GgufFile, key: &'static str, want: &[u8]) -> Result<(), Val
     }
 }
 
-fn has_key(g: &GgufFile, key: &str) -> bool {
+pub(crate) fn has_key(g: &GgufFile, key: &str) -> bool {
     g.kv_entries()
         .iter()
         .any(|e| g.key_bytes(e) == key.as_bytes())
 }
 
-fn array_nonnegative_u32s(
+pub(crate) fn array_nonnegative_u32s(
     g: &GgufFile,
     key: &'static str,
     len: u64,
@@ -1583,12 +1583,12 @@ fn validate_qwen4exp(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
         (
             "attention.linear_key_head_count",
             "qwen4exp.attention.linear_key_head_count",
-            16,
+            shape.linear_key_head_count,
         ),
         (
             "attention.linear_value_head_count",
             "qwen4exp.attention.linear_value_head_count",
-            48,
+            shape.linear_value_head_count,
         ),
         (
             "attention.linear_key_length",
@@ -1623,14 +1623,14 @@ fn validate_qwen4exp(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
         (
             "hyper_connection.lowrank",
             "qwen4exp.hyper_connection.lowrank",
-            320,
+            shape.hc_lowrank,
         ),
         ("ple.ngram_size", "qwen4exp.ple.ngram_size", 3),
         ("ple.heads_per_ngram", "qwen4exp.ple.heads_per_ngram", 8),
         (
             "ple.ngram_vocab_size_base",
             "qwen4exp.ple.ngram_vocab_size_base",
-            20_000_000,
+            shape.ngram_vocab_size_base,
         ),
         ("ple.ngram_parts", "qwen4exp.ple.ngram_parts", 128),
         (
@@ -2011,6 +2011,7 @@ pub fn validate_file(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
             "K2-Horizon VQ requires a complete release directory",
         )),
         ModelFamily::Qwen4Exp => validate_qwen4exp(g, shape),
+        ModelFamily::Qwen4 => crate::qwen4_35b::metadata::validate_metadata(g, shape),
         ModelFamily::Qwen35 => validate_qwen35(g, shape),
         ModelFamily::DeepSeek4 => validate_deepseek(g, shape),
         ModelFamily::Motif3 => validate_motif3(g, shape),
@@ -2131,7 +2132,8 @@ pub fn dump_validate(path: &std::path::Path) -> String {
     match GgufFile::open(path) {
         Ok(g) => {
             let arch = g.get_string("general.architecture");
-            match route_architecture(arch) {
+            match route_architecture_gguf(&g) {
+                ArchRoute::Qwen4ExpSelect => unreachable!("resolved by route_architecture_gguf"),
                 ArchRoute::Unsupported => {
                     let a = arch.unwrap_or(b"");
                     return format!("unsupported-arch {}\n", String::from_utf8_lossy(a));
@@ -2151,6 +2153,7 @@ pub fn dump_validate(path: &std::path::Path) -> String {
                         Variant::Kexaone236B => SHAPE_KEXAONE_236B,
                         Variant::Dots3NotePrev => SHAPE_DOTS3_NOTE_PREV,
                         Variant::Qwen38FlashNext => SHAPE_QWEN38_FLASH_NEXT,
+                        Variant::Qwen4_35B => SHAPE_QWEN4_35B,
                         Variant::Qwen35_27B => SHAPE_QWEN35,
                         Variant::Glm53Flash => SHAPE_GLM53_FLASH,
                         Variant::Glm53FlashVq => crate::shape::SHAPE_GLM53_VQ,

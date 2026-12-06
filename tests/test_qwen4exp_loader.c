@@ -139,9 +139,11 @@ int main(int argc, char **argv) {
     if (!qwen4exp_ple_cache_mb_valid(512u) ||
         !qwen4exp_ple_cache_mb_valid(1024u) ||
         !qwen4exp_ple_cache_mb_valid(2048u) ||
+        !qwen4exp_ple_cache_mb_valid(4096u) ||
+        !qwen4exp_ple_cache_mb_valid(40960u) ||
+        !qwen4exp_ple_cache_mb_valid(1048576u) ||
         qwen4exp_ple_cache_mb_valid(511u) ||
-        qwen4exp_ple_cache_mb_valid(513u) ||
-        qwen4exp_ple_cache_mb_valid(4096u)) {
+        qwen4exp_ple_cache_mb_valid(1048577u)) {
         fprintf(stderr, "Qwen4Exp PLE cache-size contract is invalid\n");
         model_close(&model);
         return 1;
