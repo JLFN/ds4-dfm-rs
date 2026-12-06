@@ -1726,7 +1726,10 @@ int ds4_gpu_qwen4exp_qsa_store_index_k_tensor(
         uint32_t                pos0,
         uint32_t                cache_cap,
         uint32_t                head_dim,
-        uint32_t                index_q8);
+        uint32_t                index_q8,
+        /* Opaque ds4_gpu_decode_scalars_device_ptr(), or NULL to take pos0 by
+         * value.  The host bounds check above still uses the by-value pos0. */
+        const void             *decode_scalars);
 
 int ds4_gpu_qwen4exp_qsa_split_q_gate_tensor(
         ds4_gpu_tensor       *query,

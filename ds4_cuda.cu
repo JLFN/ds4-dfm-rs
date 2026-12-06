@@ -28780,7 +28780,8 @@ extern "C" int ds4_gpu_qwen4exp_gdn_gated_rms_norm_tensor(
 __global__ static void qwen4exp_qsa_store_index_k_q8_kernel(
         cuda_block_q8_0 *raw_key_cache, const float *k, uint32_t rows,
         uint32_t pos0, uint32_t head_dim, uint32_t src_stride,
-        uint64_t count);
+        uint64_t count,
+        const struct ds4_decode_scalars * __restrict__ s_override);
 
 extern "C" int ds4_gpu_qwen4exp_qsa_split_index_tensor(
         ds4_gpu_tensor *query, ds4_gpu_tensor *raw_key_cache,
@@ -28819,7 +28820,7 @@ extern "C" int ds4_gpu_qwen4exp_qsa_split_index_tensor(
             (blocks + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
             (cuda_block_q8_0 *)raw_key_cache->ptr,
             (const float *)qk->ptr + q_width, rows, pos0, head_dim,
-            (uint32_t)qk_width, blocks);
+            (uint32_t)qk_width, blocks, NULL);
     } else {
         qwen4exp_qsa_split_index_kernel<<<
             (count + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
@@ -28834,12 +28835,14 @@ extern "C" int ds4_gpu_qwen4exp_qsa_split_index_tensor(
  * key half is stored into the raw-index cache by its own kernel. */
 __global__ static void qwen4exp_qsa_store_index_k_kernel(
         float *raw_key_cache, const float *k, uint32_t rows, uint32_t pos0,
-        uint32_t head_dim, uint32_t cache_cap, uint64_t count) {
+        uint32_t head_dim, uint32_t cache_cap, uint64_t count,
+        const struct ds4_decode_scalars * __restrict__ s_override) {
     const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const uint32_t d = (uint32_t)(i % head_dim);
     const uint32_t row = (uint32_t)(i / head_dim);
-    raw_key_cache[(uint64_t)(pos0 + row) * head_dim + d] = k[i];
+    const uint32_t base_pos = s_override ? s_override->pos0 : pos0;
+    raw_key_cache[(uint64_t)(base_pos + row) * head_dim + d] = k[i];
 }
 
 /* q8_0 store: one thread per 32-value block of one row. src_stride lets the
@@ -28847,7 +28850,8 @@ __global__ static void qwen4exp_qsa_store_index_k_kernel(
 __global__ static void qwen4exp_qsa_store_index_k_q8_kernel(
         cuda_block_q8_0 *raw_key_cache, const float *k, uint32_t rows,
         uint32_t pos0, uint32_t head_dim, uint32_t src_stride,
-        uint64_t count) {
+        uint64_t count,
+        const struct ds4_decode_scalars * __restrict__ s_override) {
     const uint32_t blocks = head_dim >> 5u;
     const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
@@ -28870,13 +28874,15 @@ __global__ static void qwen4exp_qsa_store_index_k_q8_kernel(
         block.qs[j] = (int8_t)lrintf(
             fminf(127.0f, fmaxf(-127.0f, values[j] * inv)));
     }
-    raw_key_cache[(uint64_t)(pos0 + row) * blocks + b] = block;
+    const uint32_t base_pos = s_override ? s_override->pos0 : pos0;
+    raw_key_cache[(uint64_t)(base_pos + row) * blocks + b] = block;
 }
 
 extern "C" int ds4_gpu_qwen4exp_qsa_store_index_k_tensor(
         ds4_gpu_tensor *raw_key_cache, const ds4_gpu_tensor *k,
         uint32_t rows, uint32_t pos0, uint32_t cache_cap,
-        uint32_t head_dim, uint32_t index_q8) {
+        uint32_t head_dim, uint32_t index_q8,
+        const void *decode_scalars) {
     if (!raw_key_cache || !k || rows == 0u || head_dim == 0u ||
         pos0 > cache_cap || rows > cache_cap - pos0) {
         return 0;
@@ -28893,17 +28899,19 @@ extern "C" int ds4_gpu_qwen4exp_qsa_store_index_k_tensor(
         raw_key_cache->bytes < (uint64_t)cache_cap * index_row) {
         return 0;
     }
+    const struct ds4_decode_scalars *s_override =
+        (const struct ds4_decode_scalars *)decode_scalars;
     if (index_q8) {
         const uint64_t blocks = (uint64_t)rows * (head_dim >> 5u);
         qwen4exp_qsa_store_index_k_q8_kernel<<<
             (blocks + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
             (cuda_block_q8_0 *)raw_key_cache->ptr, (const float *)k->ptr,
-            rows, pos0, head_dim, head_dim, blocks);
+            rows, pos0, head_dim, head_dim, blocks, s_override);
     } else {
         qwen4exp_qsa_store_index_k_kernel<<<
             (count + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
             (float *)raw_key_cache->ptr, (const float *)k->ptr, rows, pos0,
-            head_dim, cache_cap, count);
+            head_dim, cache_cap, count, s_override);
     }
     return cuda_ok(cudaGetLastError(), "Qwen4Exp QSA index-k store launch");
 }

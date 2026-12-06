@@ -26551,7 +26551,7 @@ static bool qwen4exp_qsa_forward_impl(
                    hidden, index_head_dim, input, n_tokens) ||
                !ds4_gpu_qwen4exp_qsa_store_index_k_tensor(
                    state->raw_index, ws->index_key, n_tokens, pos0,
-                   state->context_cap, index_head_dim, index_q8)) {
+                   state->context_cap, index_head_dim, index_q8, live_pos)) {
         return false;
     }
     if (output_needed &&

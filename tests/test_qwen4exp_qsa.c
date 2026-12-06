@@ -453,7 +453,7 @@ static void check_q8_index(const void *model_map, uint64_t model_size,
     upload_f32(dkey, key_rows, key_count, "QSA q8 key upload");
 
     REQUIRE(ds4_gpu_qwen4exp_qsa_store_index_k_tensor(
-                dqraw, dkey, ROWS, POS0, CACHE_CAP, INDEX_DIM, 1u),
+                dqraw, dkey, ROWS, POS0, CACHE_CAP, INDEX_DIM, 1u, NULL),
             "QSA q8 index-k store");
     REQUIRE(ds4_gpu_tensor_read(dqraw, 0, raw_got, raw_bytes),
             "QSA q8 raw cache download");
