@@ -2266,6 +2266,12 @@ test-glm-vq-verify: tests/test_glm_vq_verify
 tools/gb10_peaks: tools/gb10_peaks.cu
 	$(NVCC) $(NVCCFLAGS) -o $@ $<
 
+# Qwen4 expert GEMM ceiling behind
+# docs/evidence/campaigns/2026-12/qwen4-35b-optimization-2026-12-06.md
+# (no model; cuBLASLt tensor-core E4M3 and BF16 at the family's shapes).
+tools/qwen4_35b/gemm_ceiling: tools/qwen4_35b/gemm_ceiling.cu
+	$(NVCC) $(NVCCFLAGS) -std=c++17 -o $@ $< -lcublasLt
+
 # MiniMax warp-specialized prefill experts vs glmvq_mma8_kernel (bit parity + timing, no model).
 tests/test_minimax_mma8w: tests/test_minimax_mma8w.cu cuda/minimax_mma8w.cuh cuda/beam_mma8w.cuh cuda/glm_vq_mma8.cuh cuda/glm_vq_mma.cuh cuda/glm_vq_linear.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< -lcublas
