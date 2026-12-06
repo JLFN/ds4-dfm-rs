@@ -218,7 +218,11 @@ check() {
     [ -f "$PLE_DIR/ple-manifest.json" ] || die "missing PLE manifest: $PLE_DIR/ple-manifest.json"
     local n; n="$(find "$PLE_DIR" -maxdepth 1 -name 'ple-*-of-00004.bin' | wc -l)"
     [ "$n" -eq 4 ] || die "expected 4 PLE shards, found $n in $PLE_DIR"
-    say "release:  $ART (backbone $(du -h "$MODEL" | cut -f1), PLE $(du -ch "$PLE_DIR"/ple-bf16-*.bin | tail -1 | cut -f1) on disk)"
+    # The FP8 twin names its shards ple-fp8-*, so size whichever prefix the
+    # sidecar carries instead of assuming the BF16 one.
+    local shards; shards="$(find "$PLE_DIR" -maxdepth 1 -name 'ple-*-of-00004.bin' \
+        ! -name '*-weight-scale.*' | sort | head -4)"
+    say "release:  $ART (backbone $(du -h "$MODEL" | cut -f1), PLE $(du -ch $shards | tail -1 | cut -f1) on disk)"
     # The quote reads the card's free memory, so a lane already holding the
     # card makes every arm overflow and the search would report a pool failure
     # that is really a running server.
