@@ -68,11 +68,12 @@ def read_backbone(variant: pathlib.Path) -> dict:
     return {"path": f"{variant.name}/{name}", "bytes": path.stat().st_size, "sha256": digest}
 
 
-def read_ple(variant: pathlib.Path) -> dict:
-    manifest = json.loads((variant / "ple" / "ple-manifest.json").read_text())
+def read_sidecar(directory: pathlib.Path, prefix: str) -> dict:
+    """Read one sidecar manifest and the file records it publishes."""
+    manifest = json.loads((directory / "ple-manifest.json").read_text())
     files = [
         {
-            "path": f"{variant.name}/{entry['path']}",
+            "path": f"{prefix}/{entry['path']}",
             "bytes": int(entry["file_bytes"]),
             "sha256": entry["sha256"],
         }
@@ -104,9 +105,48 @@ def main() -> int:
         return 2
 
     backbone = read_backbone(variant)
-    ple = read_ple(variant)
+    ple = read_sidecar(variant / "ple", f"{variant.name}/ple")
     manifest = ple["manifest"]
     ple_bytes = sum(f["bytes"] for f in ple["files"])
+
+    sidecars = [{
+        "bytes": ple_bytes,
+        "files": [
+            {"bytes": f["bytes"], "path": f["path"], "sha256": f["sha256"]}
+            for f in ple["files"]
+        ],
+        "manifest": f"{variant.name}/ple/ple-manifest.json",
+        "required": True,
+        "residency": "ssd-rows",
+        "role": "ple",
+        "storage_dtype": manifest.get("storage_dtype"),
+        "row_width": manifest.get("embedding_row_dimension"),
+        "row_stride_bytes": manifest.get("row_stride_bytes"),
+        "usable_rows": manifest.get("usable_vocabulary_rows"),
+    }]
+
+    # An FP8 twin, when present, is the same table at one byte per column and
+    # is published beside the backbone rather than at the trunk's default path.
+    fp8_dir = root / "PLE-FP8"
+    if (fp8_dir / "ple-manifest.json").exists():
+        fp8 = read_sidecar(fp8_dir, fp8_dir.name)
+        fp8_manifest = fp8["manifest"]
+        sidecars.append({
+            "bytes": sum(f["bytes"] for f in fp8["files"]),
+            "files": [
+                {"bytes": f["bytes"], "path": f["path"], "sha256": f["sha256"]}
+                for f in fp8["files"]
+            ],
+            "manifest": f"{fp8_dir.name}/ple-manifest.json",
+            "required": False,
+            "residency": "ssd-rows",
+            "role": "ple-fp8",
+            "scale": fp8_manifest["quantization"]["scale"],
+            "storage_dtype": fp8_manifest.get("storage_dtype"),
+            "row_width": fp8_manifest.get("embedding_row_dimension"),
+            "row_stride_bytes": fp8_manifest.get("row_stride_bytes"),
+            "usable_rows": fp8_manifest.get("usable_vocabulary_rows"),
+        })
 
     release = {
         "architecture": "qwen4exp",
@@ -133,23 +173,7 @@ def main() -> int:
                 "tensors": 911,
             }
         ],
-        "sidecars": [
-            {
-                "bytes": ple_bytes,
-                "files": [
-                    {"bytes": f["bytes"], "path": f["path"], "sha256": f["sha256"]}
-                    for f in ple["files"]
-                ],
-                "manifest": f"{variant.name}/ple/ple-manifest.json",
-                "required": True,
-                "residency": "ssd-rows",
-                "role": "ple",
-                "storage_dtype": manifest.get("storage_dtype"),
-                "row_width": manifest.get("embedding_row_dimension"),
-                "row_stride_bytes": manifest.get("row_stride_bytes"),
-                "usable_rows": manifest.get("usable_vocabulary_rows"),
-            }
-        ],
+        "sidecars": sidecars,
         "deploy": [
             dict(lane=lane.name, **MEASURED.get(lane.name, {}),
                  files=[f["path"] for f in lane_files(lane)])
@@ -159,6 +183,8 @@ def main() -> int:
 
     listed = [{"path": backbone["path"], "bytes": backbone["bytes"], "sha256": backbone["sha256"]}]
     listed += ple["files"]
+    for extra in sidecars[1:]:
+        listed += extra["files"]
     listed.append(
         {"path": f"{variant.name}/ple/ple-manifest.json",
          "bytes": (variant / "ple" / "ple-manifest.json").stat().st_size,
@@ -176,7 +202,8 @@ def main() -> int:
     (root / "SHA256SUMS").write_text("\n".join(sums) + "\n")
 
     print(f"wrote release.json, files.json, SHA256SUMS under {root}")
-    print(f"  backbone {backbone['bytes']} B, PLE {ple_bytes} B, lanes {[l.name for l in lanes]}")
+    print(f"  backbone {backbone['bytes']} B, sidecars "
+          f"{[(s['role'], s['bytes']) for s in sidecars]}, lanes {[l.name for l in lanes]}")
     return 0
 
 
