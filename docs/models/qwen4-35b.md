@@ -22,8 +22,7 @@ card 128K is the admission ceiling, set by the q8_0 QSA K/V (about
 10.6 KiB per token, 11.4 GB at 1M) beside the dense weights; it is not a
 serving limit and no code caps context at 128K. The artifact also carries
 the nextn predictor and native binds it; serving keeps MTP off until the
-serial-lane draft gate in
-[the plan](../../QWEN4_PORT_PLAN.md) passes.
+serial-lane draft gate passes.
 Vision, video and audio are deferred by operator instruction; the vision
 tower is inventoried but not converted, and this checkpoint has no audio
 tower.
