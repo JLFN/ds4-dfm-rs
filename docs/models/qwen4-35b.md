@@ -87,6 +87,13 @@ on both lanes; the greedy text can diverge at a near-tie after the answer.
 F32 stays the engine default and is the rollback. Numbers are in
 [the serving record](../../evidence/campaigns/2026-12/qwen4-35b-optimization-2026-12-06.md).
 
+Partial prefix reuse resumes at the prompt's own last token, not one short of
+it: the bank keeps a boundary checkpoint with logits at every request end, so
+an identical resend prefills nothing and a growing turn prefills only its new
+tokens. Other families keep the one-token-back cut their runtime needs for a
+suffix row; the gate is `partial_cut_floor` in
+crates/ds4-server/src/serve_cont.rs.
+
 ## Tensor contract
 
 The 911 names are exactly `crates/ds4-core/src/qwen4_35b/bind.rs` and
