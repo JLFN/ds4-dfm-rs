@@ -30369,6 +30369,8 @@ static bool metal_graph_encode_output_head_mtp(
     return ok;
 }
 
+#include "ds4_qwen4_graph.inc"
+
 /* =========================================================================
  * Metal Diagnostic Comparisons.
  * =========================================================================

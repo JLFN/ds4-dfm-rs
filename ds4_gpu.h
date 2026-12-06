@@ -5425,6 +5425,12 @@ int ds4_gpu_decode_graph_capture_begin(void);
 void *ds4_gpu_decode_graph_capture_end(void);
 int ds4_gpu_decode_graph_launch(void *exec);
 void ds4_gpu_decode_graph_free(void *exec);
+/* Qwen4's own copy of the same primitives (cuda/qwen4_graph.cuh), so the ds41
+ * files stay untouched.  Same contract as the ds41 pair above. */
+int ds4_gpu_qwen4_graph_capture_begin(void);
+void *ds4_gpu_qwen4_graph_capture_end(void);
+int ds4_gpu_qwen4_graph_launch(void *exec);
+void ds4_gpu_qwen4_graph_free(void *exec);
 /* The ds41 grow-only scratch generation (cuda/ds41_primitives.cuh): bumps
  * whenever a grow moves a pointer, so a captured graph can detect stale
  * addresses (the engine's ds4_gpu_v41_scratch_generation). */
