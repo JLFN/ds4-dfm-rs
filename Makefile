@@ -1082,7 +1082,7 @@ gate-ds41: test-ds41-bridge-lifetime test-ds41-kv-import test-ds41-moe-fork \
 	test-ds41-kv-rows test-ds41-rollback test-ds41-vision-gate
 gate-iquest: test-iquest-model-free
 gate-qwen: test-ple-formats pq2-0-test test-qwen35-ref test-vit-image test-qwen4-ple-row128
-gate-qwen-cuda: test-qwen4-ple-cuda
+gate-qwen-cuda: test-qwen4-ple-cuda test-qwen4exp-qsa-pv
 gate-glm53: test-glm53-fit test-vit-image
 gate-mimo2: test-mimo2-sync-keep
 gate-inkling2: test-inkling2-sync-keep test-inkling2-banks test-inkling2-res test-inkling2-attn test-inkling2-projections
