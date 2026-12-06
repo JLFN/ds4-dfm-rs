@@ -26225,6 +26225,13 @@ typedef struct {
     ds4_gpu_tensor *pooled_index;
     ds4_gpu_tensor *k_cache;
     ds4_gpu_tensor *v_cache;
+    /* The step whose position is published in the live device scalars, or
+     * live_valid == 0 when nothing was published for this state.  A caller may
+     * read the substrate only when its own (pos0, rows) matches, because the
+     * scalars are one step wide and shared process-wide. */
+    uint32_t live_pos0;
+    uint32_t live_rows;
+    int      live_valid;
     uint64_t bytes;
 } ds4_qwen_qsa_state;
 
@@ -26494,9 +26501,14 @@ static bool qwen4exp_qsa_forward_impl(
     const uint32_t index_q_dim = index_heads * index_head_dim;
     const uint32_t index_qk_dim = index_q_dim + index_head_dim;
     const bool index_fused = weights->index_qk != NULL;
-    /* The publish above covers rows <= ratio only; prefill chunks must keep
-     * the by-value position, so pass the live scalars only inside that band. */
-    const void *live_pos = n_tokens <= state->ratio
+    /* The live scalars name ONE step, so a kernel may read them only when this
+     * call is that step of this state.  The old n_tokens test was wrong for the
+     * two-bank path: it runs one row per graph without publishing, so it passed
+     * a pointer into another session's state and the kernel stored at a row
+     * that was never written, faulting later in the step. */
+    const bool live_ok = state->live_valid &&
+        state->live_rows == n_tokens && state->live_pos0 == pos0;
+    const void *live_pos = live_ok
         ? ds4_gpu_decode_scalars_device_ptr() : NULL;
     const uint32_t q_dim = heads * head_dim;
     const uint32_t kv_dim = kv_heads * head_dim;
@@ -29259,11 +29271,19 @@ static bool qwen4exp_graph_verify_ready_up_to(
  * layers.  Prefill chunks (rows > ratio) and two-bank independent sessions
  * (qwen4exp_graph_forward_decode_rows) stay on inline args. */
 static void qwen4exp_publish_decode_scalars(
-        const ds4_qwen_gpu_graph *graph,
+        ds4_qwen_gpu_graph       *graph,
         uint32_t                  pos0,
         uint32_t                  rows,
         int                       token0) {
     if (!graph || rows == 0u) return;
+    /* The marker lives on every QSA state this graph will run this step, so a
+     * reader can tell whether the shared substrate describes its own step. */
+    for (uint32_t il = 0u; il < DS4_N_LAYER; il++) {
+        if (ds4_qwen4exp_layer_is_full_attention(il)) {
+            graph->qsa_state[il].live_valid = 0;
+        }
+    }
+    graph->mtp_qsa_state.live_valid = 0;
     const uint32_t ratio = graph->qsa_ws.ratio ? graph->qsa_ws.ratio : 4u;
     if (rows > ratio) return;
     const uint32_t old_blocks = pos0 / ratio;
@@ -29295,6 +29315,16 @@ static void qwen4exp_publish_decode_scalars(
         }
     }
     ds4_gpu_decode_layer_scalars_flush();
+    for (uint32_t il = 0u; il < DS4_N_LAYER; il++) {
+        if (ds4_qwen4exp_layer_is_full_attention(il)) {
+            graph->qsa_state[il].live_pos0 = pos0;
+            graph->qsa_state[il].live_rows = rows;
+            graph->qsa_state[il].live_valid = 1;
+        }
+    }
+    graph->mtp_qsa_state.live_pos0 = pos0;
+    graph->mtp_qsa_state.live_rows = rows;
+    graph->mtp_qsa_state.live_valid = 1;
 }
 
 static bool qwen4exp_graph_forward_chunk_impl(
