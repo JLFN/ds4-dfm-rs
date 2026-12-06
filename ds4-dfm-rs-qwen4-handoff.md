@@ -1,130 +1,110 @@
-# Qwen4-35B handoff — compact
+---
+project: ds4-dfm-rs-qwen4
+plan_start_commit: 7af6c324702f4952ab728754862cd9dcb35a1867
+last_updated_commit: 9907293ba4ec181cc88ac27814551b60f25633ba
+branch: Qwen4
+remote: origin https://github.com/JLFN/ds4-dfm-rs.git
+handoff_written_at_context_usage: 41%
+handoff_written_at: 2026-12-06T11:34:43+01:00
+session_id: 01a245fa-f3a2-75e0-83e6-3c706e6e5372
+---
 
-Branch Qwen4, origin/JLFN/ds4-dfm-rs. HEAD 7af6c324. All work below is
-pushed and reproduced on the RTX 4070 and the GB10 Spark.
+# HANDOFF ds4-dfm-rs-qwen4
 
-## Landed
+Audience: the next agent. This file is executed, not read as prose.
 
-- 0ebd6bc3 Qwen4-35B vision tower sidecar. Native binder
-  (`ds4_qwen4_vision.inc`), F32 position kernel (`cuda/qwen4_vision.cuh`),
-  engine `--qwen-vision`, auxiliary-map registration, variant-29 host
-  routing and tokenizer markers, continuous-lane images.
-- ae93fd14 4070 vision lane keeps the 2560 MiB pool and drops partial reuse.
-- 7af6c324 Frontier sweep measures incremental prefill and adds the plot.
+## 1. READ ORDER
 
-## Working shapes
+1. Run section 6.
+2. Confirm branch Qwen4 and the remote match.
+3. Read OPEN (5), then PLAN (3).
+4. Continue at the first PLAN step whose work is absent from the diff.
 
-- 4070, text: ctx 131072, chunk 1024, q8_0 KV, pool 2560, PLE cache 512,
-  MTP on, partial reuse. Decode 51-54 short, 58-60 long; prefill ~1100 tok/s
-  on 3.4K tokens.
-- 4070, vision: same but reuse off. Image (256-patch, 95 prompt tokens):
-  471 ms TTFT, 212 tok/s prefill, 47 tok/s decode. The tower and the 2 GiB
-  checkpoint pool do not fit the 128K quote together.
-- Spark: ctx 131072, chunk 2048, pool 17280, PLE cache 2048, partial reuse.
-  Text 1,736-1,787 prefill, 44-46 decode. Image 245 ms TTFT, 423 tok/s
-  prefill.
-- Launchers: `VISION=1` opt-in; x86 pins 2560 and drops partial reuse,
-  aarch64 keeps its shape.
+## 2. STATE
 
-## Artifacts
+- unit: phase 5f, q8 index cache + vision tower + speed shape. Complete.
+- outcome: vision serves on both hosts from `mmproj-BF16.gguf`; the 4070 speed shape uses a 4,608 MiB pool with reuse off.
+- verified: `git push` -> origin/Qwen4 at 9907293b.
+- verified: x86 binary sha256 e0562eb4bd606b63 is byte-identical to the released and running lane; aarch64 rebuilt at 9907293b (56,021,136 B).
+- verified: image 200, 95 prompt tokens; Spark 245 ms TTFT / 423 tok/s prefill, 4070 501 ms / 206 tok/s; description matches the noise fixture.
+- verified: speed probe at 4,608 MiB: decode 70.6-72.9 (33 tok), 71.5 (3,383), 66.9-67.5 (16.8K); prefill 1,105.6 / 1,163-1,166; 9,696 MiB used.
+- verified: HF commits 2d49e96e (binaries, bench, card) and 6d8e5241 (figure).
+- unverified: 2K-64K campaign (stopped at vision pivot), 8K pool A/B, partial-reuse qualification.
+- accepted risk: at 128K the 4070 cannot hold the tower and the 2 GiB checkpoint pool together; the speed shape re-prefills a repeated long turn (14.5 s at 16.8K).
 
-- `mmproj-BF16.gguf` 899,282,976 B, sha256
-  `078cabaca8d2bb4574f70c9f5f167714bad0d9c22d9d5c5d07d212aba76e4f35`.
-  334 tensors, 27 blocks, BF16 matrices, F32 norms/biases/position.
-  Extracted from `/data/qwen4-35B-src/checkpoint` (Qwen/Qwen4-35B-A3B at
-  849378c8) by `tools/qwen4-vision/extract_vision_sidecar.py`; F32 tensors
-  byte-identical to the Unsloth F16 export, worst matrix diff 2.98e-05.
-- HF `Jlfn/Qwen4-35B-A3B-Mixed-Quant-SSD-PLE-GGUF`: sidecar 160c9db9,
-  frontier plot and vision card 5a60f92e/671c9ca6/20dd8504, final card
-  f47f3930, x86 lane d4c756d5, checksums 3e89ea11.
-- Uncommitted by design: async expert fill in `ds4_qwen4_cache.inc` and
-  `ds4_metal.m`, `release/qwen4-35b/build_metadata.py`, the handoff and the
-  planning docs.
+## 3. PLAN
 
-## Queued
+STEP 1
+  action: Finish the 8K max-pool A/B, one arm per PLE variant, on both hosts.
+  files: `tools/qwen4_35b/probes/`, `docs/evidence/campaigns/2026-12/`
+  command: `./start.sh stop`; for each PLE variant set `MOE_CACHE_MIB` to the largest admitted pool at 8K, start, run the 3,383-token and 16,823-token probes, `./start.sh stop`.
+  acceptance: both hosts admit their largest 8K pool; each arm's CSV has prefill, decode, TTFT and peak VRAM; text answer matches the previous shape.
+  on_fail: lower `MOE_CACHE_MIB` one step and re-run; record the refused pool.
 
-- 2K-64K frontier campaign, three fresh runs per PLE variant on both hosts
-  (`sweep_frontiers.py`, `plot_ple_frontiers.py`); campaigns were stopped
-  when vision took priority.
-- 8K max-pool A/B per PLE variant on both hosts.
-- Partial-reuse requalification (40K gate, chunk-2048 gate) if the family is
-  to declare reuse Qualified.
+STEP 2
+  action: Run the 2K-64K frontier campaign, three fresh runs per PLE variant on the 4070 and the Spark.
+  files: `tools/qwen4_35b/probes/sweep_frontiers.py`, `plot_ple_frontiers.py`, `/tmp/qwen4-bench/`
+  command: per run `./start.sh stop && ./start.sh start`; `python3 tools/qwen4_35b/probes/sweep_frontiers.py --port 8120 --from 2048 --to 65536 --step 2048 --tokens 128 --out /tmp/qwen4-bench/<host>-<ple>-run<n>.csv`.
+  acceptance: 32 frontiers per run, incremental prefill sums to the prompt, three runs per variant per host, no truncated CSV.
+  on_fail: restart the lane before each run; discard any run whose first frontier is not cold.
 
-## TurboQuant research (llama.cpp #20977)
+STEP 3
+  action: Render both frontier charts and upload the evidence.
+  files: `plot_ple_frontiers.py`, HF `bench/`
+  command: `python3 tools/qwen4_35b/probes/plot_ple_frontiers.py <csvs> --out bench-frontier-<host>.png`; `hf upload Jlfn/Qwen4-35B-A3B-Mixed-Quant-SSD-PLE-GGUF ...`
+  acceptance: two-panel figure with BF16/FP8 medians and 3-run min-max bands; CSVs and figure committed and on the hub.
+  on_fail: fix the CSV column mapping; never average a missing run.
 
-Issue: feature request for TurboQuant KV-cache compression, closed as not
-planned after going stale. Sources read this session: the Google Research
-post (2026-03-24), the paper arXiv 2504.19874 (ICLR 2026), the independent
-PyTorch implementation `tonbistudio/turboquant-pytorch`, and the issue's
-comment trail.
+STEP 4
+  action: Qualify partial reuse for the family if the tower is to keep it.
+  files: `crates/ds4-core/src/serving.rs` (`reuse_support`), evidence file
+  command: fresh process; 40K prompt extension and identical resend; chunk-2048 arm; record cached tokens, TTFT and answer.
+  acceptance: 40K and chunk-2048 gates pass with the documented noise floor; only then set `reuse_support: Qualified`.
+  on_fail: keep `Present` and the launchers' `PREFIX_REUSE` knob.
 
-What the paper does: randomly rotate each K/V vector so coordinates become
-Gaussian, scalar-quantize each coordinate with a Lloyd-Max codebook
-(PolarQuant), then add a 1-bit QJL sign stage to unbias inner products.
-Claimed: 3-bit KV with no accuracy loss, at least 6x smaller, up to 8x
-faster attention logits at 4-bit.
+STEP 5
+  action: Start phase 5e.2 (tiled sub-layers + hybrid cached/warmed MoE prefill).
+  files: `QWEN4_PORT_PLAN.md` §5e.2, `QWEN4_GEMMA4_BLUEPRINT.md`
+  command: the 5e protocol: fresh process, 2.8K prompt + 128-token short prompt, greedy, three runs per arm, 128K for decode and 8K for the prefill sweep.
+  acceptance: greedy text matches the previous step; prefill and decode both measured and reported.
+  on_fail: revert the step alone and re-measure the retained baseline.
 
-What independent work found:
+STEP 6
+  action: Continue the phase 5e order after 5e.2: 5e.3b/c, 5e.5, 5e.4b, 5e.6b.
+  files: `QWEN4_PORT_PLAN.md` sections 5e.3-5e.6
+  command: the same 5e protocol per step.
+  acceptance: each step lands alone with its own measured gain; reject on a regression elsewhere.
+  on_fail: keep the baseline and record the rejection cost in the evidence file.
 
-- QJL hurts attention. Softmax amplifies the variance QJL injects; MSE-only
-  beats MSE+QJL in six independent implementations. QJL remains valid for
-  vector search, which has no softmax.
-- High attention-score cosine (0.9996) does not imply working generation.
-  The corrected PyTorch results: K6/V4 with a 128-token FP16 residual window
-  is exact at 2K and 4K for about 2x; K4/V2 at 5x fails; 3-bit without a
-  residual window produces garbage.
-- Q4_0 beats TurboQuant at similar ratios; its advantage is only at 3-bit
-  and below. An independent NIAH comparison measured TurboQuant at 2.125 bpe
-  scoring 0/30 against an E8 lattice method at 2.0 bpe scoring 30/30.
-- Qwen models have key norms of 172-778 against value norms of 2-4, so
-  asymmetric K/V bit allocation is mandatory, not an optimization.
+## 4. FACTS
 
-Assessment for ds4: the engine already runs q8_0 KV and a packed FP8
-compressed-KV path, both around 8 bits. TurboQuant's case starts at 3-4 bits,
-exactly where the independent generation tests fail without a residual
-window. A 4-bit K6/V4-class path with a FP16 window is the only configuration
-with evidence behind it, and at 4-6 bits the memory win over FP8 is small.
+- paths: model = `/app/qwen4-35B-art/hf/qwen4-v2/MQ-Q4K-SSD-PLE-BF16/Qwen4-35B-A3B-MQ-Q4K-SSD-PLE-BF16.gguf`
+- paths: sidecar = `mmproj-BF16.gguf` (899,282,976 B, sha256 078cabaca8d2bb4574f70c9f5f167714bad0d9c22d9d5c5d07d212aba76e4f35)
+- paths: extractor = `reproduction/converter/extract_vision_sidecar.py`; shipped on HF as `tools/qwen4-vision/`
+- paths: source checkpoint = `/data/qwen4-35B-src/checkpoint` (Qwen/Qwen4-35B-A3B @ 849378c8)
+- installed: deploy lanes = `/data/ds4-dfm-rs-qwen4/release/qwen4-35b/deploy-linux-{x86_64-sm89,aarch64-sm121}`
+- env: `DS4_QWEN4_INDEX_KV=q8_0` = launcher default on x86; Spark stays f32
+- env: `DS4_QWEN4_MOE_ASYNC=0` = blocking expert fill for an A/B
+- env: `PREFIX_REUSE=off|exact|partial|auto` = launcher override; `VISION=1` loads `$ROOT/mmproj-BF16.gguf`
+- constraints: 4070 128K one-bank quote admits 4,608 MiB only with reuse off; 4,864 refused; vision pins 1,536 with reuse off
+- constraints: Spark lane = ctx 131072, chunk 2048, pool 17280, PLE cache 2048, partial reuse
+- addresses: 4070 `http://127.0.0.1:8120/v1`; Spark `http://127.0.0.1:8121/v1` over `gx10-e1d2.local`
 
-Recommendation (2026-12-05): do not add it now. Qwen4 has 10 full-attention
-layers (40 layers, interval 4) x 2 KV heads x head_dim 256 = 10,240 K/V
-values per token: 10.6 KiB at q8_0, so 0.66 GiB at 64K and 1.33 GiB at 128K;
-the F32 indexer caches add 0.39 and 0.80 GiB. Both launchers already run
-q8_0 (`KV` default). The Spark serves the full 17,280 MiB expert pool, so a
-KV saving there is noise. On the 4070 the vision lane pins the pool at
-2560 MiB (start.sh), and the non-vision 128K lane would gain about 0.66 GiB,
-roughly 400 of 1,820 resident experts, only at 128K. The evidence-backed
-K6/V4 windowed config saves about 0.55 GiB at 128K.
+## 5. OPEN
 
-Update (2026-12-06): the cheaper first move landed as an option.
-`DS4_QWEN4_INDEX_KV=q8_0` stores the raw and pooled index caches in Q8_0
-blocks (136 B per 128-value row against 512 B F32). At 128K with chunk 1024
-and MTP on it saves 646 MiB of graph: per-bank 3,466,806,784 ->
-2,789,164,544, and the admission ladder moves from a 2,560 to a 3,072 MiB
-pool. Gate: top-1 identical at 2.7K and 9K tokens, KL 1.17e-3 and 1.59e-4,
-logit cosine 0.985 and 0.980; a 31,698-token needle answers 7,412 on both
-lanes with 26 of 32 greedy ids identical. Greedy text can diverge at a
-near-tie after the answer (`states`/`says`), so the launcher keeps f32 as
-the documented rollback; the x86 launcher now defaults to q8_0, the Spark
-stays f32 until its sm_121 build runs the same gate. The x86 lane spends
-the 646 MiB on the pool: 2,560 -> 3,072 MiB (1,820 slots), the vision lane
-moves off its old 2,560 pin to 3,072 (live image: 505 ms TTFT, 213 tok/s
-prefill), and the `/app` script's no-MTP ceiling goes 3,584 -> 5,120 MiB
-(3,034 slots, served). A 2K-64K frontier measured decode 54.46 against
-50.49 tok/s (paired +3.97, 26 of 32 points, wider at 18K-64K) with prefill
-unchanged. Evidence:
-docs/evidence/campaigns/2026-12/qwen4-35b-phase5f-index-q8.md.
+- OPEN-1: finish STEP 1-3 | owner: agent | blocked_by: none
+- OPEN-2: start STEP 5 (5e.2) | owner: agent | blocked_by: benchmark campaign or an explicit reprioritisation
+- OPEN-3: remove the stale HF duplicate lanes `deploy/linux-*` (pre-HEAD binaries) | owner: operator | blocked_by: approval
+- OPEN-4: ignore the built test binaries and `gguf-tools/libds4quants.so` | owner: agent | blocked_by: none
+- OPEN-5: Q5 GGUF build and FP8 PLE extraction remain parked | owner: operator | blocked_by: request
 
-If we proceed with TurboQuant, the order should be: (1) offline fidelity
-harness on the Qwen4-35B KV rows, rotation + Lloyd-Max in Python/C with K/V
-asymmetric bits and a residual window; measure attention top-k and NIAH
-against q8_0 and FP8 before touching the engine; (2) only if a config
-passes, add a new KV format behind an explicit predicate; (3) engine work
-then spans layout, quantize and dequantize kernels on CUDA, attention
-integration, prefix-reuse and disk-KV compatibility, MTP verify widths, and
-the serving quote. V-only q4_0 (K at q8_0) is the cheaper follow-up if 128K
-still needs room.
+## 6. STALENESS AND PROGRESS
 
-Risks to state before any engine work: softmax variance (drop QJL), Qwen
-key-norm asymmetry, capture/restore and disk-KV byte contracts, MTP verify
-row widths, and the fact that the upstream issue was closed for maintenance
-cost, not because the math was disproven.
+    git log --oneline 9907293ba4ec181cc88ac27814551b60f25633ba..HEAD
+    git log --oneline 7af6c324702f4952ab728754862cd9dcb35a1867..HEAD
+    git diff --stat 7af6c324702f4952ab728754862cd9dcb35a1867..HEAD
+    git log --grep "Unit: .* complete" 7af6c324702f4952ab728754862cd9dcb35a1867..HEAD
+
+- First command non-empty: read the new commits before trusting STATE or PLAN.
+- Trust the diff over the plan; continue at the first step absent from it.
+- Branch or remote differs: stop and reconcile.
