@@ -11274,6 +11274,7 @@ static int qwen4exp_qsa_gqa8_enabled(void) {
 }
 
 #include "cuda/qwen4_qsa_mma.cuh"
+#include "cuda/qwen4_qsa_pv.cuh"
 
 static int qwen4exp_qsa_mma_enabled(void) {
     /* Default on: the score tile rounds the operands to f16, which moves the
@@ -29482,6 +29483,40 @@ qwen4exp_qsa_attention_fused_gqa12_kernel(
     }
 }
 
+/* The value reduction over the selected slots is a scalar f32 loop
+ * (qwen4exp_qsa_attention_reduce_kernel below, value loop) and cost 19.7
+ * percent of a prefilled 8,013-token prompt on the 4070, against 5.5 percent
+ * for the score tile. cuda/qwen4_qsa_pv.cuh runs it as a 16-query/2-KV
+ * m16n8k16 tile instead.
+ *
+ * Prefill widths take the tile; a decode or MTP verify step keeps the scalar
+ * reduce, the split the Gemma-4 attention lanes use (rows >= 16 on the
+ * tensor-core kernel, the verify widths on the scalar one). P and V round to
+ * f16, so this is a tolerance path, and DS4_QWEN4_QSA_PV=0 restores the
+ * scalar reduce everywhere. */
+static const uint32_t QWEN4_QSA_PV_MIN_ROWS = 16u;
+
+static bool qwen4exp_qsa_pv_enabled(uint32_t rows) {
+    if (rows < QWEN4_QSA_PV_MIN_ROWS) { return false; }
+    const char *v = getenv("DS4_QWEN4_QSA_PV");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+/* Qualified on the RTX 4070 SUPER (sm_89) and the DGX Spark (sm_121) only. */
+static bool qwen4exp_qsa_pv_arch(void) {
+    int dev = 0;
+    int major = 0, minor = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                               dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor,
+                               dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return (major == 8 && minor == 9) || (major == 12 && minor == 1);
+}
+
 extern "C" int ds4_gpu_qwen4exp_qsa_attention_tensor(
         ds4_gpu_tensor *out, ds4_gpu_tensor *score_scratch,
         const ds4_gpu_tensor *query, const ds4_gpu_tensor *gate,
@@ -29654,6 +29689,15 @@ extern "C" int ds4_gpu_qwen4exp_qsa_attention_tensor(
                 (const int32_t *)selected->ptr,
                 (const uint32_t *)counts->ptr, selected_cap);
         }
+    } else if (heads == 16u && kv_heads == 2u && head_dim == 256u &&
+               qwen4exp_qsa_pv_enabled(rows) && qwen4exp_qsa_pv_arch()) {
+        qwen4exp_qsa_attention_pv_mma_kernel<<<
+            rows, Q4_QSA_PV_THREADS, 0, ds4_current_stream()>>>(
+            (float *)out->ptr, (float *)score_scratch->ptr,
+            (const float *)gate->ptr, v_cache->ptr,
+            (const int32_t *)selected->ptr,
+            (const uint32_t *)counts->ptr, rows, selected_cap, cache_cap,
+            kv_q8);
     } else {
         qwen4exp_qsa_attention_reduce_kernel<<<
             rows * heads, head_dim, head_dim * sizeof(float),
