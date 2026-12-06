@@ -9,9 +9,7 @@ and [model contracts](../models/README.md) for the artifact and serving defaults
 
 ### 2026-12
 
-- 2026-12-04 · [Qwen4-35B-A3B: Phase 0 baseline and Phase 1 shape variant](campaigns/2026-12/qwen4-35b-phase1.md)
-- 2026-12-04 · [Qwen4-35B-A3B: Phase 2 PLE row width 128](campaigns/2026-12/qwen4-35b-phase2-ple.md)
-- 2026-12-04 · [Qwen4-35B-A3B: Phase 3 source map, PLE plan and metadata skeleton](campaigns/2026-12/qwen4-35b-phase3-artifact.md)
+- 2026-12-06 · [Qwen4-35B-A3B serving on 12 GiB and GB10](campaigns/2026-12/qwen4-35b-optimization-2026-12-06.md)
 - 2026-12-04 · [Gemma-4 hVQ integration on GB10](campaigns/2026-12/gemma4-hvq-review.md)
 - 2026-12-03 · [Xing4.1 Preview prefill and decode on GB10](campaigns/2026-12/xing41-optimization.md)
 - 2026-12-02 · [Xing4.1 Preview hVQ on GB10](campaigns/2026-12/xing41-gb10.md)

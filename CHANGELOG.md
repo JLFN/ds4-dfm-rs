@@ -8,6 +8,13 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- Added CUDA text serving for Qwen4-35B-A3B: a 40-block GDN and QSA hybrid
+  with 256 routed experts streamed from a bounded device slot pool and a
+  predictive-latent sidecar in BF16 or E4M3FN. On a 12 GiB RTX 4070 SUPER it
+  admits 128K with q8_0 K/V and a 3,072 MiB pool; a 16-query/2-KV value tile
+  raises prefill by 12-17 percent there and 29-38 percent on GB10 at KL below
+  1e-5 against the scalar reduce. [Family contract](docs/models/qwen4-35b.md) · [Serving record](docs/evidence/campaigns/2026-12/qwen4-35b-optimization-2026-12-06.md).
+
 - Added CUDA serving for Xing4.1-Preview R13+8 hVQ with published Q8_0
   and Q4_K bodies. The Rust hosts support the released chat
   template, streamed tool calls and the one-token embedded predictor.
