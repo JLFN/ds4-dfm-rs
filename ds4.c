@@ -2890,6 +2890,7 @@ typedef struct {
     ds4_tensor *patch_weight;
     ds4_tensor *patch_bias;
     ds4_tensor *position_weight;
+    bool position_f32; /* mmproj sidecar table; embedded tower is Q8_0. */
     ds4_qwen_vision_layer_weights layer[DS4_QWEN_VISION_LAYER_COUNT];
     ds4_tensor *merger_norm_weight;
     ds4_tensor *merger_norm_bias;
@@ -23942,6 +23943,8 @@ static bool plain_graph_matmul_tensor(
             out, model, weight, in_dim, out_dim, x, n_tokens);
 }
 
+#include "ds4_qwen4_vision.inc"
+
 /* Inkling eager text graph. Session/capture and speculative commits attach
  * here after the complete artifact forward gate. */
 enum {
@@ -28424,6 +28427,12 @@ static bool qwen4exp_graph_prepare_images(
         if (error && error_size) snprintf(error, error_size, "invalid image admission");
         return false;
     }
+    if (!weights->qwen_vision.patch_weight) {
+        if (error && error_size)
+            snprintf(error, error_size,
+                     "vision tower is not loaded (open --qwen-vision)");
+        return false;
+    }
     const uint32_t cached = graph->length;
     qwen4exp_graph_clear_multimodal(graph);
 
@@ -28597,17 +28606,30 @@ static bool qwen4exp_graph_prepare_images(
     }
 
     const ds4_qwen_vision_weights *v = &weights->qwen_vision;
-    if (!plain_graph_matmul_tensor(
-            hidden, model, v->patch_weight,
-            DS4_QWEN_VISION_PATCH_DIM, DS4_QWEN_VISION_HIDDEN,
-            patches, p) ||
-        !ds4_gpu_qwen4exp_vision_patch_position_tensor(
-            hidden, model->map, model->size,
-            v->patch_bias->abs_offset, v->position_weight->abs_offset,
-            pos_indices, pos_weights, (uint32_t)p,
-            DS4_QWEN_VISION_HIDDEN)) {
-        if (error && error_size) snprintf(error, error_size,
-                                           "vision patch embedding failed");
+    const bool patched = qwen4v_matmul(
+        hidden, model, v->patch_weight,
+        DS4_QWEN_VISION_PATCH_DIM, DS4_QWEN_VISION_HIDDEN,
+        patches, p);
+    /* The mmproj sidecar keeps the learned table in F32; an embedded tower
+     * carries the Q8_0 blocks the ported kernel decodes. */
+    const bool positioned = patched &&
+        (v->position_f32
+             ? ds4_gpu_qwen4exp_vision_patch_position_f32_tensor(
+                   hidden, model->map, model->size,
+                   v->patch_bias->abs_offset, v->position_weight->abs_offset,
+                   pos_indices, pos_weights, (uint32_t)p,
+                   DS4_QWEN_VISION_HIDDEN) != 0
+             : ds4_gpu_qwen4exp_vision_patch_position_tensor(
+                   hidden, model->map, model->size,
+                   v->patch_bias->abs_offset, v->position_weight->abs_offset,
+                   pos_indices, pos_weights, (uint32_t)p,
+                   DS4_QWEN_VISION_HIDDEN) != 0);
+    if (!positioned) {
+        if (error && error_size) {
+            snprintf(error, error_size, "%s",
+                     patched ? "vision patch position failed"
+                             : "vision patch matmul failed");
+        }
         goto done;
     }
     const uint64_t projected_row_bytes =
@@ -28622,7 +28644,7 @@ static bool qwen4exp_graph_prepare_images(
                 norm, hidden, model->map, model->size,
                 l->norm1_weight->abs_offset, l->norm1_bias->abs_offset,
                 (uint32_t)p, DS4_QWEN_VISION_HIDDEN, 1e-6f) &&
-            plain_graph_matmul_tensor(
+            qwen4v_matmul(
                 qkv, model, l->qkv_weight,
                 DS4_QWEN_VISION_HIDDEN, 3u * DS4_QWEN_VISION_HIDDEN,
                 norm, p) &&
@@ -28633,7 +28655,7 @@ static bool qwen4exp_graph_prepare_images(
             ds4_gpu_qwen4exp_vision_attention_tensor(
                 norm, qkv, segment_start, segment_end, (uint32_t)p,
                 DS4_QWEN_VISION_HEADS, DS4_QWEN_VISION_HEAD_DIM) &&
-            plain_graph_matmul_tensor(
+            qwen4v_matmul(
                 layer_out, model, l->output_weight,
                 DS4_QWEN_VISION_HIDDEN, DS4_QWEN_VISION_HIDDEN,
                 norm, p) &&
@@ -28645,13 +28667,13 @@ static bool qwen4exp_graph_prepare_images(
                 norm, hidden, model->map, model->size,
                 l->norm2_weight->abs_offset, l->norm2_bias->abs_offset,
                 (uint32_t)p, DS4_QWEN_VISION_HIDDEN, 1e-6f) &&
-            plain_graph_matmul_tensor(
+            qwen4v_matmul(
                 ff, model, l->ffn_up_weight,
                 DS4_QWEN_VISION_HIDDEN, DS4_QWEN_VISION_FF, norm, p) &&
             ds4_gpu_qwen4exp_vision_bias_gelu_tensor(
                 ff, model->map, model->size, l->ffn_up_bias->abs_offset,
                 (uint32_t)p, DS4_QWEN_VISION_FF, 1) &&
-            plain_graph_matmul_tensor(
+            qwen4v_matmul(
                 layer_out, model, l->ffn_down_weight,
                 DS4_QWEN_VISION_FF, DS4_QWEN_VISION_HIDDEN, ff, p) &&
             ds4_gpu_qwen4exp_vision_bias_residual_tensor(
@@ -28673,7 +28695,7 @@ static bool qwen4exp_graph_prepare_images(
             v->merger_norm_weight->abs_offset,
             v->merger_norm_bias->abs_offset,
             (uint32_t)p, DS4_QWEN_VISION_HIDDEN, 1e-6f) ||
-        !plain_graph_matmul_tensor(
+        !qwen4v_matmul(
             hidden, model, v->merger_up_weight,
             DS4_QWEN_VISION_MERGED, DS4_QWEN_VISION_MERGED,
             norm, f) ||
@@ -28681,7 +28703,7 @@ static bool qwen4exp_graph_prepare_images(
             hidden, model->map, model->size,
             v->merger_up_bias->abs_offset, (uint32_t)f,
             DS4_QWEN_VISION_MERGED, 0) ||
-        !plain_graph_matmul_tensor(
+        !qwen4v_matmul(
             projected, model, v->merger_down_weight,
             DS4_QWEN_VISION_MERGED, DS4_N_EMBD, hidden, f) ||
         !ds4_gpu_qwen4exp_vision_bias_tensor(
@@ -38726,6 +38748,7 @@ struct ds4_engine {
     /* Qwen4-35B bounded routed-expert cache; NULL when the knob is unset. */
     struct ds4_qwen4_cache *qwen4_cache;
     ds4_model vision_model;
+    ds4_model qwen_vision_model; /* Qwen4-35B mmproj tower sidecar. */
     ds4_model audio_model;  /* MiMo VQ: the release's audio part. */
     ds4_glm53_vision_weights vision_weights;
     ds4_step37_vision_weights step37_vision_weights;
@@ -48076,8 +48099,11 @@ static bool qwen_batch_runtime_prepare_images(
         return false;
     char error[256] = {0};
     const uint64_t before = qwen_batch_census_live();
+    /* Vision tensors live in the mmproj sidecar map, not the text GGUF. */
+    const ds4_model *vision =
+        e->qwen_vision_model.map ? &e->qwen_vision_model : &e->model;
     const bool ok = qwen4exp_graph_prepare_images(
-        &rt->graph[bank], &e->model, &e->weights,
+        &rt->graph[bank], vision, &e->weights,
         images, image_count, tokens, token_count, error, sizeof(error));
     qwen_batch_runtime_note_growth(rt, bank, before);
     if (!ok)
@@ -74955,6 +74981,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
     e->mtp_model.fd = -1;
 #ifndef DS4_NO_GPU
     e->vision_model.fd = -1;
+    e->qwen_vision_model.fd = -1;
     e->audio_model.fd = -1;
 #endif
     e->backend = opt->backend;
@@ -75287,6 +75314,35 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
         e->vision_start_token = 154830;
         e->vision_end_token = 154831;
         e->vision_ready = true;
+    }
+    if (opt->qwen_vision_path && opt->qwen_vision_path[0]) {
+        /* Qwen4-35B's own tower: the text GGUF has no vision tensors, so the
+         * mmproj sidecar binds into the model's vision weights and the vision
+         * forward reads through this map.  Distinct from the encoder slot
+         * below so no V4.1/GLM dispatch can claim it. */
+        if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_QWEN4 ||
+            DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B ||
+            e->backend != DS4_BACKEND_CUDA ||
+            opt->distributed.role != DS4_DISTRIBUTED_NONE || load_slice) {
+            fprintf(stderr,
+                    "ds4: --qwen-vision requires one full Qwen4-35B CUDA model\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        sidecar_model_open(&e->qwen_vision_model, g_host_vision_dir,
+                           opt->qwen_vision_path, true, false);
+        /* Publish the sidecar as a secondary weight source: vision kernels
+         * resolve its ranges through the same range table as the text map. */
+        if (!ds4_gpu_set_aux_model_map_range(
+                e->qwen_vision_model.map, e->qwen_vision_model.size,
+                0, e->qwen_vision_model.size)) {
+            ds4_die("Qwen vision: auxiliary weight map registration failed");
+        }
+        qwen4v_bind(&e->weights, &e->qwen_vision_model);
+        qwen4v_validate(&e->weights.qwen_vision);
+        fprintf(stderr, "ds4: Qwen4 vision tower loaded: %s\n",
+                opt->qwen_vision_path);
     }
     if (opt->vision_path && opt->vision_path[0]) {
         /* V4.1 takes the sidecar as the model's own vision tower (--vision-gguf
@@ -76761,6 +76817,7 @@ void ds4_engine_close(ds4_engine *e) {
     glm53_stream_report(&e->glm53_stream);
     glm53_stream_free(&e->glm53_stream);
     if (e->vision_model.map) model_close(&e->vision_model);
+    if (e->qwen_vision_model.map) model_close(&e->qwen_vision_model);
     if (e->audio_model.map) model_close(&e->audio_model);
 #endif
     model_close(&e->model);

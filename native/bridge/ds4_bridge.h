@@ -130,6 +130,7 @@ typedef struct {
     const ds4_host_tensor_dir *mtp_tensors;
     const ds4_host_tensor_dir *dspark_tensors;
     const ds4_host_hy4 *hy4;
+    const char *qwen_vision_path; /* Qwen4-35B mmproj tower; borrowed */
 } ds4_bridge_model_open_options;
 
 typedef struct {

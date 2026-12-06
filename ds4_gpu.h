@@ -78,6 +78,13 @@ const void *ds4_gpu_tensor_ptr(const ds4_gpu_tensor *tensor);
 void *ds4_gpu_tensor_contents(ds4_gpu_tensor *tensor);
 int ds4_gpu_tensor_fill_f32(ds4_gpu_tensor *tensor, float value, uint64_t count);
 int ds4_gpu_tensor_write(ds4_gpu_tensor *tensor, uint64_t offset, const void *data, uint64_t bytes);
+/* Non-blocking twin of ds4_gpu_tensor_write: the copy is submitted on the
+ * current stream and ordered against the kernels queued around it, so the
+ * host does not drain the device per slice.  A blocking cudaMemcpy instead
+ * idles the whole stream first; the MoE cache fill hit that 3 times per
+ * miss, 40 layers deep (llama.cpp uses the async form: llama-moe-cache.cpp
+ * set_async at the fill, and syncs only to read the routing ids). */
+int ds4_gpu_tensor_write_async(ds4_gpu_tensor *tensor, uint64_t offset, const void *data, uint64_t bytes);
 /* Bounded SSD uploads use an independent stream. A completed write releases
  * its host buffer without waiting for unrelated inference commands. */
 typedef struct ds4_gpu_upload ds4_gpu_upload;
@@ -1824,6 +1831,17 @@ int ds4_gpu_qwen4exp_qsa_attention_tensor(
  * the host; these small entries cover only operations not already expressible
  * through the existing BF16/Q8 matrix helpers. */
 int ds4_gpu_qwen4exp_vision_patch_position_tensor(
+        ds4_gpu_tensor       *hidden,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              patch_bias_offset,
+        uint64_t              position_weight_offset,
+        const ds4_gpu_tensor *position_indices,
+        const ds4_gpu_tensor *position_weights,
+        uint32_t              rows,
+        uint32_t              hidden_dim);
+/* mmproj sidecar twin: the learned position table is F32 there. */
+int ds4_gpu_qwen4exp_vision_patch_position_f32_tensor(
         ds4_gpu_tensor       *hidden,
         const void           *model_map,
         uint64_t              model_size,

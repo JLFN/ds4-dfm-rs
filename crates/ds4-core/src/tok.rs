@@ -3008,7 +3008,7 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
         ),
         (
             b"<|vision_start|>",
-            if vocab.family == ModelFamily::Qwen4Exp {
+            if matches!(vocab.family, ModelFamily::Qwen4Exp | ModelFamily::Qwen4) {
                 248053
             } else {
                 -1
@@ -3016,7 +3016,7 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
         ),
         (
             b"<|vision_end|>",
-            if vocab.family == ModelFamily::Qwen4Exp {
+            if matches!(vocab.family, ModelFamily::Qwen4Exp | ModelFamily::Qwen4) {
                 248054
             } else {
                 -1
@@ -3024,7 +3024,7 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
         ),
         (
             b"<|image_pad|>",
-            if vocab.family == ModelFamily::Qwen4Exp {
+            if matches!(vocab.family, ModelFamily::Qwen4Exp | ModelFamily::Qwen4) {
                 248056
             } else {
                 -1

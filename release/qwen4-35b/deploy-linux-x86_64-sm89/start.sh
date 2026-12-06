@@ -49,6 +49,18 @@ BIN="${BIN:-$SELF/bin/ds4-server}"
 MODEL="${MODEL:-$ART/Qwen4-35B-A3B-MQ-Q4K-SSD-PLE-BF16.gguf}"
 PLE_DIR="${PLE_DIR:-$ART/ple}"
 MODEL_ID="${MODEL_ID:-qwen4-35b-a3b}"
+# Vision is opt-in: the tower adds 0.84 GiB to the one-bank quote, so the
+# 128K lane pins a 1536 MiB pool and drops partial reuse to fit 12 GiB.
+VISION="${VISION:-0}"
+VISION_FILE="${VISION_FILE:-$ROOT/mmproj-BF16.gguf}"
+VFLAG=()
+if [ "$VISION" = "1" ]; then
+    if [ ! -f "$VISION_FILE" ]; then
+        echo "qwen4-35b: vision requested but $VISION_FILE is missing" >&2
+        exit 1
+    fi
+    VFLAG=(--qwen-vision "$VISION_FILE")
+fi
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8120}"
 CTX="${CTX:-131072}"
@@ -82,7 +94,9 @@ KNOBS=(
 
 # Partial reuse is bank-lane only; the serial path resumes in place.
 REUSE=""
-[ "$MTP" = "on" ] && REUSE="--prefix-reuse partial"
+if [ "$MTP" = "on" ] && [ "$VISION" != "1" ]; then
+    REUSE="--prefix-reuse partial"
+fi
 
 # The default sidecar sits at <artifact>/ple and the format-1 manifest
 # publishes paths relative to <artifact>; the engine probes that itself.
@@ -128,10 +142,15 @@ admits() {
     env "${KNOBS[@]}" DS4_QWEN4_MOE_CACHE_MIB="$1" \
         "$BIN" -m "$MODEL" --cuda -c "$CTX" --max-seqs 1 \
         --mtp-mode "$MTP" --mtp-draft "$MTP_DRAFT" $REUSE \
+        ${VFLAG[@]+"${VFLAG[@]}"} \
         --check-config >/dev/null 2>&1
 }
 
 pool() {
+    if [ "$VISION" = "1" ]; then
+        echo 1536
+        return
+    fi
     if [ -n "${MOE_CACHE_MIB:-}" ]; then
         local pinned="$MOE_CACHE_MIB"
         admits "$pinned" || die "ctx=$CTX pool=${pinned}MiB ple=${PLE_CACHE_MIB}MiB does not fit"
@@ -181,10 +200,12 @@ server_args() {
     # (0.29 s, same answer). It needs the bank lane, so the serial MTP=off
     # path keeps its in-place resume and omits the flag.
     local reuse=""
-    [ "$MTP" = "on" ] && reuse="--prefix-reuse partial"
+    if [ "$MTP" = "on" ] && [ "$VISION" != "1" ]; then
+        reuse="--prefix-reuse partial"
+    fi
     echo -m "$MODEL" --cuda --host "$HOST" --port "$PORT" --model-id "$MODEL_ID" \
          -c "$CTX" --max-seqs 1 -t "$THREADS" --mem-floor-gb 0 \
-         $reuse --mtp-mode "$MTP" --mtp-draft "$MTP_DRAFT"
+         $reuse ${VFLAG[@]+"${VFLAG[@]}"} --mtp-mode "$MTP" --mtp-draft "$MTP_DRAFT"
 }
 
 start() {

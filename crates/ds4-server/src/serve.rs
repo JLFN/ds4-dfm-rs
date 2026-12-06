@@ -880,7 +880,13 @@ fn prepare_cont_prompt<'a>(
     exec: &dyn ContExec,
 ) -> Option<&'a ContPreparedPrompt> {
     if job.cont_prompt.is_none() {
-        let (prompt, tokens) = cont_prompt_tokens(exec, &mut job.parsed).ok()?;
+        let (prompt, tokens) = match cont_prompt_tokens(exec, &mut job.parsed) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("ds4-server-rs: continuous prompt unavailable: {error}");
+                return None;
+            }
+        };
         job.cont_prompt = Some(ContPreparedPrompt { prompt, tokens });
     }
     job.cont_prompt.as_ref()

@@ -29888,6 +29888,8 @@ extern "C" int ds4_gpu_qwen4exp_vision_patch_position_tensor(
     return cuda_ok(cudaGetLastError(), "Qwen vision patch/position launch");
 }
 
+#include "cuda/qwen4_vision.cuh"
+
 extern "C" int ds4_gpu_qwen4exp_vision_layernorm_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *in,
         const void *model_map, uint64_t model_size,

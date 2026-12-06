@@ -48,6 +48,18 @@ BIN="${BIN:-$SELF/bin/ds4-server}"
 MODEL="${MODEL:-$ART/Qwen4-35B-A3B-MQ-Q4K-SSD-PLE-BF16.gguf}"
 PLE_DIR="${PLE_DIR:-$ART/ple}"
 MODEL_ID="${MODEL_ID:-qwen4-35b-a3b}"
+# The 128 GiB unified host has room for the 0.84 GiB tower beside the lane's
+# pool; vision keeps the default shape and only adds the sidecar.
+VISION="${VISION:-0}"
+VISION_FILE="${VISION_FILE:-$ROOT/mmproj-BF16.gguf}"
+VFLAG=()
+if [ "$VISION" = "1" ]; then
+    if [ ! -f "$VISION_FILE" ]; then
+        echo "qwen4-35b: vision requested but $VISION_FILE is missing" >&2
+        exit 1
+    fi
+    VFLAG=(--qwen-vision "$VISION_FILE")
+fi
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8121}"
 CTX="${CTX:-131072}"
@@ -123,6 +135,7 @@ admits() {
     env "${KNOBS[@]}" DS4_QWEN4_MOE_CACHE_MIB="$1" \
         "$BIN" -m "$MODEL" --cuda -c "$CTX" --max-seqs 1 \
         --mtp-mode "$MTP" --mtp-draft "$MTP_DRAFT" $REUSE \
+        ${VFLAG[@]+"${VFLAG[@]}"} \
         --check-config >/dev/null 2>&1
 }
 
@@ -179,7 +192,7 @@ server_args() {
     [ "$MTP" = "on" ] && reuse="--prefix-reuse partial"
     echo -m "$MODEL" --cuda --host "$HOST" --port "$PORT" --model-id "$MODEL_ID" \
          -c "$CTX" --max-seqs 1 -t "$THREADS" --mem-floor-gb 0 \
-         $reuse --mtp-mode "$MTP" --mtp-draft "$MTP_DRAFT"
+         $reuse ${VFLAG[@]+"${VFLAG[@]}"} --mtp-mode "$MTP" --mtp-draft "$MTP_DRAFT"
 }
 
 start() {

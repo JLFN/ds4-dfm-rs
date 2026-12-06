@@ -241,7 +241,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<ShadowArgs, 
             /* The ds41 vision tower (cli_opts.c:352-354): --vision-gguf is the
              * reference install.sh name for the sidecar, --image is the gate's
              * picture, --vision-golden its fixture. */
-            "--vision" | "--vision-gguf" => {
+            "--vision" | "--vision-gguf" | "--qwen-vision" => {
                 parsed.vision = Some(require_value(&arg, iter.next())?);
             }
             "--image" => {

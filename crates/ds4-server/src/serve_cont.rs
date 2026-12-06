@@ -1800,7 +1800,8 @@ mod native {
                 cache_spans: Vec::new(),
             });
         }
-        if model_id != 6 {
+        // 6 is Qwen3.8-Flash-Next; 29 is Qwen4-35B. Both bind the same tower.
+        if !matches!(model_id, 6 | 29) {
             return Err(GenerateError::Unsupported(
                 "image input is supported only by Qwen4Exp",
             ));

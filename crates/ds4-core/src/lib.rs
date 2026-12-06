@@ -56,6 +56,7 @@ mod ple;
 mod progress;
 mod qwen35;
 mod qwen4_35b;
+mod qwen4_vision;
 mod sample;
 mod serving;
 mod serving_check;
@@ -169,6 +170,21 @@ pub use shape::{
     SHAPE_QWEN38_FLASH_NEXT, SHAPE_SOLAR_OPEN2_250B,
 };
 pub use sibling::{probe_dspark_sidecar, probe_mtp_sidecar, probe_vision_sidecar, SiblingAttach};
+
+/// Host rule for a vision sidecar: Qwen4-35B's tower is the mmproj the engine
+/// binds itself; every other family takes the external encoder slot.
+pub fn probe_vision_for(
+    shape: Shape,
+    backend: crate::Backend,
+    distributed: Option<&crate::DistributedConfig>,
+    path: &str,
+) -> Result<()> {
+    if shape.variant == Variant::Qwen4_35B {
+        qwen4_vision::probe(Path::new(path))
+    } else {
+        sibling::probe_vision_sidecar(shape, backend, distributed, path)
+    }
+}
 pub use sidecar::{
     check_base_fnv, deq_fp4x32, e8m0_to_f32, fp4_nibble_to_f32, gr_dir_fnv, AmpSidecar,
     BaseFingerprint, GrSidecar, RbSidecar, SidecarError, AMP_MAX_RANK, FNV_PRIME, FNV_SEED,
@@ -2223,10 +2239,16 @@ impl Model {
             return Err(fail(check, &err));
         }
         let c_path = cstring_path(path)?;
+        // Qwen4-35B ships its tower as an mmproj beside (or named by) the
+        // model; the text GGUF has no vision tensors.
+        if identified.shape.variant == Variant::Qwen4_35B && tuning.vision_path.is_none() {
+            tuning.vision_path = qwen4_vision::discover(Path::new(path))
+                .map(|p| p.to_string_lossy().into_owned());
+        }
         // A host-named vision sidecar gets the open's own checks first; a bad
         // file used to end the process inside the native binder.
         if let Some(vision) = tuning.vision_path.as_deref() {
-            sibling::probe_vision_sidecar(identified.shape, backend, distributed, vision)?;
+            probe_vision_for(identified.shape, backend, distributed, vision)?;
         }
         if identified.shape.family == ModelFamily::Hy4 && tuning.vision_path.is_none() {
             let root = hy4::release_root(Path::new(path)).map_err(|e| Error {
@@ -2322,12 +2344,16 @@ impl Model {
                 user: std::ptr::from_mut(reader).cast(),
                 rows: Some(hy4::read_rows),
             });
+        // The Qwen4 tower is the model's own; it takes the dedicated slot so
+        // the generic encoder dispatch never sees it.
+        let qwen4_vision = identified.shape.variant == Variant::Qwen4_35B;
+        let vision_ptr = vision_path
+            .as_ref()
+            .map(|path| path.as_ptr())
+            .unwrap_or(ptr::null());
         let opt = ds4_bridge_model_open_options {
             model_path: c_path.as_ptr(),
-            vision_path: vision_path
-                .as_ref()
-                .map(|path| path.as_ptr())
-                .unwrap_or(ptr::null()),
+            vision_path: if qwen4_vision { ptr::null() } else { vision_ptr },
             backend: backend.to_c(),
             n_threads,
             defer_boot_prewarm: i32::from(defer_boot_prewarm),
@@ -2366,6 +2392,7 @@ impl Model {
             mtp_tensors: mtp_dir.as_mut().map_or(ptr::null(), |d| d.as_c()),
             dspark_tensors: dspark_dir.as_mut().map_or(ptr::null(), |d| d.as_c()),
             hy4: hy4_feed.as_ref().map_or(ptr::null(), std::ptr::from_ref),
+            qwen_vision_path: if qwen4_vision { vision_ptr } else { ptr::null() },
         };
         let mut ffi_distributed = distributed.map(pack_distributed).transpose()?;
         // Every native draw (serial, banks, verify rows) is the Rust sampler.
