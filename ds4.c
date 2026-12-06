@@ -1551,6 +1551,11 @@ static ds4_v41_cfg g_ds4_v41;
 #define DS4_N_LAYER                   (g_ds4_shape.n_layer)
 #define DS4_N_EMBD                    (g_ds4_shape.n_embd)
 #define DS4_N_VOCAB                   (g_ds4_shape.n_vocab)
+
+/* Qwen4 speculative verify: one committed position plus up to three drafts in
+ * a single forward, which projects one logits row per position. */
+#define DS4_QWEN4_MTP_VERIFY_ROWS     4u
+
 #define DS4_N_HEAD                    (g_ds4_shape.n_head)
 #define DS4_N_HEAD_KV                 (g_ds4_shape.n_head_kv)
 #define DS4_N_NOISE_HEAD              (g_ds4_shape.n_noise_head)
@@ -29239,6 +29244,9 @@ static bool qwen4exp_graph_ensure_mrope(
 
 /* checkpoint_rows > 0 records the state frontier after that many rows in
  * the GDN/PLE checkpoint buffers (two-row MTP verify). */
+static bool qwen4exp_graph_verify_ready_up_to(
+        const ds4_qwen_gpu_graph *graph, uint32_t pos, uint32_t rows);
+
 static bool qwen4exp_graph_forward_chunk_impl(
         ds4_qwen_gpu_graph *graph,
         const ds4_model *model,
@@ -29257,7 +29265,7 @@ static bool qwen4exp_graph_forward_chunk_impl(
     if (!graph || !model || !weights || !ple_store || !ple_cuda || !tokens ||
         rows == 0u || rows > graph->capacity || pos0 != graph->length ||
         pos0 > graph->context_cap || rows > graph->context_cap - pos0 ||
-        logits_rows > rows || logits_rows > 2u ||
+        logits_rows > rows || logits_rows > DS4_QWEN4_MTP_VERIFY_ROWS ||
         ((logits_rows != 0u) != (logits != NULL)) ||
         checkpoint_rows >= rows)
         return false;
@@ -29451,6 +29459,7 @@ static bool qwen4exp_graph_forward_chunk(
  * block pooled over the rejected row is pooled again once that block is
  * genuinely complete.  DS4_QWEN_MTP_SEQUENTIAL_VERIFY=1 restores the
  * one-row-per-token verifier. */
+
 static bool qwen4exp_mtp_pair_verify_enabled(void) {
     static int enabled = -1;
     if (enabled < 0) {
@@ -29460,11 +29469,20 @@ static bool qwen4exp_mtp_pair_verify_enabled(void) {
     return enabled != 0;
 }
 
+/* A verify pass needs rows room in the graph and in the context window; the
+ * image and mrope graphs keep the one-row verifier because their positional
+ * state is not a plain token offset. */
+static bool qwen4exp_graph_verify_ready_up_to(
+        const ds4_qwen_gpu_graph *graph, uint32_t pos, uint32_t rows) {
+    return graph && rows >= 2u && graph->capacity >= rows &&
+           !graph->image_features && !graph->mrope_active &&
+           pos == graph->length && pos <= graph->context_cap &&
+           graph->context_cap - pos >= rows;
+}
+
 static bool qwen4exp_graph_verify_ready(
         const ds4_qwen_gpu_graph *graph, uint32_t pos) {
-    return graph && graph->capacity >= 2u && !graph->image_features &&
-           !graph->mrope_active && pos == graph->length &&
-           pos <= graph->context_cap && graph->context_cap - pos >= 2u;
+    return qwen4exp_graph_verify_ready_up_to(graph, pos, 2u);
 }
 
 static bool qwen4exp_graph_verify_ensure(ds4_qwen_gpu_graph *graph) {
@@ -29477,6 +29495,27 @@ static bool qwen4exp_graph_verify_ensure(ds4_qwen_gpu_graph *graph) {
     return qwen4exp_ple_ws_checkpoint_ensure(&graph->ple);
 }
 
+static bool qwen4exp_graph_verify_chain(
+        ds4_qwen_gpu_graph *graph,
+        const ds4_model *model,
+        const ds4_weights *weights,
+        ds4_ple_store *ple_store,
+        const ds4_qwen_ple_cuda_handle *ple_cuda,
+        int token,
+        const int *drafts,
+        uint32_t rows,
+        uint32_t pos,
+        float *logits) {
+    if (rows < 2u || rows > DS4_QWEN4_MTP_VERIFY_ROWS) { return false; }
+    int tokens[DS4_QWEN4_MTP_VERIFY_ROWS];
+    tokens[0] = token;
+    for (uint32_t i = 1u; i < rows; i++) { tokens[i] = drafts[i - 1u]; }
+    return qwen4exp_graph_verify_ready_up_to(graph, pos, rows) &&
+           qwen4exp_graph_forward_chunk_impl(
+               graph, model, weights, ple_store, ple_cuda, tokens, rows, pos,
+               rows, true, logits, 1u, NULL, 0u);
+}
+
 static bool qwen4exp_graph_verify_pair(
         ds4_qwen_gpu_graph *graph,
         const ds4_model *model,
@@ -29487,20 +29526,28 @@ static bool qwen4exp_graph_verify_pair(
         int draft,
         uint32_t pos,
         float *logits) {
-    const int tokens[2] = {token, draft};
-    return qwen4exp_graph_verify_ready(graph, pos) &&
-           qwen4exp_graph_forward_chunk_impl(
-               graph, model, weights, ple_store, ple_cuda, tokens, 2u, pos,
-               2u, true, logits, 1u, NULL, 0u);
+    return qwen4exp_graph_verify_chain(
+        graph, model, weights, ple_store, ple_cuda, token, &draft, 2u, pos,
+        logits);
 }
+
+static bool qwen4exp_graph_verify_rollback_rows(
+        ds4_qwen_gpu_graph *graph, ds4_ple_store *ple_store, uint32_t pos,
+        uint32_t rows);
 
 static bool qwen4exp_graph_verify_rollback(
         ds4_qwen_gpu_graph *graph, ds4_ple_store *ple_store, uint32_t pos) {
+    return qwen4exp_graph_verify_rollback_rows(graph, ple_store, pos, 2u);
+}
+
+static bool qwen4exp_graph_verify_rollback_rows(
+        ds4_qwen_gpu_graph *graph, ds4_ple_store *ple_store, uint32_t pos,
+        uint32_t rows) {
     if (!graph || !graph->verify_frontier_valid ||
-        graph->length != pos + 2u) return false;
+        graph->length != pos + rows) return false;
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         if (ds4_qwen4exp_layer_is_full_attention(il)) {
-            if (graph->qsa_state[il].length != pos + 2u) return false;
+            if (graph->qsa_state[il].length != pos + rows) return false;
             continue;
         }
         const ds4_qwen_gdn_state *gdn = &graph->gdn_state[il];
@@ -48014,7 +48061,8 @@ static ds4_qwen_batch_runtime *qwen_batch_runtime_create_cap(
         max_seq, sizeof(*rt->bank_logits_valid));
     if (ds4_engine_has_mtp(e)) {
         rt->mtp_logits = xcalloc(
-            2u * (size_t)DS4_N_VOCAB, sizeof(*rt->mtp_logits));
+            (size_t)DS4_QWEN4_MTP_VERIFY_ROWS * (size_t)DS4_N_VOCAB,
+            sizeof(*rt->mtp_logits));
     }
     if (!rt->graph || !rt->bank_logits || !rt->row_logits ||
         !rt->bank_logits_valid) {
@@ -56143,8 +56191,15 @@ int ds4_engine_mtp_draft_tokens(ds4_engine *e) {
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DOTS3_NOTE) {
         return e->mtp_draft_tokens < 3 ? e->mtp_draft_tokens : 3;
     }
-    return ds4_model_is_qwen4_family()
-        ? 2 : e->mtp_draft_tokens;
+    /* Qwen4 verifies the committed token plus the whole chain in one pass,
+     * so the requested width is the width served, bounded by the verify
+     * tensor. Wider than the chain is useless: one extra proposal costs a
+     * full draft forward. */
+    if (ds4_model_is_qwen4_family()) {
+        const int cap = (int)DS4_QWEN4_MTP_VERIFY_ROWS - 1;
+        return e->mtp_draft_tokens < cap ? e->mtp_draft_tokens : cap;
+    }
+    return e->mtp_draft_tokens;
 }
 
 const ds4_tokens *ds4_session_tokens(ds4_session *s) {
@@ -73689,7 +73744,11 @@ static bool qwen35_graph_open(ds4_qwen35_gpu_graph *g, ds4_engine *e,
                                            (DS4_N_HEAD_DIM + 2u) * f32);
     g->ffn_g  = ds4_gpu_tensor_alloc((uint64_t)T * F * f32);
     g->ffn_u  = ds4_gpu_tensor_alloc((uint64_t)T * F * f32);
-    g->logits = ds4_gpu_tensor_alloc((uint64_t)DS4_N_VOCAB * f32);
+    /* The speculative verify projected one logits row for a two-row pass; a
+     * 1+N pass projects one row per verified position, so the tensor is sized
+     * for the widest chain this family accepts. */
+    g->logits = ds4_gpu_tensor_alloc(
+        (uint64_t)DS4_QWEN4_MTP_VERIFY_ROWS * DS4_N_VOCAB * f32);
     g->tokens = ds4_gpu_tensor_alloc((uint64_t)T * sizeof(uint32_t));
     g->h_row  = ds4_gpu_tensor_alloc((uint64_t)E * f32);
     g->pos3   = ds4_gpu_tensor_alloc((uint64_t)ctx_cap * 4 * sizeof(uint32_t));
