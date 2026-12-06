@@ -238,6 +238,47 @@ static int32_t qwen4_cache_evict(ds4_qwen4_cache *c) {
  * uploads the slot ids for the slot GEMMs. n_rows is 1 for an ordinary decode
  * token and 2 for the MTP verify, which routes the draft row beside the
  * committed one instead of falling back to the resident map. */
+/* Async fill by default; DS4_QWEN4_MOE_ASYNC=0 keeps the blocking copy for an
+ * A/B against the previous behaviour. */
+static bool qwen4_cache_async_ok(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("DS4_QWEN4_MOE_ASYNC");
+        cached = (v && v[0] == '0') ? 0 : 1;
+    }
+    return cached != 0;
+}
+
+/* Submit one expert's three routed slices into its slot. Non-blocking on the
+ * compute stream: the slot GEMMs are queued after this route on the same
+ * stream and see the data in order (llama-moe-cache.cpp:951 fills the same
+ * way and syncs only to read the routing ids, which this route also does). */
+static bool qwen4_cache_fill(ds4_qwen4_cache *c, uint32_t il, uint32_t e,
+                             uint32_t s) {
+#ifdef DS4_NO_GPU
+    (void)c; (void)il; (void)e; (void)s;
+    return false;
+#else
+    const uint8_t *map = (const uint8_t *)c->model->map;
+    const uint64_t dst = (uint64_t)s * c->stride;
+    const uint64_t src = (uint64_t)e * c->stride;
+    if (qwen4_cache_async_ok()) {
+        return ds4_gpu_tensor_write_async(c->gate, dst,
+                                          map + c->gate_off[il] + src, c->stride) &&
+               ds4_gpu_tensor_write_async(c->up, dst,
+                                          map + c->up_off[il] + src, c->stride) &&
+               ds4_gpu_tensor_write_async(c->down, dst,
+                                          map + c->down_off[il] + src, c->stride);
+    }
+    return ds4_gpu_tensor_write(c->gate, dst,
+                                map + c->gate_off[il] + src, c->stride) &&
+           ds4_gpu_tensor_write(c->up, dst,
+                                map + c->up_off[il] + src, c->stride) &&
+           ds4_gpu_tensor_write(c->down, dst,
+                                map + c->down_off[il] + src, c->stride);
+#endif
+}
+
 static bool qwen4_cache_route(ds4_qwen4_cache *c,
                               uint32_t il,
                               const ds4_gpu_tensor *selected,
@@ -273,7 +314,6 @@ static bool qwen4_cache_route(ds4_qwen4_cache *c,
         probe_read_ns += (uint64_t)(probe_t1.tv_sec - probe_t0.tv_sec) * 1000000000u +
                          (uint64_t)(probe_t1.tv_nsec - probe_t0.tv_nsec);
     }
-    const uint8_t *map = (const uint8_t *)c->model->map;
     for (uint32_t row = 0; row < n_rows; row++) {
       for (uint32_t i = 0; i < c->n_used; i++) {
         const int32_t e = ids[row * c->n_used + i];
@@ -285,14 +325,7 @@ static bool qwen4_cache_route(ds4_qwen4_cache *c,
             } else {
                 s = qwen4_cache_evict(c);
             }
-            const uint64_t dst = (uint64_t)(uint32_t)s * c->stride;
-            const uint64_t src = (uint64_t)e * c->stride;
-            if (!ds4_gpu_tensor_write(c->gate, dst,
-                                      map + c->gate_off[il] + src, c->stride) ||
-                !ds4_gpu_tensor_write(c->up, dst,
-                                      map + c->up_off[il] + src, c->stride) ||
-                !ds4_gpu_tensor_write(c->down, dst,
-                                      map + c->down_off[il] + src, c->stride)) {
+            if (!qwen4_cache_fill(c, il, (uint32_t)e, (uint32_t)s)) {
                 return false;
             }
             c->slot_of[(size_t)il * c->n_expert + (uint32_t)e] = s;
@@ -306,7 +339,9 @@ static bool qwen4_cache_route(ds4_qwen4_cache *c,
         slots[row * c->n_used + i] = s;
       }
     }
-    const bool ok = ds4_gpu_tensor_write(c->slot_ids, 0, slots, id_bytes) != 0;
+    const bool ok = qwen4_cache_async_ok()
+        ? (ds4_gpu_tensor_write_async(c->slot_ids, 0, slots, id_bytes) != 0)
+        : (ds4_gpu_tensor_write(c->slot_ids, 0, slots, id_bytes) != 0);
     if (probe) {
         struct timespec t2;
         clock_gettime(CLOCK_MONOTONIC, &t2);
