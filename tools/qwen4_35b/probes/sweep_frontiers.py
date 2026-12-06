@@ -2,14 +2,18 @@
 """Frontier sweep: incremental prefill and greedy decode from 2K to 64K.
 
 One session, one growing prompt: each frontier appends FILLER tokens to the
-same conversation, so the engine's exact prefix reuse prefills only the new
-spans and `ttft` measures that incremental pass. 128 greedy tokens follow.
+same conversation, so prefix reuse prefills only the rows the previous turn
+did not keep and `ttft` measures that incremental pass. 128 greedy tokens
+follow. The instruction leads the prompt so every request extends the last
+one byte for byte.
 
     sweep_frontiers.py --port 8121 --from 2048 --to 65536 --step 2048 \
         --tokens 128 --out /tmp/sweep.csv
 
-Prints one CSV row per frontier: target_tokens, new_tokens, ttft_ms,
-prefill_tok_s, decode_tok_s.
+Prints one CSV row per frontier: target_tokens, prompt_tokens, new_tokens,
+cached, ttft_ms, prefill_tok_s, decode_tok_s. Prefill counts only the rows the engine did not
+restore (prompt minus cached) over TTFT; the full-prompt rate is not a
+prefill rate once reuse works.
 """
 
 import argparse
@@ -17,6 +21,8 @@ import json
 import time
 import urllib.request
 
+HEAD = "Reply with one short sentence.\n\n"
+HEAD_TOKENS = 29  # measured through the chat template on this tokenizer
 WORDS = (
     "the ocean is deep and wide and the wind moves over it in long slow "
     "lines while the light changes and the water keeps its own time "
@@ -40,22 +46,22 @@ def main() -> int:
     parser.add_argument("--out", default="/tmp/sweep.csv")
     args = parser.parse_args()
 
-    # Roughly 0.75 tokens per word for English filler; overwritten by the
-    # server's own prompt count on the first response.
-    words_per_token = 1.34
+    # The filler is one token per word (1.0025 measured); the prompt column
+    # records what the server actually tokenized, and the plot uses it.
+    words_per_token = 1.0
     url = f"http://127.0.0.1:{args.port}/v1/chat/completions"
     text = ""
     previous = 0
     rows = []
     with open(args.out, "w") as out:
-        out.write("target,new_tokens,ttft_ms,prefill_tok_s,decode_tok_s\n")
+        out.write("target,prompt,new_tokens,cached,ttft_ms,"
+                  "prefill_tok_s,decode_tok_s\n")
         for target in range(args.start, args.to + 1, args.step):
-            want_words = int(target * words_per_token)
-            text = filler(want_words)
+            want_words = max(int(target * words_per_token) - HEAD_TOKENS, 1)
+            text = HEAD + filler(want_words)
             body = json.dumps({
                 "model": "qwen4-35b-a3b",
-                "messages": [{"role": "user", "content": text +
-                              "\n\nReply with one short sentence."}],
+                "messages": [{"role": "user", "content": text}],
                 "max_tokens": args.tokens,
                 "temperature": 0,
             }).encode()
@@ -66,16 +72,22 @@ def main() -> int:
                 reply = json.load(response)
             wall = time.perf_counter() - started
             timings = reply.get("timings") or {}
-            prompt = (reply.get("usage") or {}).get("prompt_tokens") or 0
+            usage = reply.get("usage") or {}
+            detail = usage.get("prompt_tokens_details") or {}
+            prompt = usage.get("prompt_tokens") or 0
+            cached = detail.get("cached_tokens")
+            if cached is None:
+                cached = timings.get("prefill_cached_tokens") or 0
             new = max(prompt - previous, 0)
             ttft_ms = timings.get("ttft_ms") or wall * 1000.0
-            # A longer prompt with the same prefix did not reuse the retired
-            # bank on this lane, so ttft covers the whole prompt. Report the
-            # pass rate over the full prompt, and the delta beside it.
-            prefill = prompt / (ttft_ms / 1000.0) if ttft_ms and prompt else 0.0
+            # Only the rows outside the restored prefix cross the kernels, so
+            # that count over TTFT is the incremental prefill rate.
+            fresh = max(prompt - cached, 0)
+            prefill = fresh / (ttft_ms / 1000.0) if ttft_ms and fresh else 0.0
             decode = timings.get("decode_tok_s") or 0.0
             previous = prompt
-            row = (f"{target},{new},{ttft_ms:.0f},{prefill:.1f},{decode:.2f}")
+            row = (f"{target},{prompt},{new},{cached},{ttft_ms:.0f},"
+                   f"{prefill:.1f},{decode:.2f}")
             print(row, flush=True)
             out.write(row + "\n")
             out.flush()
