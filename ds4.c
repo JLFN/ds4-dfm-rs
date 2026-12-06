@@ -3898,7 +3898,13 @@ static void *model_copy_anon_huge(int fd, size_t size, const char *path) {
          * the size of total RAM, so the copy must not compete with itself */
         (void)posix_fadvise(fd, (off_t)(off - (size_t)got), (off_t)got, POSIX_FADV_DONTNEED);
     }
-    (void)mprotect(dst, alen, PROT_READ);
+    /* DS4_MODEL_ANON_RW keeps the copy writable: a discrete GeForce card has no
+     * cudaHostRegisterReadOnly, so a read-only range cannot be registered and the
+     * cold device-copy fallback then runs the card out of memory. */
+    const char *anon_rw = getenv("DS4_MODEL_ANON_RW");
+    if (!(anon_rw && *anon_rw && strcmp(anon_rw, "0") != 0)) {
+        (void)mprotect(dst, alen, PROT_READ);
+    }
     fprintf(stderr, "ds4: model %s: %.2f GiB copied into anon huge-page memory\n",
             path, (double)size / 1073741824.0);
     return dst;
@@ -4017,7 +4023,10 @@ static void model_open(ds4_model *m, const char *path, bool metal_mapping,
      * overshoot RAM (base+MTP+drafter = 95 GiB on a 121 GiB GB10 -> avail 0,
      * bank budget starved, THP split back down under pressure). */
     const char *anon_huge = getenv("DS4_MODEL_ANON_HUGE");
-    if (metal_mapping && anon_huge && *anon_huge &&
+    /* DS4_MODEL_ANON_RW=1 also takes the copy on CUDA (see model_copy_anon_huge). */
+    const char *anon_rw_open = getenv("DS4_MODEL_ANON_RW");
+    const bool anon_rw_on = anon_rw_open && *anon_rw_open && strcmp(anon_rw_open, "0") != 0;
+    if ((metal_mapping || anon_rw_on) && anon_huge && *anon_huge &&
         (atof(anon_huge) <= 1.0 ||
          (double)st.st_size >= atof(anon_huge) * 1073741824.0) &&
         model_anon_huge_fits((size_t)st.st_size, path)) {
