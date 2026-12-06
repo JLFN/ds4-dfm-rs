@@ -182,6 +182,22 @@ fill-time expansion costs more than the GEMM saves.
 - The 3.8 sidecar's scale contract must keep its reference bits; the 35B row
   width is the only exception. Widening it for all artifacts failed the format
   gate and was corrected.
+- Pinned route readback through `ds4_gpu_tensor_read_zerocopy` plus one
+  `ds4_gpu_stream_synchronize` per layer, replacing the pageable
+  `ds4_gpu_tensor_read` in `qwen4_cache_route` (`ds4_qwen4_cache.inc`): 36.9 to
+  37.3 tok/s against 66.4 on the same binary with `DS4_QWEN4_ROUTE_PINNED=0`
+  (RTX 4070 SUPER, 128K, q8_0, pool 3072 MiB, draft 2). Rejected and reverted.
+  The cache probe's 16-25 ms per token labelled "read" is queue time for work
+  already in flight, not host overhead; the pageable copy returns that time to
+  the pipeline while a stream wait spends it twice.
+
+  The same n=1 run explains why the copies are not the lever either:
+  `DS4_QWEN4_CACHE_PROBE=1` reports fill 0.13-0.56 ms/token against a 15.0 ms
+  step. The 265 host-to-device copies of one 576 KiB expert slice per step (88
+  fills at a 13.8 percent miss rate) move 156 MB in 6.86 ms, which is 22.8 GB/s
+  of a roughly 25 GB/s PCIe lane: the transfer is already at line rate, so
+  changing how it is issued cannot pay. `MTP=off` on the same lane drops decode
+  to 46.4 from 66.4 tok/s, so the drafter is worth 1.43x and stays on.
 
 ## Commands
 
