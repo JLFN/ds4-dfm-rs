@@ -116,6 +116,27 @@ The HTTP row is the coarse request shape; the bench row is one uninterrupted
 decode, which is why steady-state is higher. Neither is a throughput ceiling:
 the expert pool still misses 3.6 percent of the time at 3,072 MiB.
 
+## Expert GEMM operand ceiling
+
+The expert projections are the largest kernel family in a prefilled prompt
+(54.7 percent of GPU kernel time in the nsys summary above), so the operand
+type's ceiling decides whether an FP8 expert path is worth building.
+`tools/qwen4_35b/gemm_ceiling` measures cuBLASLt E4M3 and BF16 at the family's
+shapes with F32 accumulate; RTX 4070 SUPER, 100 iterations:
+
+| M | N | K | FP8 | BF16 | FP8 advantage |
+|---:|---:|---:|---:|---:|---:|
+| 4,096 | 512 | 2,048 | 162.7 TF/s | 82.3 TF/s | 1.98x |
+| 4,096 | 2,048 | 512 | 152.2 | 97.9 | 1.55x |
+| 16,384 | 512 | 2,048 | 187.2 | 107.8 | 1.74x |
+
+Both reach 53-75 percent of their own roofline on the 287.3 FP8 / 143.6 BF16
+TFLOP/s figures, so the kernels are healthy and FP8 is the faster operand
+type by 1.5-2x. It is not yet the lever here: the pool hits 17.3 percent at
+3,072 MiB and one 8K request uploads 893 MiB, so the GEMM is not the bound.
+An E4M3 GEMM also needs E4M3 operands, and this artifact stores Q4_K; a
+fill-time expansion costs more than the GEMM saves.
+
 ## Rejected
 
 - A 64-row tensor-core expert down tile: 30.0-42.7 TFLOP/s model-free at
