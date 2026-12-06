@@ -79,43 +79,48 @@ The default is the qualified 12 GiB lane:
 |---|---|---|
 | `CTX` | 131072 | the card's measured ceiling with this release; the checkpoint's own window is 1,048,576 |
 | `KV` | q8_0 | 34 bytes per 32 values; BF16 rows would double the 128K cache and leave no room for the pool |
-| `PREFILL` | 1024 | 1024-row chunks; 2048 needs 4.37 GB of session bank against 3.95 GB available |
-| `MOE_CACHE_MIB` | 3584 | the largest pool the 128K session graph admits; the launcher searches and pins it per card |
+| `PREFILL` | 1024 | 1024-row chunks; 2048 needs about 0.8 GB more per bank than the card has left beside the checkpoint pool |
+| `MOE_CACHE_MIB` | 2,560 with MTP on, 3,584 with it off | the launcher searches the largest pool the shape admits and pins it per card; the bank lane also reserves the 2 GiB checkpoint pool |
 | `PLE_CACHE_MIB` | 512 | host-pinned cache of PLE rows; 7.5 prefill chunks of lookahead |
 | `PORT` | 8120 | |
 
-Measured on the reference card through this launcher, 2,989-token prompt,
-`max_tokens 96`, greedy, each run carrying a fresh prefix so no run can reuse
-another's cache:
+Measured on the reference card through this launcher at ctx 131072, chunk
+1024, 2,973-token prompt, greedy, first request on a fresh server, at the
+3,072 MiB pool the lane used before the checkpoint pool existed:
 
-| Run | TTFT | Prefill | Decode |
+| MTP | TTFT | Prefill | Decode |
 |---|---|---|---|
-| 1 | 3,298 ms | 915.8 tok/s | 45.2 tok/s |
-| 2 | 3,251 ms | 928.8 tok/s | 45.2 tok/s |
-| 3 | 3,242 ms | 931.7 tok/s | 45.7 tok/s |
+| off | 2,481 ms | 1,221 tok/s | 40.0 tok/s |
+| on | 2,483 ms | 1,199 tok/s | 52.0 tok/s |
 
-The first request against a fresh server is slower because the expert pool
-starts empty and fills from the backbone mmap: 933.9 tok/s prefill over
-3,259 ms for the same prompt with the pool cold, against the steady rows
-above, where the pool is warm. Peak device use is 8,261 MiB at this shape,
-with the 3583 MiB pool holding 2,123 expert slots across the 41 blocks (one
-global LRU, not a partition per layer). The pool is what bounds decode: a
-miss streams that expert from the backbone mmap, and on the reference card
-the pooled 3,583 MiB lane runs about 46 tok/s against 37.6 tok/s with 30
-slots per layer.
+The launcher now lands at 2,560 MiB with MTP on, because partial reuse
+reserves a 2 GiB checkpoint pool of 32 slots. A follow-up turn that resends
+the reply then resumes at the newest checkpoint under the shared prefix:
+0.32 s against 9.90 s cold on a 12,029-token conversation, `cached 12,029`,
+with a fact from the start of the prompt still answered. A byte-identical
+resend resumes at the last checkpoint under the prompt, 8,192 rows in that
+probe: 3.17 s. With MTP off the plan runs the serial lane, which resumes in
+place, keeps its 3,584 MiB pool, and omits the flag.
+
+The first request against a fresh server is the slower one because the expert
+pool starts empty and fills from the backbone mmap. The pool is one global LRU
+across the 41 blocks, not a partition per layer, and it is what bounds decode:
+a miss streams that expert from the backbone mmap.
+
+At ctx 8192 with a 4,096-row chunk the same build reaches 1,641 / 1,637 /
+1,636 tok/s with MTP off and 1,603 / 1,607 with it on. The v0.1.6 gain comes
+from the Q8_0 pair MMQ admission, the default QSA MMA score tile, and the
+routed down copy/sanitize elision.
 
 ## What is qualified and what is not
 
 Serving text is qualified: chat completions, streaming deltas, prefix reuse
-within a session, and the shapes in the table above.
+within a session (the serial lane resumes in place; the bank lane resumes at a
+native checkpoint when the launcher passes `--prefix-reuse partial`), and the
+shapes in the table above.
 
 Not qualified on this artifact, and therefore not offered by this launcher:
 
-- **MTP.** The checkpoint carries a `nextn` block, but the verify lane needs
-  `DS4_QWEN_BATCH=1` and a multi-row expert path this artifact does not have
-  yet; on this card it measured slower than plain decode (24.7 to 33.6 tok/s
-  against 39.4 to 47.7) and its per-run output hashes differed. Expect it in a
-  later build, not this one.
 - **Tools and reasoning-effort controls.** The server frames what it samples;
   the tool loop and the effort fields are not qualified for this family.
 - **Vision, video and audio.** The artifact is text-only.
@@ -137,6 +142,19 @@ that can be re-read per token: each block reads the rows its tokens route to,
   PLE read becomes the bottleneck before the GPU does.
 - `PLE_CACHE_MIB` trades RAM for hit rate. 512 MiB is the measured default;
   1024 or 2048 MiB help long prompts on a host with spare RAM.
+
+
+## MTP
+
+The embedded nextn drafter is on by default (`MTP=off` disables it). The bank
+lane drafts one token and the two-row verify routes both rows through the
+expert pool, so a verify costs one pass instead of a resident-map re-read.
+`MTP_DRAFT` sets the draft count. `MOE_CACHE_MIB` is capped lower while MTP is
+on because the admission quote reserves the drafter's state and, on the bank
+lane, the 2 GiB checkpoint pool that partial reuse needs.
+
+Measured on the 2,989-token prompt: 44.0 tok/s decode without MTP and 52.5, 54.0, 56.0 with it, at a 3,072 MiB pool. `MTP=off` restores the plain
+decode path.
 
 ## Troubleshooting
 

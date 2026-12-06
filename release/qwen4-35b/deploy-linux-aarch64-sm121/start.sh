@@ -30,7 +30,19 @@ set -u
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # The lane sits beside the variant directory at the repository root. A folder
 # that holds the variant itself is also accepted, so a flat download works.
-ROOT="${ROOT:-$(cd "$SELF/.." && pwd)}"
+# The variant directory sits at the repository root; the lane may be nested
+# (release/... in the engine tree, deploy/... in the model repository), so walk
+# up to the directory that holds MQ-Q4K-SSD-PLE-BF16/ instead of assuming a
+# depth.
+find_root() {
+    local d="$SELF"
+    while [ "$d" != "/" ]; do
+        [ -d "$d/MQ-Q4K-SSD-PLE-BF16" ] && { printf '%s\n' "$d"; return; }
+        d="$(dirname "$d")"
+    done
+    printf '%s\n' "$SELF/.."
+}
+ROOT="${ROOT:-$(find_root)}"
 ART="${ART:-$ROOT/MQ-Q4K-SSD-PLE-BF16}"
 BIN="${BIN:-$SELF/bin/ds4-server}"
 MODEL="${MODEL:-$ART/Qwen4-35B-A3B-MQ-Q4K-SSD-PLE-BF16.gguf}"
@@ -42,6 +54,11 @@ CTX="${CTX:-131072}"
 PREFILL="${PREFILL:-2048}"
 PLE_CACHE_MIB="${PLE_CACHE_MIB:-2048}"
 KV="${KV:-q8_0}"
+# MTP is the embedded nextn drafter: the bank lane drafts one token and the
+# two-row verify now routes both rows through the expert pool. MTP costs a
+# larger admission quote, so the pool ceiling drops when it is on.
+MTP="${MTP:-on}"
+MTP_DRAFT="${MTP_DRAFT:-2}"
 # The model thinks before it answers; a small budget lands inside the
 # reasoning block and returns empty content.
 TOK="${TOK:-256}"
@@ -62,17 +79,24 @@ KNOBS=(
     DS4_QWEN_PREFILL_CHUNK="$PREFILL"
 )
 
+# Partial reuse is bank-lane only; the serial path resumes in place.
+REUSE=""
+[ "$MTP" = "on" ] && REUSE="--prefix-reuse partial"
+
 # The default sidecar sits at <artifact>/ple and the format-1 manifest
 # publishes paths relative to <artifact>; the engine probes that itself.
 # A sibling FP8 directory is self-contained, so point the engine at it.
 if [ "$PLE_DIR" != "$ART/ple" ]; then
     KNOBS+=(DS4_QWEN_PLE_DIR="$PLE_DIR")
 fi
+if [ "$MTP" = "on" ]; then
+    KNOBS+=(DS4_QWEN_BATCH=1)
+fi
 
 # The whole expert set is 10,240 slots x 1.6875 MiB = 17,280 MiB, and that is
 # the ladder's first rung: asking for more only makes the engine round back
 # down to the same 10,240 slots. Blocks 0-39 are all of it; block 40 holds the
-# nextn experts, which the pool leaves out because MTP is off in this lane.
+# nextn experts the pool leaves out, so a draft step reads them from the mmap.
 pool_cap() {
     echo 17280
 }
@@ -97,8 +121,9 @@ running_pid() {
 # The smallest admission check: the server quotes this shape without serving.
 admits() {
     env "${KNOBS[@]}" DS4_QWEN4_MOE_CACHE_MIB="$1" \
-        "$BIN" -m "$MODEL" --cuda -c "$CTX" --max-seqs 1 --check-config \
-        >/dev/null 2>&1
+        "$BIN" -m "$MODEL" --cuda -c "$CTX" --max-seqs 1 \
+        --mtp-mode "$MTP" --mtp-draft "$MTP_DRAFT" $REUSE \
+        --check-config >/dev/null 2>&1
 }
 
 pool() {
@@ -145,8 +170,16 @@ check() {
 
 server_args() {
     local pool_mib="$1"
+    # Auto resolves to exact reuse, which needs the next turn to repeat the
+    # sampled reply bytes; a 12K agent turn then re-prefilled in 10.0 s.
+    # Partial resumes at the newest native checkpoint under the shared prefix
+    # (0.29 s, same answer). It needs the bank lane, so the serial MTP=off
+    # path keeps its in-place resume and omits the flag.
+    local reuse=""
+    [ "$MTP" = "on" ] && reuse="--prefix-reuse partial"
     echo -m "$MODEL" --cuda --host "$HOST" --port "$PORT" --model-id "$MODEL_ID" \
-         -c "$CTX" --max-seqs 1 -t "$THREADS" --mem-floor-gb 0
+         -c "$CTX" --max-seqs 1 -t "$THREADS" --mem-floor-gb 0 \
+         $reuse --mtp-mode "$MTP" --mtp-draft "$MTP_DRAFT"
 }
 
 start() {

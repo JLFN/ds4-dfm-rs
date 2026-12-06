@@ -82,6 +82,15 @@ run can reuse another's cache:
 The first 32K row is the cold one: the PLE pages for 33K tokens are read from
 NVMe the first time. Prefill then holds about 1,030 tok/s at 32K.
 
+The launcher now defaults to MTP on; the rows below ran with PLE_DIR pointing
+at the FP8 sidecar, while the plain default stays on the artifact's BF16 ple/
+directory. On the same 3,383-token prompt with 64 generated tokens: 1,736 / 1,787 tok/s prefill
+and 44.3 / 45.8 tok/s decode. A follow-up turn that resends the reply resumes
+at the newest native checkpoint under the shared prefix: 0.17 s against 15.01 s
+cold on a 12,029-token conversation, `cached 12,029`, with a fact from the
+start of the prompt still answered. A byte-identical resend resumes at the
+last checkpoint under the prompt (8,192 rows in the 12K probe).
+
 The pool line in the log is the evidence that everything is resident:
 
     ds4: Qwen4 expert cache: 10240 slots (global LRU), 17280 MiB, slice 576 KiB
@@ -96,12 +105,13 @@ against 930 at 3K) because its bandwidth carries the expert reads better.
 ## What is qualified and what is not
 
 Serving text is qualified: chat completions, streaming deltas, prefix reuse
-within a session, and the rows above.
+within a session (the bank lane resumes at a native checkpoint when the
+launcher passes `--prefix-reuse partial`), and the rows above.
 
 Not qualified on this artifact, and therefore not offered by this launcher:
-MTP (the verify lane needs a multi-row expert path this artifact lacks; block
-40's experts are not in the pool for that reason), tools and reasoning-effort
-controls, vision, video, audio, and more than one concurrent request.
+tools and reasoning-effort controls, vision, video, audio, and more than one
+concurrent request. MTP runs on the bank lane; block 40's experts stay outside
+the pool, so a draft step reads them from the mmap.
 
 A greedy answer is stable across runs inside one server process; across
 freshly started servers this prompt has produced paraphrases with the same
@@ -118,6 +128,18 @@ The cache is capped at 2,048 MiB by the engine (512, 1024 and 2048 are the
 accepted values). With 121 GiB of unified memory the Spark could hold the whole
 table, which is the obvious next step for this lane; it needs a larger cache
 path in the engine, not a launcher setting.
+
+
+## MTP
+
+The embedded nextn drafter is on by default (`MTP=off` disables it). The bank
+lane drafts one token and the two-row verify routes both rows through the
+expert pool, so a verify costs one pass instead of a resident-map re-read.
+`MTP_DRAFT` sets the draft count, and `MOE_CACHE_MIB` is capped lower while
+MTP is on because the admission quote reserves the drafter's state.
+
+Measured on the 2,989-token prompt: 30.8 and 32.3 tok/s decode without MTP and 42.0 and 45.6 with it, at the 17,280 MiB resident pool. `MTP=off` restores the plain
+decode path.
 
 ## Troubleshooting
 
