@@ -25,7 +25,7 @@ another target.
         SHA256SUMS, README.md
 
 The launcher resolves the release from `../MQ-Q4K-SSD-PLE-BF16` and accepts
-`ART=/path/to/MQ-Q4K-SSD-PLE-BF16` for any other placement.
+`ART` either for that variant directory or for the repository root holding it.
 
 ## Requirements
 
@@ -63,7 +63,7 @@ fills the expert pool from the backbone.
 |---|---|---|
 | `CTX` | 131072 | measured; the checkpoint's native window, 1,048,576, also admits here (quote 45.6 GiB of 89.6 GiB available) but is not measured |
 | `KV` | q8_0 | 34 bytes per 32 values |
-| `PREFILL` | 2048 | the widest scheduler chunk this build offers; 1,162 tok/s at 3K against 1,100 at 1024 |
+| `PREFILL` | auto | 2048-row chunks below 32K context and 1024 above, then a 2048/1024/512/256 fit ladder at the bank allocation; 1,162 tok/s at 3K on the 2048 rung against 1,100 at 1024, and set a number to pin one rung |
 | `MOE_CACHE_MIB` | 17280 | all 10,240 expert slots of blocks 0-39, so decode never streams an expert |
 | `PLE_CACHE_MIB` | 2048 | the largest cache this build admits; the 40.96 GB table still pages from NVMe |
 | `THREADS` | 20 | the Spark's cores |

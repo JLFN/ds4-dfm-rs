@@ -30,8 +30,8 @@ the matching architecture.
         README.md                               this file
 
 The launcher resolves the release from `../MQ-Q4K-SSD-PLE-BF16` (the repository
-layout) and accepts `ART=/path/to/MQ-Q4K-SSD-PLE-BF16` for any other placement.
-No path needs editing for the layout above.
+layout) and accepts `ART` either for that variant directory or for the
+repository root holding it. No path needs editing for the layout above.
 
 Download the repository, keeping the layout, then run the launcher in place.
 
@@ -79,8 +79,8 @@ The default is the qualified 12 GiB lane:
 |---|---|---|
 | `CTX` | 131072 | the card's measured ceiling with this release; the checkpoint's own window is 1,048,576 |
 | `KV` | q8_0 | 34 bytes per 32 values; BF16 rows would double the 128K cache and leave no room for the pool |
-| `PREFILL` | 1024 | 1024-row chunks; 2048 needs about 0.8 GB more per bank than the card has left beside the checkpoint pool |
-| `MOE_CACHE_MIB` | 2,560 with MTP on, 3,584 with it off | the launcher searches the largest pool the shape admits and pins it per card; the bank lane also reserves the 2 GiB checkpoint pool |
+| `PREFILL` | auto | 2048-row chunks below 32K context and 1024 above, where 2048 needs about 0.8 GB more per bank than the card has left beside the checkpoint pool; set a number to pin one rung |
+| `MOE_CACHE_MIB` | 3,072 with MTP on, 3,584 with it off | the launcher searches the largest pool the shape admits and pins it per card; the bank lane also reserves the 2 GiB checkpoint pool |
 | `PLE_CACHE_MIB` | 512 | host-pinned cache of PLE rows; 7.5 prefill chunks of lookahead |
 | `PORT` | 8120 | |
 

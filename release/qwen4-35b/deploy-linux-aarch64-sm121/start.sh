@@ -34,16 +34,23 @@ SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # (release/... in the engine tree, deploy/... in the model repository), so walk
 # up to the directory that holds MQ-Q4K-SSD-PLE-BF16/ instead of assuming a
 # depth.
+VARIANT="MQ-Q4K-SSD-PLE-BF16"
 find_root() {
     local d="$SELF"
     while [ "$d" != "/" ]; do
-        [ -d "$d/MQ-Q4K-SSD-PLE-BF16" ] && { printf '%s\n' "$d"; return; }
+        [ -d "$d/$VARIANT" ] && { printf '%s\n' "$d"; return; }
         d="$(dirname "$d")"
     done
     printf '%s\n' "$SELF/.."
 }
 ROOT="${ROOT:-$(find_root)}"
-ART="${ART:-$ROOT/MQ-Q4K-SSD-PLE-BF16}"
+ART="${ART:-$ROOT/$VARIANT}"
+# ART may name the variant itself or the repository root that holds it; the
+# backbone, the PLE sidecar and the vision projector all hang off the variant,
+# so a root handed in by mistake would otherwise be read as a missing model.
+if [ -d "$ART/$VARIANT" ]; then
+    ART="$ART/$VARIANT"
+fi
 BIN="${BIN:-$SELF/bin/ds4-server}"
 MODEL="${MODEL:-$ART/Qwen4-35B-A3B-MQ-Q4K-SSD-PLE-BF16.gguf}"
 PLE_DIR="${PLE_DIR:-$ART/ple}"
@@ -187,6 +194,15 @@ check() {
     local n; n="$(find "$PLE_DIR" -maxdepth 1 -name 'ple-*-of-00004.bin' | wc -l)"
     [ "$n" -eq 4 ] || die "expected 4 PLE shards, found $n in $PLE_DIR"
     say "release:  $ART (backbone $(du -h "$MODEL" | cut -f1), PLE $(du -ch "$PLE_DIR"/ple-bf16-*.bin | tail -1 | cut -f1) on disk)"
+    # The quote reads the card's free memory, so a lane already holding the
+    # card makes every arm overflow and the search would report a pool failure
+    # that is really a running server.
+    local running; running="$(running_pid)"
+    if [ -n "$running" ]; then
+        say "shape:    ctx $CTX, $KV K/V, chunk $PREFILL, PLE cache ${PLE_CACHE_MIB} MiB"
+        say "lane:     already running as pid $running; the pool is not re-quoted while it owns the card"
+        return 0
+    fi
     say "shape:    ctx $CTX, $KV K/V, chunk $PREFILL, PLE cache ${PLE_CACHE_MIB} MiB, pool $(pool) MiB"
 }
 
