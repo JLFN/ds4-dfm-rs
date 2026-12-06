@@ -5270,12 +5270,24 @@ mod tests {
             let facts = fill_qwen(&req, qwen_host(None));
             assert_eq!(facts.ple_bytes, Some(PLE_CACHE_MB_512 * MIB));
         }
-        for mb in ["0", "1", "768"] {
+        for mb in ["0", "1", "511"] {
             let _ple = EnvGuard::set(PLE_CACHE_MB_ENV, mb);
             let facts = fill_qwen(&req, qwen_host(None));
             assert_eq!(
                 facts.ple_bytes,
                 Some(DEFAULT_PLE_CACHE_MB * MIB),
+                "env {mb}"
+            );
+        }
+        // The native reader accepts any cache from 512 MiB up
+        // (ds4.c:38861 qwen4exp_ple_cache_mb_valid), so the quote prices the
+        // same range instead of three fixed sizes.
+        for mb in ["768", "4096"] {
+            let _ple = EnvGuard::set(PLE_CACHE_MB_ENV, mb);
+            let facts = fill_qwen(&req, qwen_host(None));
+            assert_eq!(
+                facts.ple_bytes,
+                Some(mb.parse::<u64>().unwrap() * MIB),
                 "env {mb}"
             );
         }
