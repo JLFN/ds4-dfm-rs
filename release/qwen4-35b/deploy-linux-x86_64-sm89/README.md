@@ -85,32 +85,30 @@ The default is the qualified 12 GiB lane:
 | `PORT` | 8120 | |
 
 Measured on the reference card through this launcher at ctx 131072, chunk
-1024, 2,973-token prompt, greedy, first request on a fresh server, at the
-3,072 MiB pool the lane used before the checkpoint pool existed:
+1024, a 3.4K-token prompt with 64 generated tokens, greedy, first request on a
+fresh server, at the 4,608 MiB pool with `PREFIX_REUSE=off` and
+`MOE_CACHE_MIB=4608` (9,946 MiB of 12,282 in use):
 
 | MTP | TTFT | Prefill | Decode |
 |---|---|---|---|
-| off | 2,481 ms | 1,221 tok/s | 40.0 tok/s |
-| on | 2,483 ms | 1,199 tok/s | 52.0 tok/s |
+| off | 3,079 ms | 1,166 tok/s | 45.2-49.9 tok/s |
+| on | 3,049-3,076 ms | 1,105-1,161 tok/s | 70.3-72.4 tok/s |
 
-The launcher now lands at 2,560 MiB with MTP on, because partial reuse
+The launcher's default lands at 2,560 MiB with MTP on, because partial reuse
 reserves a 2 GiB checkpoint pool of 32 slots. A follow-up turn that resends
 the reply then resumes at the newest checkpoint under the shared prefix:
 0.32 s against 9.90 s cold on a 12,029-token conversation, `cached 12,029`,
 with a fact from the start of the prompt still answered. A byte-identical
 resend resumes at the last checkpoint under the prompt, 8,192 rows in that
 probe: 3.17 s. With MTP off the plan runs the serial lane, which resumes in
-place, keeps its 3,584 MiB pool, and omits the flag.
+place, keeps its 3,584 MiB pool, and omits the flag. With prefix reuse off
+the 4,608 MiB pool trades that checkpoint for decode throughput; a repeated
+turn that still fits the live bank resumes it, a longer one re-prefills.
 
 The first request against a fresh server is the slower one because the expert
 pool starts empty and fills from the backbone mmap. The pool is one global LRU
 across the 41 blocks, not a partition per layer, and it is what bounds decode:
 a miss streams that expert from the backbone mmap.
-
-At ctx 8192 with a 4,096-row chunk the same build reaches 1,641 / 1,637 /
-1,636 tok/s with MTP off and 1,603 / 1,607 with it on. The v0.1.6 gain comes
-from the Q8_0 pair MMQ admission, the default QSA MMA score tile, and the
-routed down copy/sanitize elision.
 
 ## What is qualified and what is not
 
@@ -151,10 +149,25 @@ lane drafts one token and the two-row verify routes both rows through the
 expert pool, so a verify costs one pass instead of a resident-map re-read.
 `MTP_DRAFT` sets the draft count. `MOE_CACHE_MIB` is capped lower while MTP is
 on because the admission quote reserves the drafter's state and, on the bank
-lane, the 2 GiB checkpoint pool that partial reuse needs.
-
-Measured on the 2,989-token prompt: 44.0 tok/s decode without MTP and 52.5, 54.0, 56.0 with it, at a 3,072 MiB pool. `MTP=off` restores the plain
+lane, the 2 GiB checkpoint pool that partial reuse needs. The table above
+measures both modes at the 4,608 MiB speed shape; `MTP=off` restores the plain
 decode path.
+
+## Speed mode
+
+`PREFIX_REUSE=off MOE_CACHE_MIB=4608 ./start.sh start` funds the largest pool
+the 128K quote admits and uses 9,946 of 12,282 MiB. Measured: 1,105 tok/s
+prefill and 71 tok/s decode on a 3,383-token prompt, 67 tok/s at 16.8K. The
+trade is that a repeated long turn re-prefills instead of resuming.
+
+## Vision
+
+`VISION=1 ./start.sh start` loads `mmproj-BF16.gguf` from the repository root.
+The 0.84 GiB tower and the 2 GiB partial-reuse checkpoint pool do not fit the
+128K one-bank quote together, so vision keeps the 2560 MiB pool and drops
+partial reuse. Measured with the 256-patch test image (95 prompt tokens):
+471 ms TTFT, 212 tok/s prefill, 47 tok/s decode. The text lane keeps its
+pre-vision decode (51-54 short, 58-60 long).
 
 ## Troubleshooting
 
