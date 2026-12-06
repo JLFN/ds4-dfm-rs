@@ -37,9 +37,8 @@ PLAN, then advance `last_updated_commit`.
   from the pinned shape; 2,048 needs 3.44 GiB against 3.30 free.
 - verified: 12K turn probe on HEAD restores `cached 8,192` in 3.3 s; a bare
   growing sweep prompt gets `cached 0`, so those frontiers are full prefill.
-- verified: Strata commit 209be8e6; the 5,700 tok/s tuple is a 24 GiB
-  4090-class run with IQ3_XXS experts resident, 13.5 s implies ~77K tokens,
-  15.4 GB is not a Strata VRAM figure.
+- verified: the 5,700 tok/s tuple is a 24 GiB 4090-class run with IQ3_XXS
+  experts resident, 13.5 s implies ~77K tokens, 15.4 GB is not a VRAM figure.
 - verified: Spark campaign running at chunk 2048; BF16 sweeps 1-3 complete
   (32 rows each); the MTP-off and 8K phases follow.
 - unverified: Spark Phase A build, Spark MTP-off row, Spark 256K window.

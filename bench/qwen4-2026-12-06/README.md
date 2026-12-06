@@ -59,3 +59,23 @@ Consequence for Phase B: a prefill slot path is worth building first for the
 GB10 lane, where the 17,280 MiB pool covers the whole working set; the 4070
 needs the pinned fill-only policy and should expect a prefill gain of at most
 the share of expert reads it moves to the device.
+
+## Prefill through the slot pool on the 4070
+
+prefill-cache-ab holds the first implementation: DS4_QWEN4_PREFILL_CACHE=1
+routes every prefill row through the pool, misses fill and evict LRU.
+
+| arm | prompt | prefill tok/s | TTFT s | shutdown cache line |
+|---|---|---|---|---|
+| resident map (off) | 8,013 | 1,437.3 / 1,442.5 | 5.58 / 5.56 | 20,888 hits, 4,072 misses |
+| slot lane (on) | 8,013 | 818.3 / 816.2 | 9.80 / 9.83 | 5,268,132 hits, 50,908 misses, 85,907 MiB uploaded |
+
+The on arm loses 43 percent: 2,730 slots cannot hold one chunk's 4,300-5,900
+pairs, so each of the four chunks refills about 4,000 pairs (84 GiB of host
+to device copies over two requests). The per-assignment 99 percent hit rate
+is within-chunk reuse of the same pair, which the grouped kernel does not
+need. The four answers carry the same summary; their wording differs between
+the two off runs as well, so the near-tie wording change is not an effect of
+the slot path. The arm stays opt-in and is rejected on this host until the
+pinned fill-only policy lands; the Spark full-residency arm decides whether
+the feature is kept.

@@ -18,9 +18,10 @@
  * `key_of` and one list pair over `n_slots`, with `slot_map[il][e]` only a
  * per-layer index). A per-layer partition sizes each layer for the worst
  * case and strands slots in cold layers; routing is skewed, so the shared
- * pool keeps the hot (layer, expert) pairs of the whole model. Decode only
- * (n_tokens == 1); prefill keeps the resident zero-copy path, the same
- * large-batch rule llama.cpp applies. */
+ * pool keeps the hot (layer, expert) pairs of the whole model. Decode width
+ * is the default; a prefill chunk routes through the same pool only when
+ * DS4_QWEN4_PREFILL_CACHE=1, because a pool smaller than one chunk's working
+ * set gains nothing from cross-chunk reuse (bench/qwen4-2026-12-06). */
 
 #ifndef DS4_QWEN4_CACHE_INC
 #define DS4_QWEN4_CACHE_INC
@@ -30,6 +31,9 @@ enum {
     QWEN4_CACHE_MAX_MIB = 1 << 20, /* 1 TiB: past any card, never a wrap */
     QWEN4_CACHE_MAX_IDS = 32,      /* every routed family's top-k fits */
     QWEN4_CACHE_MAX_ROWS = 2,      /* one decode row plus one MTP draft row */
+    /* The widest prefill chunk the slot lane accepts; the graph clamps to its
+     * own capacity (the auto rule never exceeds 2,048). One int32 per id. */
+    QWEN4_CACHE_MAX_PREFILL_ROWS = 16384,
 };
 
 typedef struct {
@@ -58,10 +62,12 @@ typedef struct ds4_qwen4_cache {
     uint32_t free_slots;     /* never-used slots left, over the whole pool */
     uint64_t clock;
     ds4_gpu_tensor *gate, *up, *down; /* [slots][stride] */
-    /* [max_rows][n_used] int32, uploaded per layer. A two-row MTP verify
-     * routes both rows through the same pool; decode uses row 0 only. */
+    /* [rows][n_used] int32, uploaded per layer. A prefill chunk routes every
+     * row through the same pool when DS4_QWEN4_PREFILL_CACHE=1; decode uses
+     * row 0 and the two-row MTP verify uses rows 0-1. */
     ds4_gpu_tensor *slot_ids;
     uint32_t max_rows;
+    uint32_t id_rows;        /* rows qwen4_cache_route accepts */
     ds4_qwen4_cache_stats stats;
 } ds4_qwen4_cache;
 
@@ -198,8 +204,9 @@ static ds4_qwen4_cache *qwen4_cache_create(const ds4_model *m,
     c->up = ds4_gpu_tensor_alloc(table_bytes);
     c->down = ds4_gpu_tensor_alloc(table_bytes);
     c->max_rows = 2u;
+    c->id_rows = QWEN4_CACHE_MAX_PREFILL_ROWS;
     c->slot_ids = ds4_gpu_tensor_alloc(
-        (uint64_t)c->max_rows * c->n_used * sizeof(int32_t));
+        (uint64_t)c->id_rows * c->n_used * sizeof(int32_t));
     if (!c->gate || !c->up || !c->down || !c->slot_ids) {
         fprintf(stderr,
                 "ds4: Qwen4 expert cache: device allocation of %.0f MiB "
@@ -232,12 +239,9 @@ static int32_t qwen4_cache_evict(ds4_qwen4_cache *c) {
     return (int32_t)victim;
 }
 
-/* Resolve one layer's selected experts into local slots, filling what is
- * missing from the host map and uploading the id array the kernels read. */
-/* Translates the selected experts of `n_rows` rows into pool slots and
- * uploads the slot ids for the slot GEMMs. n_rows is 1 for an ordinary decode
- * token and 2 for the MTP verify, which routes the draft row beside the
- * committed one instead of falling back to the resident map. */
+/* Translate the selected experts of `n_rows` rows into pool slots and upload
+ * the id array the slot GEMMs read. n_rows is 1 for an ordinary decode token,
+ * 2 for the MTP verify, and the prefill chunk width when that lane is on. */
 /* Async fill by default; DS4_QWEN4_MOE_ASYNC=0 keeps the blocking copy for an
  * A/B against the previous behaviour. */
 static bool qwen4_cache_async_ok(void) {
@@ -288,28 +292,36 @@ static bool qwen4_cache_route(ds4_qwen4_cache *c,
     return false;
 #else
     if (!c || !selected || il >= c->n_layer ||
-        c->n_used > QWEN4_CACHE_MAX_IDS / QWEN4_CACHE_MAX_ROWS ||
-        n_rows == 0u || n_rows > c->max_rows) {
+        c->n_used > QWEN4_CACHE_MAX_IDS ||
+        n_rows == 0u || n_rows > c->id_rows) {
         return false;
     }
     /* Diagnostic only: the readback and the fills are host-serialized, so
      * their share of a decode token decides whether the next change is a
-     * faster source (pinned) or less work (routing). DS4_QWEN4_CACHE_PROBE=1. */
+     * faster source (pinned) or less work (routing). DS4_QWEN4_CACHE_PROBE=1.
+     * Prefill widths are excluded: their cost is per chunk, not per token. */
     static int probe = -1;
     static uint64_t probe_read_ns, probe_fill_ns, probe_misses, probe_calls;
     if (probe < 0) {
         const char *v = getenv("DS4_QWEN4_CACHE_PROBE");
         probe = (v && v[0] == '1') ? 1 : 0;
     }
+    const bool probe_here = probe && n_rows <= c->max_rows;
     struct timespec probe_t0, probe_t1;
-    if (probe) { clock_gettime(CLOCK_MONOTONIC, &probe_t0); }
+    if (probe_here) { clock_gettime(CLOCK_MONOTONIC, &probe_t0); }
     const uint64_t misses_before = c->stats.misses;
-    int32_t ids[QWEN4_CACHE_MAX_IDS];
-    int32_t slots[QWEN4_CACHE_MAX_IDS];
     const uint64_t id_bytes =
         (uint64_t)n_rows * c->n_used * sizeof(int32_t);
-    if (!ds4_gpu_tensor_read(selected, 0, ids, id_bytes)) { return false; }
-    if (probe) {
+    /* Prefill widths need rows*top-k entries; the decode path's stack arrays
+     * cannot hold them, so both cases share one heap pair. */
+    int32_t *ids = xmalloc((size_t)id_bytes);
+    int32_t *slots = xmalloc((size_t)id_bytes);
+    if (!ds4_gpu_tensor_read(selected, 0, ids, id_bytes)) {
+        free(ids);
+        free(slots);
+        return false;
+    }
+    if (probe_here) {
         clock_gettime(CLOCK_MONOTONIC, &probe_t1);
         probe_read_ns += (uint64_t)(probe_t1.tv_sec - probe_t0.tv_sec) * 1000000000u +
                          (uint64_t)(probe_t1.tv_nsec - probe_t0.tv_nsec);
@@ -317,7 +329,11 @@ static bool qwen4_cache_route(ds4_qwen4_cache *c,
     for (uint32_t row = 0; row < n_rows; row++) {
       for (uint32_t i = 0; i < c->n_used; i++) {
         const int32_t e = ids[row * c->n_used + i];
-        if (e < 0 || (uint32_t)e >= c->n_expert) { return false; }
+        if (e < 0 || (uint32_t)e >= c->n_expert) {
+            free(ids);
+            free(slots);
+            return false;
+        }
         int32_t s = c->slot_of[(size_t)il * c->n_expert + (uint32_t)e];
         if (s < 0) {
             if (c->free_slots > 0) {
@@ -326,6 +342,8 @@ static bool qwen4_cache_route(ds4_qwen4_cache *c,
                 s = qwen4_cache_evict(c);
             }
             if (!qwen4_cache_fill(c, il, (uint32_t)e, (uint32_t)s)) {
+                free(ids);
+                free(slots);
                 return false;
             }
             c->slot_of[(size_t)il * c->n_expert + (uint32_t)e] = s;
@@ -339,10 +357,12 @@ static bool qwen4_cache_route(ds4_qwen4_cache *c,
         slots[row * c->n_used + i] = s;
       }
     }
+    free(ids);
     const bool ok = qwen4_cache_async_ok()
         ? (ds4_gpu_tensor_write_async(c->slot_ids, 0, slots, id_bytes) != 0)
         : (ds4_gpu_tensor_write(c->slot_ids, 0, slots, id_bytes) != 0);
-    if (probe) {
+    free(slots);
+    if (probe_here) {
         struct timespec t2;
         clock_gettime(CLOCK_MONOTONIC, &t2);
         probe_fill_ns += (uint64_t)(t2.tv_sec - probe_t1.tv_sec) * 1000000000u +
