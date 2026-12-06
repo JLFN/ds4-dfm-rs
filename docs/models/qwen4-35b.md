@@ -1,23 +1,21 @@
 # Qwen4-35B-A3B (qwen4exp)
 
-Status 2026-12-05: Phase 1 shape and validator, Unit 2 family split,
-Phase 2 native PLE row width, Phase 3, Phase 4 text bring-up and Phase 5
-(the bounded expert cache with dense residency) are landed. The
-converted artifact `Qwen4-35B-A3B-MQ-Q4K.gguf`
+Status 2026-12-06: the family loads, validates and serves text on both
+reference hosts. The converted artifact `Qwen4-35B-A3B-MQ-Q4K.gguf`
 (22,041,303,840 bytes, sha256 `1de0ab3d...`, 911 tensors) passes
 `--identify`, `--validate`, `--bind-names` (911/911), `--layout`
 (911/911 with zero dim mismatches), the structural verifier and the
-tokenizer check. On one 12 GiB RTX 4070 SUPER the text model now serves
-from a bounded device expert pool plus device-resident dense weights:
-at 4K with a 6,144 MiB pool, 255 tokens take 6.94 s against 42.87 s on
-the mapped lane (6.2x, byte-identical text, 93.2% hit). A q8_0 QSA KV
+tokenizer check. On one 12 GiB RTX 4070 SUPER the text model serves from
+a bounded device expert pool plus device-resident dense weights: at 4K
+with a 6,144 MiB pool, 255 tokens take 6.94 s against 42.87 s on the
+mapped lane (6.2x, byte-identical text, 93.2% hit). A q8_0 QSA KV
 (`DS4_QWEN4_KV=q8_0`) lets the CLI load 128K with a 4,608 MiB pool at
 9,619 MiB peak. The PLE sidecar is resolved from the shape, installed as
 a validated host descriptor and priced in the server quote: with the
-default 2,048 MiB cache the server admits 128K at 1,536 MiB of experts,
-or 3,072 MiB at `DS4_QWEN_PLE_CACHE_MB=512`. The index caches are still
-F32. The context contract is the artifact's native 1,048,576 tokens:
-`--check-config -c 1048576` accepts it and the quote prices it. On this
+default 512 MiB cache the server admits 128K with a 3,072 MiB pool. The
+index caches are still F32. The context contract is the artifact's native
+1,048,576 tokens: `--check-config -c 1048576` accepts it and the quote
+prices it. On this
 card 128K is the admission ceiling, set by the q8_0 QSA K/V (about
 10.6 KiB per token, 11.4 GB at 1M) beside the dense weights; it is not a
 serving limit and no code caps context at 128K. The artifact also carries
@@ -33,7 +31,6 @@ tower.
 | --- | --- |
 | Source | `Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920` (Apache-2.0) |
 | Artifact under test | Unsloth `Qwen4-35B-A3B-UD-IQ4_XS`, 2 shards, 911 tensors, sha256 `3e3c24a5...` |
-| Worktree | `/data/ds4-dfm-rs-qwen4`, branch `Qwen4` |
 | Variant | `Variant::Qwen4_35B = 29`, `ModelFamily::Qwen4 = 25`, oracle `qwen4` |
 | Reference | llama.cpp `b12992`, `src/models/qwen4exp.cpp` |
 
@@ -69,11 +66,11 @@ the 12 GiB shape.
 
 `DS4_QWEN4_KV=q8_0` stores the main QSA K/V rows as GGUF Q8_0 blocks
 (the llama.cpp `-ctk/-ctv` shape); the index caches stay F32. It cuts the
-128K graph from 6.08 GiB to 2.41 GiB, which is what admits 128K.
-128K uses a 4,608 MiB pool; 32K keeps 6,144 MiB. Numbers, the pool
-frontier and the numerical gate are in
-[the Phase 5 evidence](../../evidence/campaigns/2026-12/qwen4-35b-phase5-expert-cache.md)
-and [the q8_0 KV evidence](../../evidence/campaigns/2026-12/qwen4-35b-phase5b-q8-kv.md).
+128K graph from 6.08 GiB to 2.41 GiB, which is what admits 128K. At 128K
+the quote admits a 3,072 MiB pool; 32K admits the 6,144 MiB pool that the
+4K serving row above uses. Numbers, the pool frontier and the numerical
+gate are in
+[the serving record](../../evidence/campaigns/2026-12/qwen4-35b-optimization-2026-12-06.md).
 
 `DS4_QWEN4_INDEX_KV=q8_0` stores the raw and pooled index caches in the
 same 34-byte blocks (128 values = 4 blocks = 136 B, against 512 B F32).
@@ -88,7 +85,7 @@ prefill unchanged; the `/app` launcher's no-MTP ceiling moves from 3,584 to
 2.7K and 9K tokens, KL is 1.6e-4 at 9K, and a 32K needle answers correctly
 on both lanes; the greedy text can diverge at a near-tie after the answer.
 F32 stays the engine default and is the rollback. Numbers are in
-[the q8_0 index evidence](../../evidence/campaigns/2026-12/qwen4-35b-phase5f-index-q8.md).
+[the serving record](../../evidence/campaigns/2026-12/qwen4-35b-optimization-2026-12-06.md).
 
 ## Tensor contract
 
@@ -142,19 +139,16 @@ cache.
    GGUF also omits `qwen4exp.ple.eos_token_id`; the checkpoint's text EOS
    is 248,044, which is the value both the host descriptor and the C
    parser use, but the key should be written for reference loaders.
-2. Deferred multimodal phases: vision sidecar (333 `model.visual.*`
+2. Deferred multimodal work: vision sidecar (333 `model.visual.*`
    tensors, not converted), video frames through the same tower, and the
-   audio-absent gate. See plan Phase 4 items 5-7.
+   audio-absent gate.
 3. Serving API qualification: tools, streaming, reasoning efforts (the
    template accepts `off`/`xhigh`, not the server's `none`/`max`) and
    long-prompt prefill.
 4. MTP draft qualification: the nextn weights are bound and serving
    declares embedded MTP on the serial lane, but drafting stays off until
-   the token-level gate in plan Phase 5d passes. `--mtp-mode on` is the
+   a token-level gate on the artifact passes. `--mtp-mode on` is the
    experiment; `auto` starts drafting only after the support flag is
    raised.
 
-Evidence: [Phase 0/1](../evidence/campaigns/2026-12/qwen4-35b-phase1.md),
-[Phase 2](../evidence/campaigns/2026-12/qwen4-35b-phase2-ple.md),
-[Phase 3](../evidence/campaigns/2026-12/qwen4-35b-phase3-artifact.md),
-[Phase 4 text](../evidence/campaigns/2026-12/qwen4-35b-phase4-text.md).
+Evidence: [serving on 12 GiB and GB10](../evidence/campaigns/2026-12/qwen4-35b-optimization-2026-12-06.md).
