@@ -41,6 +41,8 @@
 #define DS4_PLE_FILE_BYTES_35B UINT64_C(40961048576)
 /* The FP8 twin: one byte per column, 128 parts of 160,005,120 aligned bytes. */
 #define DS4_PLE_FP8_FILE_BYTES_35B UINT64_C(20480786432)
+/* The published 3.8 Flash scale contract: BF16 source bits 0x3951. */
+#define DS4_PLE_FP8_SCALE_BITS 0x3951u
 
 typedef struct {
     uint32_t logical_part;
@@ -1218,13 +1220,24 @@ static bool manifest_validate_layout(ds4_ple_store *store,
 
 static void store_build_decode_table(ds4_ple_store *store);
 
+/* The 3.8 Flash sidecar pins its BF16 reference bits; the 35B twin states its
+ * own scale contract in the manifest and is not bound to that value. */
+static bool store_scale_bits_reference(const ds4_ple_store *store) {
+    if (store->layout.embedding_row_dimension == DS4_PLE_ROW_DIM_35B) {
+        return true;
+    }
+    return store->scale_bits == DS4_PLE_FP8_SCALE_BITS;
+}
+
 static bool store_load_scale(ds4_ple_store *store, const char *root,
                              char *error, size_t error_size) {
     if (store->layout.format_version != 2u) {
         return true;
     }
-    if (!path_is_safe_relative(store->scale_path)) {
-        return ple_error(error, error_size, "PLE FP8 scale path must be relative");
+    if (!path_is_safe_relative(store->scale_path) ||
+        !store_scale_bits_reference(store)) {
+        return ple_error(error, error_size,
+                         "PLE FP8 scale path must be relative and match the reference bits");
     }
     char *path = path_join(root, store->scale_path);
     char *data = NULL;

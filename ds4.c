@@ -46,6 +46,12 @@
 #include "cuda/qwen38_ple.h"
 #include "cuda/qwen4_ple.h"
 #include "ds4_naive_plan.h"
+
+/* One engine holds exactly one PLE gather kernel: the 3.8 one writes
+ * 160-value rows, the Qwen4 one derives the row width from the store layout
+ * (128 for the 35B sidecar). The handle is opaque here so the engine struct
+ * declares it on a build without the GPU backend. */
+typedef struct ds4_qwen_ple_cuda_handle ds4_qwen_ple_cuda_handle;
 #include "ds4_gemma4_plan.h"
 #include "ds4_iquest_ref.h"
 
@@ -27634,13 +27640,12 @@ static bool qwen4exp_ple_compute(ds4_qwen_ple_ws *ws,
            plain_graph_add_inplace(hidden, ws->conv, hc_values);
 }
 
-/* The PLE gather is width-specialised per artifact: the 3.8 kernel writes
- * 160-value rows, the Qwen4 kernel derives the row width from the store
- * layout (128 for the 35B sidecar).  One engine holds exactly one of them. */
-typedef struct {
+/* The PLE gather is width-specialised per artifact (see the opaque handle
+ * declaration near the includes). */
+struct ds4_qwen_ple_cuda_handle {
     ds4_qwen38_ple_cuda *qwen38;
     ds4_qwen4_ple_cuda *qwen4;
-} ds4_qwen_ple_cuda_handle;
+};
 
 static bool qwen_ple_cuda_gather(
         const ds4_qwen_ple_cuda_handle *handle,
