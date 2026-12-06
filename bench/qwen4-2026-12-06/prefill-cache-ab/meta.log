@@ -1,0 +1,38 @@
+prefill-off start rc=0 prefill_cache=0
+qwen4-35b: gpu:      NVIDIA GeForce RTX 4070 SUPER, 12282 MiB, 8.9
+qwen4-35b: driver:   610.43.03 (needs >= 580 for CUDA 13.x)
+qwen4-35b: binary:   /data/ds4-dfm-rs-qwen4/release/qwen4-35b/deploy-linux-x86_64-sm89/bin/ds4-server (sm_89 build)
+qwen4-35b: cuda libs: ok (libcudart.so.13)
+qwen4-35b: release:  /app/qwen4-35B-art/hf/qwen4-v2/MQ-Q4K-SSD-PLE-BF16 (backbone 21G, PLE 39G on disk)
+qwen4-35b: shape:    ctx 8192, q8_0 K/V, chunk auto, PLE cache 512 MiB, pool 4608 MiB
+qwen4-35b: starting qwen4-35b-a3b on 0.0.0.0:8120 (ctx 8192, pool 4608 MiB, chunk auto)
+qwen4-35b: listening on 0.0.0.0:8120 (pid 337322, boot 4s, log /data/ds4-dfm-rs-qwen4/release/qwen4-35b/deploy-linux-x86_64-sm89/run/server.log)
+Qwen4 expert cache: 2730 slots (global LRU), 4607 MiB, slice 576 KiB
+Qwen bank runtime: 1 bank states, shared HC row batch, ctx=8192 prefill=2048, partial=0 x 64.03 MiB checkpoints stride=0
+ds4: Qwen4 expert cache: 2730 slots (global LRU), 4607 MiB, slice 576 KiB
+ds4: Qwen4 expert cache: 2730 slots (global LRU), 4607 MiB, hits 20888 misses 4072 evictions 1342 (83.7% hit), uploaded 6872 MiB
+prefill-on start rc=0 prefill_cache=1
+qwen4-35b: gpu:      NVIDIA GeForce RTX 4070 SUPER, 12282 MiB, 8.9
+qwen4-35b: driver:   610.43.03 (needs >= 580 for CUDA 13.x)
+qwen4-35b: binary:   /data/ds4-dfm-rs-qwen4/release/qwen4-35b/deploy-linux-x86_64-sm89/bin/ds4-server (sm_89 build)
+qwen4-35b: cuda libs: ok (libcudart.so.13)
+qwen4-35b: release:  /app/qwen4-35B-art/hf/qwen4-v2/MQ-Q4K-SSD-PLE-BF16 (backbone 21G, PLE 39G on disk)
+qwen4-35b: shape:    ctx 8192, q8_0 K/V, chunk auto, PLE cache 512 MiB, pool 4608 MiB
+qwen4-35b: starting qwen4-35b-a3b on 0.0.0.0:8120 (ctx 8192, pool 4608 MiB, chunk auto)
+qwen4-35b: listening on 0.0.0.0:8120 (pid 337528, boot 4s, log /data/ds4-dfm-rs-qwen4/release/qwen4-35b/deploy-linux-x86_64-sm89/run/server.log)
+Qwen4 expert cache: 2730 slots (global LRU), 4607 MiB, slice 576 KiB
+Qwen bank runtime: 1 bank states, shared HC row batch, ctx=8192 prefill=2048, partial=0 x 64.03 MiB checkpoints stride=0
+ds4: Qwen4 expert cache: 2730 slots (global LRU), 4607 MiB, slice 576 KiB
+ds4: Qwen4 expert cache: 2730 slots (global LRU), 4607 MiB, hits 5268132 misses 50908 evictions 48178 (99.0% hit), uploaded 85907 MiB
+restore start rc=0 prefill_cache=0
+qwen4-35b: gpu:      NVIDIA GeForce RTX 4070 SUPER, 12282 MiB, 8.9
+qwen4-35b: driver:   610.43.03 (needs >= 580 for CUDA 13.x)
+qwen4-35b: binary:   /data/ds4-dfm-rs-qwen4/release/qwen4-35b/deploy-linux-x86_64-sm89/bin/ds4-server (sm_89 build)
+qwen4-35b: cuda libs: ok (libcudart.so.13)
+qwen4-35b: release:  /app/qwen4-35B-art/hf/qwen4-v2/MQ-Q4K-SSD-PLE-BF16 (backbone 21G, PLE 39G on disk)
+qwen4-35b: shape:    ctx 8192, q8_0 K/V, chunk auto, PLE cache 512 MiB, pool 4608 MiB
+qwen4-35b: starting qwen4-35b-a3b on 0.0.0.0:8120 (ctx 8192, pool 4608 MiB, chunk auto)
+qwen4-35b: listening on 0.0.0.0:8120 (pid 337747, boot 4s, log /data/ds4-dfm-rs-qwen4/release/qwen4-35b/deploy-linux-x86_64-sm89/run/server.log)
+Qwen4 expert cache: 2730 slots (global LRU), 4607 MiB, slice 576 KiB
+Qwen bank runtime: 1 bank states, shared HC row batch, ctx=8192 prefill=2048, partial=0 x 64.03 MiB checkpoints stride=0
+ds4: Qwen bank runtime: 1 bank states, shared HC row batch, ctx=8192 prefill=2048, partial=0 x 64.03 MiB checkpoints stride=0

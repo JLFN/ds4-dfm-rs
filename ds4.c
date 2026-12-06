@@ -27056,12 +27056,23 @@ static bool qwen4exp_moe_prepare(
                 n_expert, n_used, n_tokens))) {
         return false;
     }
+    if (!route_ready) {
+        qwen4_route_dump(ws->selected, il, n_tokens, n_used);
+    }
     /* Decode lane: the bounded expert cache translates the selected ids
-     * into slot ids and fills what is missing. A prefill width, or a route
-     * shared with another bank, keeps the resident map path -- the same
-     * small-batch rule llama.cpp applies (docs/moe-cache.md). */
+     * into slot ids and fills what is missing. A prefill chunk joins the
+     * same lane only with DS4_QWEN4_PREFILL_CACHE=1: a pool that covers the
+     * chunk's working set then serves later chunks from the device. */
+    static int prefill_cache = -1;
+    if (prefill_cache < 0) {
+        const char *v = getenv("DS4_QWEN4_PREFILL_CACHE");
+        prefill_cache = (v && v[0] == '1') ? 1 : 0;
+    }
+    const uint32_t route_rows = prefill_cache
+        ? ws->cache ? ws->cache->id_rows : 0u
+        : ws->cache ? ws->cache->max_rows : 0u;
     bool slot_weights = false;
-    if (ws->cache && n_tokens <= ws->cache->max_rows && !route_ready &&
+    if (ws->cache && n_tokens <= route_rows && !route_ready &&
         !defer_main && il < ws->cache->n_layer) {
         slot_weights =
             qwen4_cache_route(ws->cache, il, ws->selected, n_tokens);
@@ -48066,9 +48077,9 @@ static ds4_qwen_batch_runtime *qwen_batch_runtime_create_cap(
     return rt;
 }
 
-/* Strata's chunk loop (q36_engine.cu:5488-5510): start at the requested rung
- * and halve on a real allocation failure. Free memory here already excludes
- * the expert pool, so the ladder lands on the widest chunk this shape admits. */
+/* Chunk ladder: start at the requested rung and halve on a real allocation
+ * failure. Free memory here already excludes the expert pool, so the ladder
+ * lands on the widest chunk this shape admits. */
 static ds4_qwen_batch_runtime *qwen_batch_runtime_create(
         ds4_engine *e, uint32_t ctx_size, uint32_t max_seq,
         uint32_t prefill_cap) {
@@ -77032,11 +77043,10 @@ static uint32_t qwen4exp_graph_prefill_cap_for_context(uint32_t ctx_size) {
     return capacity;
 }
 
-/* Prefill auto (Strata q36_engine.cu:5488-5510): the widest rung whose
- * session graph fits at this ctx and the memory actually free. The chunk
- * ladder's measured shape is flat-to-rising to 4,096 rows; a cap that does
- * not fit is halved instead of failing the lane. An explicit numeric
- * DS4_QWEN_PREFILL_CHUNK still wins. */
+/* Prefill auto: the widest rung whose session graph fits at this ctx and the
+ * memory actually free. The chunk ladder's measured shape is flat-to-rising
+ * to 4,096 rows; a cap that does not fit is halved instead of failing the
+ * lane. An explicit numeric DS4_QWEN_PREFILL_CHUNK still wins. */
 static uint32_t qwen4exp_prefill_cap_auto(
         ds4_backend backend, uint32_t ctx_size) {
     const char *v = getenv("DS4_QWEN_PREFILL_CHUNK");

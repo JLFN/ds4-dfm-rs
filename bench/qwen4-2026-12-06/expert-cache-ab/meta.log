@@ -1,0 +1,52 @@
+8k-pool0 start rc=1 pool=0
+qwen4-35b: gpu:      NVIDIA GeForce RTX 4070 SUPER, 12282 MiB, 8.9
+qwen4-35b: driver:   610.43.03 (needs >= 580 for CUDA 13.x)
+qwen4-35b: binary:   /data/ds4-dfm-rs-qwen4/release/qwen4-35b/deploy-linux-x86_64-sm89/bin/ds4-server (sm_89 build)
+qwen4-35b: cuda libs: ok (libcudart.so.13)
+qwen4-35b: release:  /app/qwen4-35B-art/hf/qwen4-v2/MQ-Q4K-SSD-PLE-BF16 (backbone 21G, PLE 39G on disk)
+qwen4-35b: ctx=8192 pool=0MiB ple=512MiB does not fit
+qwen4-35b: shape:    ctx 8192, q8_0 K/V, chunk auto, PLE cache 512 MiB, pool  MiB
+qwen4-35b: ctx=8192 pool=0MiB ple=512MiB does not fit
+qwen4-35b: starting qwen4-35b-a3b on 0.0.0.0:8120 (ctx 8192, pool  MiB, chunk auto)
+qwen4-35b: server exited before listening; last lines:
+ds4-server-rs: request defaults temperature=1 (default) top_p=1 (default) top_k=0 min_p=0 max_tokens=393216 seed=per-request
+family: qwen4exp-35b
+requested: reuse=off max_seqs=1 mtp=on ctx=8192 floor=0G disk=false
+effective: reuse=off max_seqs=1 mtp=on weights=true ctx=8192 floor=0G disk=false
+qualified: reuse=none disk=none mtp=unverified banks=qualified ctx=None prompt=None
+note: text lane served at 128K with the PLE sidecar; MTP, tools, streaming and multimodal unqualified
+error: memory quote cannot host the mix at one bank (quote_overflow)
+warn: MTP execution is present but not qualified (mtp_unverified)
+family: qwen4exp-35b
+requested: reuse=off max_seqs=1 mtp=on ctx=8192 floor=0G disk=false
+effective: reuse=off max_seqs=1 mtp=on weights=true ctx=8192 floor=0G disk=false
+qualified: reuse=none disk=none mtp=unverified banks=qualified ctx=None prompt=None
+note: text lane served at 128K with the PLE sidecar; MTP, tools, streaming and multimodal unqualified
+error: memory quote cannot host the mix at one bank (quote_overflow)
+warn: MTP execution is present but not qualified (mtp_unverified)
+ds4-server-rs: serving plan rejected unsupported options
+8k-pool4608 start rc=0 pool=4608
+qwen4-35b: gpu:      NVIDIA GeForce RTX 4070 SUPER, 12282 MiB, 8.9
+qwen4-35b: driver:   610.43.03 (needs >= 580 for CUDA 13.x)
+qwen4-35b: binary:   /data/ds4-dfm-rs-qwen4/release/qwen4-35b/deploy-linux-x86_64-sm89/bin/ds4-server (sm_89 build)
+qwen4-35b: cuda libs: ok (libcudart.so.13)
+qwen4-35b: release:  /app/qwen4-35B-art/hf/qwen4-v2/MQ-Q4K-SSD-PLE-BF16 (backbone 21G, PLE 39G on disk)
+qwen4-35b: shape:    ctx 8192, q8_0 K/V, chunk auto, PLE cache 512 MiB, pool 4608 MiB
+qwen4-35b: starting qwen4-35b-a3b on 0.0.0.0:8120 (ctx 8192, pool 4608 MiB, chunk auto)
+qwen4-35b: listening on 0.0.0.0:8120 (pid 334153, boot 4s, log /data/ds4-dfm-rs-qwen4/release/qwen4-35b/deploy-linux-x86_64-sm89/run/server.log)
+Qwen4 expert cache: 2730 slots (global LRU), 4607 MiB, slice 576 KiB
+Qwen bank runtime: 1 bank states, shared HC row batch, ctx=8192 prefill=2048, partial=0 x 64.03 MiB checkpoints stride=0
+ds4: Qwen4 expert cache: 2730 slots (global LRU), 4607 MiB, slice 576 KiB
+ds4: Qwen4 expert cache: 2730 slots (global LRU), 4607 MiB, hits 20844 misses 4116 evictions 1386 (83.5% hit), uploaded 6946 MiB
+restore-128k start rc=0 pool=4608
+qwen4-35b: gpu:      NVIDIA GeForce RTX 4070 SUPER, 12282 MiB, 8.9
+qwen4-35b: driver:   610.43.03 (needs >= 580 for CUDA 13.x)
+qwen4-35b: binary:   /data/ds4-dfm-rs-qwen4/release/qwen4-35b/deploy-linux-x86_64-sm89/bin/ds4-server (sm_89 build)
+qwen4-35b: cuda libs: ok (libcudart.so.13)
+qwen4-35b: release:  /app/qwen4-35B-art/hf/qwen4-v2/MQ-Q4K-SSD-PLE-BF16 (backbone 21G, PLE 39G on disk)
+qwen4-35b: shape:    ctx 131072, q8_0 K/V, chunk auto, PLE cache 512 MiB, pool 4608 MiB
+qwen4-35b: starting qwen4-35b-a3b on 0.0.0.0:8120 (ctx 131072, pool 4608 MiB, chunk auto)
+qwen4-35b: listening on 0.0.0.0:8120 (pid 334361, boot 4s, log /data/ds4-dfm-rs-qwen4/release/qwen4-35b/deploy-linux-x86_64-sm89/run/server.log)
+Qwen4 expert cache: 2730 slots (global LRU), 4607 MiB, slice 576 KiB
+Qwen bank runtime: 1 bank states, shared HC row batch, ctx=131072 prefill=1024, partial=0 x 64.03 MiB checkpoints stride=0
+ds4: Qwen bank runtime: 1 bank states, shared HC row batch, ctx=131072 prefill=1024, partial=0 x 64.03 MiB checkpoints stride=0
