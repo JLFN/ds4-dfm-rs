@@ -105,7 +105,10 @@ KNOBS=(
 
 # Partial reuse is bank-lane only; the serial path resumes in place.
 REUSE=""
-if [ "$MTP" = "on" ] && [ "$VISION" != "1" ]; then
+if [ -n "${PREFIX_REUSE:-}" ]; then
+    # Explicit override, e.g. PREFIX_REUSE=off to fund a larger expert pool.
+    REUSE="--prefix-reuse $PREFIX_REUSE"
+elif [ "$MTP" = "on" ] && [ "$VISION" != "1" ]; then
     REUSE="--prefix-reuse partial"
 fi
 
@@ -219,10 +222,7 @@ server_args() {
     # Partial resumes at the newest native checkpoint under the shared prefix
     # (0.29 s, same answer). It needs the bank lane, so the serial MTP=off
     # path keeps its in-place resume and omits the flag.
-    local reuse=""
-    if [ "$MTP" = "on" ] && [ "$VISION" != "1" ]; then
-        reuse="--prefix-reuse partial"
-    fi
+    local reuse="$REUSE"
     echo -m "$MODEL" --cuda --host "$HOST" --port "$PORT" --model-id "$MODEL_ID" \
          -c "$CTX" --max-seqs 1 -t "$THREADS" --mem-floor-gb 0 \
          $reuse ${VFLAG[@]+"${VFLAG[@]}"} --mtp-mode "$MTP" --mtp-draft "$MTP_DRAFT"
