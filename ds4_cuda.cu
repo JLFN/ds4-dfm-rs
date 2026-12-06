@@ -10677,7 +10677,8 @@ static bool qwen4exp_rope_freqs_init(qwen4exp_rope_freqs *out,
 __global__ static void qwen4exp_rope_first_kernel(
         float *x, uint32_t rows, uint32_t heads, uint32_t head_dim,
         uint32_t rotary_dim, uint32_t pos0, qwen4exp_rope_freqs freqs,
-        uint64_t pairs) {
+        uint64_t pairs,
+        const struct ds4_decode_scalars * __restrict__ s_override) {
     const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= pairs) return;
     const uint32_t half = rotary_dim / 2u;
@@ -10685,7 +10686,8 @@ __global__ static void qwen4exp_rope_first_kernel(
     const uint64_t head_row = i / half;
     const uint32_t row = (uint32_t)(head_row / heads);
     const uint64_t base = head_row * head_dim;
-    const float theta = (float)(pos0 + row) * freqs.inv_freq[pair];
+    const uint32_t base_pos = s_override ? s_override->pos0 : pos0;
+    const float theta = (float)(base_pos + row) * freqs.inv_freq[pair];
     float c, s;
     qwen4exp_reduced_sincos(theta, &s, &c);
     c *= freqs.attn_factor;
@@ -28934,7 +28936,8 @@ extern "C" int ds4_gpu_qwen4exp_qsa_split_q_gate_tensor(
 extern "C" int ds4_gpu_qwen4exp_rope_tensor(
         ds4_gpu_tensor *x, uint32_t rows, uint32_t heads,
         uint32_t head_dim, uint32_t rotary_dim, uint32_t pos0,
-        float freq_base, float scale_factor, uint32_t n_ctx_orig) {
+        float freq_base, float scale_factor, uint32_t n_ctx_orig,
+        const void *decode_scalars) {
     if (!x || rows == 0u || heads == 0u || head_dim == 0u ||
         rotary_dim == 0u || rotary_dim > head_dim ||
         rotary_dim > QWEN4EXP_QSA_MAX_ROTARY_DIM || (rotary_dim & 1u) ||
@@ -28953,10 +28956,12 @@ extern "C" int ds4_gpu_qwen4exp_rope_tensor(
     qwen4exp_rope_freqs freqs;
     if (!qwen4exp_rope_freqs_init(
             &freqs, rotary_dim, freq_base, scale_factor, n_ctx_orig)) return 0;
+    const struct ds4_decode_scalars *s_override =
+        (const struct ds4_decode_scalars *)decode_scalars;
     qwen4exp_rope_first_kernel<<<
         (pairs + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
         (float *)x->ptr, rows, heads, head_dim, rotary_dim,
-        pos0, freqs, pairs);
+        pos0, freqs, pairs, s_override);
     return cuda_ok(cudaGetLastError(), "Qwen4Exp first-dimension RoPE launch");
 }
 

@@ -1745,7 +1745,11 @@ int ds4_gpu_qwen4exp_rope_tensor(
         uint32_t          pos0,
         float             freq_base,
         float             scale_factor,
-        uint32_t          n_ctx_orig);
+        uint32_t          n_ctx_orig,
+        /* Opaque ds4_gpu_decode_scalars_device_ptr(), or NULL to take pos0 by
+         * value (prefill, multi-row).  Non-NULL reads the live position at
+         * execute time so a captured step replays at any position. */
+        const void       *decode_scalars);
 
 int ds4_gpu_qwen4exp_mrope_tensor(
         ds4_gpu_tensor       *x,

@@ -26494,6 +26494,10 @@ static bool qwen4exp_qsa_forward_impl(
     const uint32_t index_q_dim = index_heads * index_head_dim;
     const uint32_t index_qk_dim = index_q_dim + index_head_dim;
     const bool index_fused = weights->index_qk != NULL;
+    /* The publish above covers rows <= ratio only; prefill chunks must keep
+     * the by-value position, so pass the live scalars only inside that band. */
+    const void *live_pos = n_tokens <= state->ratio
+        ? ds4_gpu_decode_scalars_device_ptr() : NULL;
     const uint32_t q_dim = heads * head_dim;
     const uint32_t kv_dim = kv_heads * head_dim;
     const float yarn_factor =
@@ -26564,7 +26568,7 @@ static bool qwen4exp_qsa_forward_impl(
               : ds4_gpu_qwen4exp_rope_tensor(
                     ws->index_query, n_tokens, index_heads, index_head_dim,
                     ws->rotary_dim, pos0, DS4_ROPE_FREQ_BASE, yarn_factor,
-                    (uint32_t)DS4_ROPE_ORIG_CTX)))) {
+                    (uint32_t)DS4_ROPE_ORIG_CTX, live_pos)))) {
         return false;
     }
 
@@ -26643,7 +26647,7 @@ static bool qwen4exp_qsa_forward_impl(
               : ds4_gpu_qwen4exp_rope_tensor(
                     ws->query, n_tokens, heads, head_dim, ws->rotary_dim,
                     pos0, DS4_ROPE_FREQ_BASE, yarn_factor,
-                    (uint32_t)DS4_ROPE_ORIG_CTX))) ||
+                    (uint32_t)DS4_ROPE_ORIG_CTX, live_pos))) ||
         !(mrope_positions
               ? ds4_gpu_qwen4exp_mrope_tensor(
                     ws->key, mrope_positions, n_tokens, kv_heads, head_dim,
@@ -26652,7 +26656,7 @@ static bool qwen4exp_qsa_forward_impl(
               : ds4_gpu_qwen4exp_rope_tensor(
                     ws->key, n_tokens, kv_heads, head_dim, ws->rotary_dim,
                     pos0, DS4_ROPE_FREQ_BASE, yarn_factor,
-                    (uint32_t)DS4_ROPE_ORIG_CTX)) ||
+                    (uint32_t)DS4_ROPE_ORIG_CTX, live_pos)) ||
         !ds4_gpu_qwen4exp_qsa_store_kv_tensor(
                 state->k_cache, state->v_cache, ws->key, ws->value,
                 n_tokens, pos0, state->context_cap, kv_heads, head_dim,

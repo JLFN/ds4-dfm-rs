@@ -241,7 +241,7 @@ static void check_yarn_rope(void) {
     upload_f32(device, input, HEAD_DIM, "YaRN input upload");
     REQUIRE(ds4_gpu_qwen4exp_rope_tensor(
                 device, 1u, 1u, HEAD_DIM, ROTARY_DIM, YARN_POS0,
-                QWEN_ROPE_BASE, QWEN_YARN_FACTOR, YARN_ORIG_CTX),
+                QWEN_ROPE_BASE, QWEN_YARN_FACTOR, YARN_ORIG_CTX, NULL),
             "QSA 1M YaRN RoPE");
     read_f32(device, got, HEAD_DIM, "YaRN output download");
     compare_f32("QSA factor-4 YaRN at position 1M", got, want,
@@ -982,7 +982,7 @@ int main(void) {
             "QSA index query norm");
     REQUIRE(ds4_gpu_qwen4exp_rope_tensor(
                 dindex_q, ROWS, INDEX_HEADS, INDEX_DIM,
-                ROTARY_DIM, POS0, QWEN_ROPE_BASE, 1.0f, YARN_ORIG_CTX),
+                ROTARY_DIM, POS0, QWEN_ROPE_BASE, 1.0f, YARN_ORIG_CTX, NULL),
             "QSA index query RoPE");
     REQUIRE(ds4_gpu_qwen4exp_qsa_pool_blocks_tensor(
                 dpool, draw, NULL, model_map, model_size, index_k_norm_offset,
@@ -1134,11 +1134,11 @@ int main(void) {
             "QSA main key norm");
     REQUIRE(ds4_gpu_qwen4exp_rope_tensor(
                 dquery, ROWS, HEADS, HEAD_DIM, ROTARY_DIM,
-                POS0, QWEN_ROPE_BASE, 1.0f, YARN_ORIG_CTX),
+                POS0, QWEN_ROPE_BASE, 1.0f, YARN_ORIG_CTX, NULL),
             "QSA main query RoPE");
     REQUIRE(ds4_gpu_qwen4exp_rope_tensor(
                 dkey, ROWS, KV_HEADS, HEAD_DIM, ROTARY_DIM,
-                POS0, QWEN_ROPE_BASE, 1.0f, YARN_ORIG_CTX),
+                POS0, QWEN_ROPE_BASE, 1.0f, YARN_ORIG_CTX, NULL),
             "QSA main key RoPE");
     REQUIRE(ds4_gpu_qwen4exp_qsa_store_kv_tensor(
                 dkcache, dvcache, dkey, dvalue, ROWS, POS0, CACHE_CAP,
