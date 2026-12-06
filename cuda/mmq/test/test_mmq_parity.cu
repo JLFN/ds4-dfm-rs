@@ -1381,7 +1381,7 @@ static int q4_K_moe_bounded_test_entry(
         const void *w, const float *x, const int32_t *ids, float *out,
         int M, int K, int nt, int ne, int nu, cudaStream_t stream) {
     return ds4_mmq_q4_K_moe_bounded(
-        w, x, ids, out, M, K, nt, ne, nu, nt, stream);
+        w, x, ids, out, M, K, nt, ne, nu, nt, /*sanitize_out=*/true, stream);
 }
 
 bool run_q4_K_moe_entry(
