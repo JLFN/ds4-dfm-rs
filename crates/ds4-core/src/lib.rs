@@ -56,6 +56,7 @@ mod ple;
 mod progress;
 mod qwen35;
 mod qwen4_35b;
+mod qwen4_dflash2;
 mod qwen4_vision;
 mod sample;
 mod serving;
@@ -410,6 +411,18 @@ pub fn check_mtp_draft(family: ModelFamily, draft: i32) -> Result<()> {
         code: 1,
         message: message.into(),
     })
+}
+
+/// Validate a Qwen4 DFlash2 drafter for a target of this width and depth.
+/// The drafter reads five of the target's block inputs and shares its
+/// embedding and head, so the caller supplies the target geometry.
+pub fn inspect_qwen4_dflash2(
+    path: &std::path::Path,
+    target_hidden: u64,
+    target_layers: u64,
+) -> Result<()> {
+    qwen4_dflash2::inspect_for_target(path, target_hidden, target_layers)
+        .map_err(|message| Error { code: 1, message })
 }
 
 fn inkling_open_check(
