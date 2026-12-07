@@ -1,12 +1,12 @@
 ---
 project: ds4-dfm-rs-qwen4
 plan_start_commit: 7545373bbd7dd6fc828e34054df62da819dec939
-last_updated_commit: 3358dc57e18ed5cc25ac0a1c0ad4e4bb36a7d1b0
+last_updated_commit: f2a7af1a
 branch: qwen4-pr
 remote: https://github.com/JLFN/ds4-dfm-rs.git
-handoff_written_at_context_usage: 88%
-handoff_written_at: 2026-12-06T18:20:00Z
-session_id: 01a245fa-f3a2-75e0-83e6-3c706e6e5372
+handoff_written_at_context_usage: 62%
+handoff_written_at: 2026-12-07T06:45:00Z
+session_id: 01a24f26-263e-7e10-a1c1-ec51bd8e1208
 ---
 
 # HANDOFF ds4-dfm-rs-qwen4
@@ -22,94 +22,82 @@ Audience: the next agent. This file is executed, not read as prose.
 
 ## 2. STATE
 
-- unit: Qwen4 long-context reuse, stride floor
-- outcome: no engine change this unit; the diagnosis in PLAN replaces an earlier wrong one (the floor is not the active driver at 128K)
-- verified: `grep -n 'stride < 4096u' ds4.c` -> three sites, 48107 qwen, 60063 solar, 61913 motif3
-- verified: `ds4-bench ... --ctx-start 8192` at 8,192 prompt -> chunk 2048 gives 2039 tok/s prefill, 1024 gives 1812, 512 gives 1538, 256 gives 1133, decode 69 tok/s in every case
-- verified: server at ctx 131072, 8,012-token prompt, three requests -> 1362 tok/s prefill, 50-55 tok/s decode, TTFT 5.9 s steady
-- verified: identical 1,587-token resend over HTTP -> `cached_tokens: 0` twice, TTFT 1486 then 1446 ms
-- verified: lane log at ctx 8192 -> `partial=32 x 64.03 MiB checkpoints stride=4096`, and at ctx 131072 -> stride=8192
-- verified: Spark, serial vs bank lane, three interleaved runs, clock 2177-2190 MHz -> prefill 624.9-939.4, decode 36.9-39.7, lanes indistinguishable
-- verified: Spark BF16 (38.15 GiB table) vs FP8 (19.07 GiB), three interleaved runs -> prefill 844.3 vs 857.6 mean, decode 37.8 vs 37.9, no difference
-- unverified: whether lowering DS4_PARTIAL_PERIODIC_TARGET improves anything; not built, not run
-- accepted risk: run-to-run spread on both hosts is up to 33 percent with the clock recorded at 2177-2190 MHz, so single-sample comparisons are invalid
-- accepted risk: the 50-55 tok/s decode figure comes from a repetitive filler prompt; dense prose measured 20.2 tok/s on the same lane
+- unit: Qwen4-35B image admission on the batch lane
+- outcome: images are admitted and served; the tower's reads are wrong and are the open gate
+- verified: `git log --oneline -1` -> `f2a7af1a Run Qwen4-35B images on the Qwen4Exp lane`; the commit before it is `26eebfb3` (rustfmt only)
+- verified: 4070 lane with `VISION=1` (mmproj-BF16.gguf) -> POST /v1/chat/completions with a PNG answers 200, log line `ds4: Qwen vision ready: images=1 patches=256 features=64`, `usage.prompt_tokens=104`
+- verified: same lane, 500x500 JPEG -> 200, `images=1 patches=1024 features=256`, prompt 285, `ttft_ms=800`, `prefill_tok_s=436.5`, `decode_tok_s=47.2`
+- verified: `cargo test -p ds4-server` -> 430 passed, 1 failed (`cache_identity::tests::bounded_sidecar_and_ple`, pre-existing at `8ae78ebc`); `cargo test -p ds4-server --test parse` -> 31 passed
+- verified: `cargo test -p ds4-core --lib vit_image -- --ignored` (needs `make tests/vit_image_ref`) -> Rust `Tower::Qwen` pack is bit-identical to the C reference on every PNG fixture (0 floats differ)
+- verified: reference llama.cpp b12992 (`/app/qwen4-35B/start-qwen4-35b-a3b.sh`, UD-IQ4_XS + official mmproj-F16) on this host reads the test images correctly: 320x320 stripes `red, green, blue`; red circle on green -> red on green; Earth photo -> Africa and the Atlantic; 160x160 halves -> `red blue`
+- verified: the ds4 lane at the same 320x320 geometry (137 prompt tokens on both) reads `gray, red, black` for the stripes and gray on maroon for the circle; the Earth photo reads as an oval patch
+- verified: serving the official `mmproj-F16.gguf` on the ds4 lane gives the same wrong reads, so the extracted sidecar is not the cause
+- verified: reference min image budget is 8 tokens (`tools/mtmd/mtmd-model.cpp:672`), ds4 min is 65536 pixels = 64 tokens (`ds4.c:124`); this changes small-image token counts (66 vs 104) but not the matched-geometry misreads
+- accepted risk: single-sample answers; the reference and ds4 ran sequentially on one card, clocks unpinned
 
 ## 3. PLAN
 
 STEP 1
-  action: Read the stride driver in all three runtimes before changing anything.
-  files: ds4.c (48046 qwen_batch_runtime_create_cap, 60003 solar_batch_runtime_create, 61787 motif3_batch_runtime_create)
-  command: `sed -n '48100,48112p;60057,60068p;61907,61918p' ds4.c`
-  acceptance: the three blocks are identical in form: `stride = ceil(ctx/DS4_PARTIAL_PERIODIC_TARGET)`, then `max(4096)`, then align 4096
-  on_fail: stop and report; do not edit a site whose caller is unknown
+  action: Reproduce the fidelity mismatch from the serving path before touching kernels.
+  files: none
+  command: `VISION=1 ./start.sh start` in the 4070 lane, then POST /tmp/q4img/stripes320.png and circle320.png (scripts in `/tmp/q4img/ask.py`); expect `gray, red, black` and gray/maroon
+  acceptance: both misread exactly as section 2 records; a different read means the state moved and the rest of the plan must be re-derived
+  on_fail: record the new answers and stop
 
 STEP 2
-  action: Compute the stride the lane actually gets at each context, to confirm the floor is not the driver.
-  files: none
-  command: for ctx in 8192 65536 131072 262144; do echo $ctx $(( (ctx+23)/24 )); done
-  acceptance: 342, 2731, 5462, 10923; after max(4096) and align these give 4096, 4096, 8192, 12288
-  on_fail: recheck DS4_PARTIAL_PERIODIC_TARGET at ds4.c:47904
+  action: Isolate the stage: compare the engine's projected image features against llama.cpp for one 320x320 image at matched geometry (100 tokens both).
+  files: tests/test_qwen_vision_model.c (read), ds4.c:28120 (host prepare), ds4.c:28474 (graph prepare)
+  command: run the reference `llama-mtmd-cli` from `/data/llama.cpp-b12992/llama-b12992` on the same mmproj and image, and dump the engine's `graph->image_features` with a readback as `tests/test_qwen_vision_model.c:39` does
+  acceptance: the first diverging stage is named (patch embedding, position indices/mRoPE, merger row order, or pad-row injection) with a numeric delta
+  on_fail: if features match, move to the pad-row injection in the prefill graph and compare the model's frontier logits with the reference's
 
 STEP 3
-  action: Change DS4_PARTIAL_PERIODIC_TARGET from 24 to 32 in the engine and mirror it in the Rust stride function; the two must stay in lockstep or the server admits a cut with no native checkpoint.
-  files: ds4.c:47904, crates/ds4-server/src/serve_cont.rs:744 (SOLAR_PARTIAL_PERIOD)
-  command: `sed -n '47900,47910p' ds4.c` and `sed -n '740,752p' crates/ds4-server/src/serve_cont.rs`
-  acceptance: both read 32; `make -j20 cuda CUDA_ARCH=sm_89` exits 0; `cargo test -p ds4-server` shows the same pass count as at 7545373b
-  on_fail: revert both to 24 together; a mismatch is worse than no change
+  action: Fix the named stage and prove the reference prompts read correctly.
+  files: ds4.c and/or cuda/qwen4_vision* only after STEP 2 names one
+  command: rerun the four reference prompts (stripes320, circle320, letters, photo)
+  acceptance: stripes read red/green/blue; circle red on green; photo names Earth/Africa; letters read AB
+  on_fail: revert; keep the host admission change and report the tower gate as open
 
 STEP 4
-  action: Prove reuse now restores on a session-sized prompt, over HTTP, with the trace on.
-  files: none
-  command: start the lane at CTX=131072 PREFILL=1024 with TRACE=/tmp/q4trace.jsonl, send the same 5,920-token prose prompt twice, read `usage.prompt_tokens_details`
-  acceptance: the second response reports `cached_tokens` above 0 and a TTFT at least 2x lower than the first; the trace shows `reuse_miss` absent or "none"
-  on_fail: capture `reuse_miss` from the trace and report its value rather than guessing
+  action: Record the measurement and rewrite the model page's open row.
+  files: docs/models/qwen4-35b.md, docs/evidence/campaigns/2026-12/
+  command: update the status paragraph and open row 2 with the gate and the numbers
+  acceptance: the page states admitted-and-qualified or admitted-and-open with the measured reads
+  on_fail: none; the page must not claim vision without the reference comparison
 
 STEP 5
-  action: Measure decode at the session's real prompt shape, not filler.
-  files: none
-  command: two 5,900-token dense-prose requests, record decode_tok_s and tok_per_step from `timings`
-  acceptance: decode and tok_per_step reported with the prompt hash, so a filler-vs-prose difference is visible
-  on_fail: report the numbers as measured; do not compare across prompt shapes
-
-STEP 6
-  action: Commit the stride change with the measured before and after, and push qwen4-pr.
-  files: ds4.c, crates/ds4-server/src/serve_cont.rs
+  action: Commit and push qwen4-pr.
+  files: the STEP 3 files and docs
   command: `git add -A && git commit -F -` then `git push origin qwen4-pr`
-  acceptance: `git log --oneline -1` shows the new commit and `git rev-list --left-right --count HEAD...origin/qwen4-pr` reads 0 0
+  acceptance: `git rev-list --left-right --count HEAD...origin/qwen4-pr` reads `0 0`
   on_fail: do not amend a pushed commit; add a follow-up
 
 The final commit of the unit ends with the trailer:
-Unit: 1 complete
+Unit: 2 complete
 
 ## 4. FACTS
 
-- paths: worktree = /data/ds4-dfm-rs-qwen4; lane = /app/qwen4-35B-art/hf/qwen4-v2/deploy/linux-x86_64-sm89; artifact = /app/qwen4-35B-art/hf/qwen4-v2/MQ-Q4K-SSD-PLE-BF16
-- paths: Spark worktree = ~/ds4-dfm-rs-qwen4 on gx10-e1d2 (192.168.1.91); Spark lane = ~/qwen4-art/deploy-linux-aarch64-sm121
-- installed: ds4-server (4070 lane) = lane bin/ds4-server, rebuilt from 7545373b
-- installed: ds4-server (Spark lane) = ~/qwen4-art/deploy-linux-aarch64-sm121/bin/ds4-server, same source, sm_121a
-- registered: open-grok models = ~/.opengrok/config.toml, entries qwen4-35b-a3b-ds4 (131072, port 8120) and qwen4-35b-a3b-spark (262144, 192.168.1.91:8121)
-- env: DS4_QWEN4_KV=q8_0, DS4_QWEN4_INDEX_KV=q8_0 (4070) or f32 (Spark), DS4_QWEN4_MOE_CACHE_MIB=3072 (4070) or 17280 (Spark), DS4_QWEN_PLE_CACHE_MB=512, DS4_QWEN_PREFILL_CHUNK=1024 at 128K
-- env: lane overrides = CTX, PREFILL, MOE_CACHE_MIB, PLE, PLE_DIR, PLE_CACHE_MIB, MTP_DRAFT, MAX_SEQS, TRACE, FAST=1
-- constraints: prefix-reuse partial is already passed by the launcher; the flag is not the problem
-- constraints: checkpoint slab is 32 slots at 64.03 MiB each and is fixed regardless of stride, so stride changes cost no memory
-- constraints: DS4_PARTIAL_CHECKPOINT_SLOTS=32 and DS4_PARTIAL_PERIODIC_TARGET=24 at ds4.c:47903-47904
-- constraints: never edit /data/ds4-dfm-rs (Gemma4, a different project)
-- constraints: Spark clock policy 300-2200 MHz is operator-owned; do not stop or restart nvidia-clocks.service
+- paths: worktree = /data/ds4-dfm-rs-qwen4; 4070 lane = /app/qwen4-35B-art/hf/qwen4-v2/deploy/linux-x86_64-sm89; artifact = /app/qwen4-35B-art/hf/qwen4-v2/MQ-Q4K-SSD-PLE-BF16
+- paths: extracted tower = /app/qwen4-35B-art/hf/qwen4-v2/mmproj-BF16.gguf; official tower = /app/qwen4-35B/models/mmproj-F16.gguf
+- paths: reference deployment = /app/qwen4-35B/start-qwen4-35b-a3b.sh (llama.cpp b12992, UD-IQ4_XS + engram PLE, port 8096); reference sources = /data/llama.cpp-b12992-src; release binaries = /data/llama.cpp-b12992/llama-b12992
+- paths: test images and scripts = /tmp/q4img (`stripes320.png`, `circle320.png`, `letters.png`, `photo.jpg`, `ask.py`)
+- installed: 4070 lane bin = lane `bin/ds4-server`, currently the `f2a7af1a` build; lane restarted without `VISION` after the session (original shape)
+- build: `make ds4-server -j8` (Rust host, reuses the native objects); `make ds4-server-c` builds the C host but it has no way to bind the Qwen tower
+- env: lane vision shape = `VISION=1`, pool 3072 at 128K q8_0 index, partial reuse dropped, MTP still on
+- constraints: vision and the 2 GiB partial-reuse checkpoint pool do not fit together at 128K; the launcher handles the pool choice
+- constraints: never edit /data/ds4-dfm-rs (Gemma4); one GPU job at a time (the reference server needs the whole card)
+- constraints: Spark lane `~/qwen4-art/deploy-linux-aarch64-sm121` still carries the old host; rebuild from this branch when the gate lands
 
 ## 5. OPEN
 
-- OPEN-1: Land the stride change and prove cached_tokens above 0 on a resend | owner: agent | blocked_by: nothing
-- OPEN-2: Explain why decode is 50 tok/s on filler prose and 20 tok/s on dense prose at the same context | owner: agent | blocked_by: OPEN-1
-- OPEN-3: Explain the 33 percent run-to-run spread at a steady 2177 MHz on the Spark | owner: agent | blocked_by: nothing
-- OPEN-4: Decide whether Spark serves BF16 or FP8 PLE; measured equal speed, FP8 saves 19 GiB | owner: operator | blocked_by: OPEN-3
+- OPEN-1: Qwen4-35B tower fidelity against llama.cpp b12992 | owner: agent | blocked_by: nothing
+- OPEN-2: Rebuild and install the Spark (sm_121a) lane from this branch, then repeat the four reference prompts there | owner: agent | blocked_by: OPEN-1
+- OPEN-3: Reconcile the min image budget (ds4 65536 px vs reference 8 tokens) once the tower reads correctly; token counts differ on small images | owner: agent | blocked_by: OPEN-1
+- OPEN-4: MTP draft chain still proposes one token (accepted-prefix catch-up for k drafts) | owner: agent | blocked_by: nothing
 - OPEN-5: Delete remote branch Qwen4 (afed8483) now that qwen4-pr is the reviewable history | owner: operator | blocked_by: operator approval
-- OPEN-6: The MTP drafter still proposes one token; the chain needs the accepted-prefix catch-up generalised to k drafts, per the agy consult recorded in this session | owner: agent | blocked_by: nothing
-- OPEN-7: tools/qwen4_35b/gemm_ceiling.cu is modified in the worktree and uncommitted (probe shapes widened to the decode regime) | owner: agent | blocked_by: nothing
 
 ## 6. STALENESS AND PROGRESS
 
-    git log --oneline 7545373bbd7dd6fc828e34054df62da819dec939..HEAD
     git log --oneline 7545373bbd7dd6fc828e34054df62da819dec939..HEAD
     git diff --stat 7545373bbd7dd6fc828e34054df62da819dec939..HEAD
     git log --grep "Unit: .* complete" 7545373bbd7dd6fc828e34054df62da819dec939..HEAD
