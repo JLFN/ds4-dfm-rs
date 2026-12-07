@@ -8,6 +8,13 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- Fixed the CUDA build. `make cuda`, `make cuda-spark` and `make -B` no
+  longer rebuild the three committed fixture harness binaries through the
+  builtin `cc` rule (the vq harness does not compile on x86), and the
+  recorded nvcc `-arch` is now a dependency of every CUDA object, so
+  switching cuda targets recompiles instead of linking objects from two
+  architectures. `cuda-spark` drops `-B` and stays incremental.
+
 - Added CUDA text serving for Qwen4-35B-A3B: a 40-block GDN and QSA hybrid
   with 256 routed experts streamed from a bounded device slot pool and a
   predictive-latent sidecar in BF16 or E4M3FN. On a 12 GiB RTX 4070 SUPER it

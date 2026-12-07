@@ -81,6 +81,14 @@ QWEN4_PLE_CUDA_OBJ := cuda/qwen4_ple.o
 DS4_CUDA_SUPPORT_OBJS := ds4_ple.o ds4_distributed.o ds4_cuda.o $(MMQ_OBJS) $(QWEN38_PLE_CUDA_OBJ) $(QWEN4_PLE_CUDA_OBJ)
 DS4_CUDA_CORE_OBJS := ds4.o $(DS4_CUDA_SUPPORT_OBJS)
 CORE_OBJS = $(DS4_CUDA_CORE_OBJS)
+# The compile line carries the recorded -arch, and make cannot see a variable
+# change, so the record file is the stamp: switching cuda-targets recompiles
+# every nvcc output instead of silently mixing sm_89 and sm_121 objects.
+# The cuda-* targets rewrite the record only when its content changes.
+.ds4-cuda-config.mk: ;
+CUDA_ARCH_OUTPUTS := ds4_cuda.o $(MMQ_OBJS) $(QWEN38_PLE_CUDA_OBJ) \
+	$(QWEN4_PLE_CUDA_OBJ) ds4_weight_server
+$(CUDA_ARCH_OUTPUTS): .ds4-cuda-config.mk
 CPU_CORE_OBJS = ds4_cpu.o ds4_ple.o ds4_distributed.o
 METAL_LDLIBS := $(LDLIBS)
 CUDA_EXTRA_BINS := ds4_weight_server
@@ -205,11 +213,13 @@ help:
 # pre-expanded NVCCFLAGS, where the parent's empty NVCC_ARCH_FLAGS would
 # erase it), so spark defines travel via NVCC_EXTRA_FLAGS instead.
 cuda-spark:
-	@printf '%s\n' '# written by make cuda-spark (see the config include note in Makefile)' 'CUDA_ARCH := sm_121' 'NVCC_EXTRA_FLAGS :=' > .ds4-cuda-config.mk
-	$(MAKE) -B ds4-eval ds4 ds4-server ds4-bench $(CUDA_EXTRA_BINS) CUDA_ARCH=sm_121 NVCC_EXTRA_FLAGS=""
+	@f=.ds4-cuda-config.mk; printf '%s\n' '# written by make cuda-spark (see the config include note in Makefile)' 'CUDA_ARCH := sm_121' 'NVCC_EXTRA_FLAGS :=' > $$f.tmp; \
+	cmp -s $$f.tmp $$f && rm -f $$f.tmp || mv $$f.tmp $$f
+	$(MAKE) ds4-eval ds4 ds4-server ds4-bench $(CUDA_EXTRA_BINS) CUDA_ARCH=sm_121 NVCC_EXTRA_FLAGS=""
 
 cuda-generic:
-	@printf '%s\n' '# written by make cuda-generic (see the config include note in Makefile)' 'CUDA_ARCH := native' > .ds4-cuda-config.mk
+	@f=.ds4-cuda-config.mk; printf '%s\n' '# written by make cuda-generic (see the config include note in Makefile)' 'CUDA_ARCH := native' > $$f.tmp; \
+	cmp -s $$f.tmp $$f && rm -f $$f.tmp || mv $$f.tmp $$f
 	$(MAKE) ds4-eval ds4 ds4-server ds4-bench $(CUDA_EXTRA_BINS) CUDA_ARCH=native
 
 cuda:
@@ -218,7 +228,8 @@ cuda:
 		echo "       or use make cuda-spark / make cuda-generic"; \
 		exit 2; \
 	fi
-	@printf '%s\n' '# written by make cuda (see the config include note in Makefile)' 'CUDA_ARCH := $(strip $(CUDA_ARCH))' > .ds4-cuda-config.mk
+	@f=.ds4-cuda-config.mk; printf '%s\n' '# written by make cuda (see the config include note in Makefile)' 'CUDA_ARCH := $(strip $(CUDA_ARCH))' > $$f.tmp; \
+	cmp -s $$f.tmp $$f && rm -f $$f.tmp || mv $$f.tmp $$f
 	$(MAKE) ds4-eval ds4 ds4-server ds4-bench $(CUDA_EXTRA_BINS) CUDA_ARCH="$(CUDA_ARCH)"
 
 ds4-c: ds4_cli.o linenoise.o $(CORE_OBJS)
@@ -340,6 +351,15 @@ DS4_RS_ROOT := $(abspath .)
 DS4_RS_LINK_OBJS := native/bridge/ds4_bridge.o $(CORE_OBJS)
 DS4_RS_SOURCES := Cargo.toml Cargo.lock $(shell find crates -type f -print) \
 	vendor/hf-chat-template/Cargo.toml $(shell find vendor/hf-chat-template/src -type f -print)
+# Prebuilt reference harnesses under crates/*/tests/fixtures are provenance:
+# the gates read the .txt/.f32/.blob they produced, never the binary. Because
+# find lists them as Rust-host prerequisites, a -B run would otherwise let the
+# builtin %: %.c rule rebuild them, and the vq harness does not compile on x86
+# (vq_fmt.h uses __fp16; its real regeneration line is in tests/vq.rs).
+FIXTURE_HARNESS_BINS := crates/ds4-core/tests/fixtures/engram/gen_engram_ref \
+	crates/ds4-core/tests/fixtures/sidecar/gen_fp4_ref \
+	crates/ds4-core/tests/fixtures/vq/gen_v2_ref
+$(FIXTURE_HARNESS_BINS): ;
 # Cargo does not fingerprint external link-object contents; include them in rustc metadata.
 DS4_RS_LINK_FINGERPRINT = $(shell cksum $(DS4_RS_LINK_OBJS) 2>/dev/null | cksum | awk '{print $$1}')
 # Cargo honors an externally supplied CARGO_TARGET_DIR. Copy the binary from
