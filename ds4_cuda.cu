@@ -37,6 +37,7 @@
 #include "ds4_weight_identity.h" /* rider #48: manifest content fingerprint */
 #include "ds4_mem_gov.h"      /* memgov D0b: epoch protocol primitives */
 #include "ds41_vq_fmt.h"      /* DQVL blob header/slot helpers for the vq-align copy */
+#include "ds4_qwen4_hvq.h"    /* Qwen4-35B hVQ plan sources (shared with ds4.c) */
 #include "cuda/q4_k.cuh"
 
 #ifndef M_PI
@@ -11277,6 +11278,7 @@ static int qwen4exp_qsa_gqa8_enabled(void) {
 
 #include "cuda/qwen4_qsa_mma.cuh"
 #include "cuda/qwen4_qsa_pv.cuh"
+#include "cuda/qwen4_hvq.cuh"
 
 static int qwen4exp_qsa_mma_enabled(void) {
     /* Default on: the score tile rounds the operands to f16, which moves the

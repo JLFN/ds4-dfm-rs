@@ -343,3 +343,4 @@ tests/naive_banks
 /graphify-rs-out/
 /.rag-index/
 /tests/gemma4_q8_down_gate
+/tests/test_qwen4_hvq

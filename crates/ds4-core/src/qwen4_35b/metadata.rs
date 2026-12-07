@@ -20,6 +20,10 @@ use crate::ValidateError;
 pub fn validate_metadata(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
     use crate::qwen4_35b::{HEADS_PER_NGRAM, NGRAM_SIZE, PLE_CONV_KERNEL, PLE_LAYER_ZERO_BASED};
 
+    if shape.variant == crate::shape::Variant::Qwen4_35B_Hvq {
+        validate_hvq(g, shape)?;
+    }
+
     let trunk = shape.n_layer;
     let embedded = trunk + shape.n_nextn_predict;
     let blocks = req_u32(g, "qwen4exp.block_count")?;
@@ -287,6 +291,61 @@ pub fn validate_metadata(g: &GgufFile, shape: &Shape) -> Result<(), ValidateErro
             ),
         ] {
             expect_u32(name, req_u32(g, key)?, want)?;
+        }
+    }
+    Ok(())
+}
+
+/// The hVQ metadata `vq-gguf emit` writes and a Route A patch copies beside
+/// the published keys: the variant word, the container version, the recipe,
+/// and the book map that links each GVQ1 header's id to its codebook tensor.
+///
+/// The map is the linkage the native binder resolves; the expert tensor names
+/// are fixed by the layout, and one book per stack and layer is the contract
+/// (gate and up share the `gate_up_proj` book because they read one input).
+pub fn validate_hvq(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
+    use crate::qwen4_35b::{claims_hvq, hvq_book_name, HVQ_FORMAT_VERSION, HVQ_RECIPE};
+
+    if !claims_hvq(g) {
+        return Err(ValidateError::Token("qwen4exp.variant is not hVQ"));
+    }
+    if g.get_u32("qwen4exp.format_version") != Some(HVQ_FORMAT_VERSION) {
+        return Err(ValidateError::Token("qwen4exp.format_version"));
+    }
+    if g.get_string("qwen4exp.recipe_id") != Some(HVQ_RECIPE) {
+        return Err(ValidateError::Token("qwen4exp.recipe_id"));
+    }
+    let bytes = g
+        .get_string("qwen4exp.codebooks")
+        .ok_or(ValidateError::Token("qwen4exp.codebooks"))?;
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|_| ValidateError::Token("qwen4exp.codebooks json"))?;
+    let map = value
+        .as_object()
+        .ok_or(ValidateError::Token("qwen4exp.codebooks object"))?;
+    let expect = 2 * (shape.n_layer as usize + 1);
+    if map.len() != expect {
+        return Err(ValidateError::TokenKey(
+            "qwen4exp.codebooks count",
+            map.len().to_string(),
+        ));
+    }
+    for (id, name) in map {
+        id.parse::<u32>()
+            .map_err(|_| ValidateError::TokenKey("qwen4exp.codebooks id", id.clone()))?;
+        if name.as_str().map_or(true, |n| !n.ends_with(".vq_codebook")) {
+            return Err(ValidateError::TokenKey(
+                "qwen4exp.codebooks name",
+                id.clone(),
+            ));
+        }
+    }
+    for il in 0..=shape.n_layer {
+        for stack in ["gate_up_proj", "down_proj"] {
+            let name = hvq_book_name(il, stack);
+            if !map.values().any(|v| v.as_str() == Some(name.as_str())) {
+                return Err(ValidateError::TokenKey("qwen4exp.codebooks missing", name));
+            }
         }
     }
     Ok(())

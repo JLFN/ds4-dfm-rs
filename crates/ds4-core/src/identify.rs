@@ -10,7 +10,7 @@ use std::path::Path;
 use crate::gguf::{GgufError, GgufFile};
 use crate::shape::{
     route_architecture, select_shape_from_metadata, shape_for_variant, ArchRoute, DeepSeekDims,
-    Shape,
+    Shape, Variant,
 };
 
 #[derive(Debug)]
@@ -177,6 +177,11 @@ pub fn route_architecture_gguf(g: &GgufFile) -> ArchRoute {
             ) {
                 (Some(layers), Some(experts)) => {
                     match crate::qwen4_35b::select_variant(layers, experts) {
+                        // The hVQ artifact keeps the architecture and the
+                        // geometry; its variant word is the discriminator.
+                        Some(Variant::Qwen4_35B) if crate::qwen4_35b::claims_hvq(g) => {
+                            ArchRoute::Fixed(Variant::Qwen4_35B_Hvq)
+                        }
                         Some(v) => ArchRoute::Fixed(v),
                         None => ArchRoute::Unsupported,
                     }
@@ -203,6 +208,10 @@ pub fn identify_file(g: &GgufFile) -> Result<Identified, IdentifyError> {
             ));
         }
     };
+    if shape.family == crate::ModelFamily::Qwen4 && shape.variant == Variant::Qwen4_35B_Hvq {
+        crate::qwen4_35b::metadata::validate_hvq(g, &shape)
+            .map_err(|e| IdentifyError::Artifact(e.token()))?;
+    }
     if shape.family == crate::ModelFamily::Hy4 {
         crate::hy4::validate(g).map_err(|e| IdentifyError::Artifact(e.token()))?;
     }

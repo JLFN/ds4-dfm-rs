@@ -140,6 +140,41 @@ admission quote. A short CLI run gathered 1,088 rows in 24 calls with 936
 4 KiB reads, and a 128K server request answered correctly with a 512 MiB
 cache.
 
+## hVQ variant
+
+The routed experts can ship as hVQ: one GVQ1 matrix per expert and projection
+(`model.layers.N.experts.E.{gate,up,down}_proj`, GGUF type `GVQ8`) linked to
+one E4M3 book per stack (`model.layers.N.experts.{gate_up,down}_proj.vq_codebook`,
+type `GVBC`). Gate and up share the `gate_up` book because the checkpoint
+stores them fused and the emitter partitions the fused stack at the expert's
+midpoint. The skeleton keeps the published `blk.N.*` names, the architecture
+stays `qwen4exp`, and the variant word separates the two artifacts:
+
+| Key | Value |
+| --- | --- |
+| `qwen4exp.variant` | `qwen4-35b-a3b-hvq` |
+| `qwen4exp.format_version` | 3 |
+| `qwen4exp.recipe_id` | `qwen4-35b-a3b-hvq` |
+| `qwen4exp.codebooks` | JSON map: book id to the book tensor name |
+
+hVQ is the only refit this family has; there is no separate VQ8 release.
+`Variant::Qwen4_35B_Hvq` is the engine contract
+(`crates/ds4-core/src/qwen4_35b.rs`), the layout and bind catalog replace the
+three Q4_K expert stacks with the 82 books and 31,488 matrices
+(`crates/ds4-core/src/qwen4_35b/layout.rs`, `bind.rs`), and the CUDA path
+restores a row per output with the container's own arithmetic: `w =
+bf16(gain * codeword)`, `x = bf16(x)`, f32 accumulation
+(`cuda/qwen4_hvq.cuh`). One launch covers gate and up, one covers down; the
+blocked tile GEMM is the next step, not the current one. The slot cache is
+disabled on this variant because its slot size is a Q4_K slice. The artifact
+is produced by `vq-tools` (`hvq/QWEN4-AGENTS.md`); until its layer-0 gate and
+an identical-resend serving check pass, the variant is a loader and kernel
+contract, not a qualified lane.
+
+Gates: `cargo test -p ds4-core --test qwen4_hvq` (variant and book map),
+`cargo test -p ds4-core --lib qwen4_35b` (layout and bind counts), and
+`make test-qwen4-hvq` (12- and 13-bit GEMV against the container reference).
+
 ## Rows still open
 
 1. PLE numerical gate: the 35B width (128-value rows, Q8_0 2048->8192 and

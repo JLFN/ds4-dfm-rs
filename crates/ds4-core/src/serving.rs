@@ -1867,6 +1867,7 @@ impl ServingCaps {
             Variant::Dots3NotePrev => "dots3-note",
             Variant::Qwen38FlashNext => "qwen4exp",
             Variant::Qwen4_35B => "qwen4exp-35b",
+            Variant::Qwen4_35B_Hvq => "qwen4exp-35b-hvq",
             Variant::Glm53Flash => "glm5-next",
             Variant::Glm53FlashVq => "GLM-5.3-Flash-VQ",
             Variant::Ling31FlashVq => "ling31_vq",
@@ -3081,6 +3082,7 @@ fn qualified_note(caps: ServingCaps) -> &'static str {
             "common UX baseline; configured values and verified combinations differ"
         }
         Variant::Qwen4_35B => "text lane served at 128K with the PLE sidecar; MTP, tools, streaming and multimodal unqualified",
+        Variant::Qwen4_35B_Hvq => "hVQ expert lane; decode, prefill and serving caps follow the plain Qwen4-35B contract until its own gates land",
         Variant::IQuestQ1 => "8K/two-bank thinking HTTP passed at chunk 128 with short prompts and MTP off/on (draft 3, margin 0); plan bounds stay unqualified because reasoning and margin are not represented; no-thinking output, other shapes and 512K remain unqualified",
         Variant::Mimo26Flash => {
             "512K serial text and 256K serial media/DFlash are prior gates. With MTP off, 256K two-bank text plus serial media passed bounded checks at chunk 2048 with Q8 repack off, including live partial reuse and restart disk continuation. 1M one-bank text passed a bounded 1,040,506-token prompt; two banks did not fit. 512K two-bank media exceeds Spark memory"

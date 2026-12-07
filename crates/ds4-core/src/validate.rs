@@ -2154,6 +2154,7 @@ pub fn dump_validate(path: &std::path::Path) -> String {
                         Variant::Dots3NotePrev => SHAPE_DOTS3_NOTE_PREV,
                         Variant::Qwen38FlashNext => SHAPE_QWEN38_FLASH_NEXT,
                         Variant::Qwen4_35B => SHAPE_QWEN4_35B,
+                        Variant::Qwen4_35B_Hvq => crate::shape::SHAPE_QWEN4_35B_HVQ,
                         Variant::Qwen35_27B => SHAPE_QWEN35,
                         Variant::Glm53Flash => SHAPE_GLM53_FLASH,
                         Variant::Glm53FlashVq => crate::shape::SHAPE_GLM53_VQ,

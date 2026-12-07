@@ -15,6 +15,24 @@ fn req(out: &mut Vec<BindName>, name: impl Into<String>) {
     });
 }
 
+/// The hVQ expert set: one GVQ1 matrix per expert and projection, linked to
+/// the stack's shared E4M3 book. Gate and up keep separate matrices even
+/// though the checkpoint stored them fused; `vq-gguf emit` partitions the
+/// fused stack at the expert's midpoint.
+fn hvq_experts(out: &mut Vec<BindName>, il: u32, experts: u32) {
+    for stack in ["gate_up_proj", "down_proj"] {
+        req(out, crate::qwen4_35b::hvq_book_name(il, stack));
+    }
+    for expert in 0..experts {
+        for projection in ["gate_proj", "up_proj", "down_proj"] {
+            req(
+                out,
+                crate::qwen4_35b::hvq_expert_name(il, expert, projection),
+            );
+        }
+    }
+}
+
 pub fn bind_names(shape: &Shape) -> Vec<BindName> {
     let mut out = Vec::new();
     req(&mut out, "token_embd.weight");
@@ -56,9 +74,13 @@ pub fn bind_names(shape: &Shape) -> Vec<BindName> {
 
         req(&mut out, format!("{p}.ffn_gate_inp.weight"));
         req(&mut out, format!("{p}.ffn_gate_inp_shexp.weight"));
-        req(&mut out, format!("{p}.ffn_gate_exps.weight"));
-        req(&mut out, format!("{p}.ffn_up_exps.weight"));
-        req(&mut out, format!("{p}.ffn_down_exps.weight"));
+        if shape.variant == crate::shape::Variant::Qwen4_35B_Hvq {
+            hvq_experts(&mut out, il, shape.n_expert);
+        } else {
+            req(&mut out, format!("{p}.ffn_gate_exps.weight"));
+            req(&mut out, format!("{p}.ffn_up_exps.weight"));
+            req(&mut out, format!("{p}.ffn_down_exps.weight"));
+        }
         req(&mut out, format!("{p}.ffn_gate_shexp.weight"));
         req(&mut out, format!("{p}.ffn_up_shexp.weight"));
         req(&mut out, format!("{p}.ffn_down_shexp.weight"));
@@ -82,4 +104,27 @@ pub fn bind_names(shape: &Shape) -> Vec<BindName> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shape::{SHAPE_QWEN4_35B, SHAPE_QWEN4_35B_HVQ};
+
+    #[test]
+    fn hvq_bind_replaces_the_three_stack_tensors() {
+        let plain = bind_names(&SHAPE_QWEN4_35B);
+        let hvq = bind_names(&SHAPE_QWEN4_35B_HVQ);
+        assert_eq!(plain.len(), 911);
+        assert_eq!(hvq.len(), 32_358);
+        assert!(hvq
+            .iter()
+            .all(|b| !b.name.ends_with("ffn_gate_exps.weight")));
+        assert!(hvq
+            .iter()
+            .any(|b| b.name == "model.layers.40.experts.255.down_proj"));
+        assert!(hvq
+            .iter()
+            .any(|b| b.name == "model.layers.40.experts.down_proj.vq_codebook"));
+    }
 }

@@ -60,7 +60,12 @@ impl ChatOptions {
             (id, None) if minimax_model(id) => "low",
             (id, None) if id == crate::Variant::Hy4FlashMxq as i32 => "no_think",
             // Qwen4's template accepts off for thinking-off and rejects none.
-            (id, None) if id == crate::Variant::Qwen4_35B as i32 => "off",
+            (id, None)
+                if id == crate::Variant::Qwen4_35B as i32
+                    || id == crate::Variant::Qwen4_35B_Hvq as i32 =>
+            {
+                "off"
+            }
             (id, Low) if id == crate::Variant::Hy4FlashMxq as i32 => "high",
             (_, None) => "none",
             (_, Low) => "low",

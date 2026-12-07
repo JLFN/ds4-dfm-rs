@@ -1543,6 +1543,7 @@ pub fn variant_from_bind_name(s: &str) -> Option<Variant> {
         // A bare name has no header to read; 3.8 is the default catalog.
         "qwen4exp" => Some(Variant::Qwen38FlashNext),
         "qwen4-35b" => Some(Variant::Qwen4_35B),
+        "qwen4-35b-hvq" => Some(Variant::Qwen4_35B_Hvq),
         "glm5-next" => Some(Variant::Glm53Flash),
         "k2-horizon" => Some(Variant::K2Horizon375B),
         "inkling" => Some(Variant::InklingSmall),

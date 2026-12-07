@@ -179,7 +179,7 @@ pub fn probe_vision_for(
     distributed: Option<&crate::DistributedConfig>,
     path: &str,
 ) -> Result<()> {
-    if shape.variant == Variant::Qwen4_35B {
+    if shape.variant == Variant::Qwen4_35B || shape.variant == Variant::Qwen4_35B_Hvq {
         qwen4_vision::probe(Path::new(path))
     } else {
         sibling::probe_vision_sidecar(shape, backend, distributed, path)
@@ -2241,7 +2241,10 @@ impl Model {
         let c_path = cstring_path(path)?;
         // Qwen4-35B ships its tower as an mmproj beside (or named by) the
         // model; the text GGUF has no vision tensors.
-        if identified.shape.variant == Variant::Qwen4_35B && tuning.vision_path.is_none() {
+        if (identified.shape.variant == Variant::Qwen4_35B
+            || identified.shape.variant == Variant::Qwen4_35B_Hvq)
+            && tuning.vision_path.is_none()
+        {
             tuning.vision_path =
                 qwen4_vision::discover(Path::new(path)).map(|p| p.to_string_lossy().into_owned());
         }
@@ -2346,7 +2349,8 @@ impl Model {
             });
         // The Qwen4 tower is the model's own; it takes the dedicated slot so
         // the generic encoder dispatch never sees it.
-        let qwen4_vision = identified.shape.variant == Variant::Qwen4_35B;
+        let qwen4_vision = identified.shape.variant == Variant::Qwen4_35B
+            || identified.shape.variant == Variant::Qwen4_35B_Hvq;
         let vision_ptr = vision_path
             .as_ref()
             .map(|path| path.as_ptr())

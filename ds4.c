@@ -74,6 +74,7 @@ typedef struct ds4_qwen_ple_cuda_handle ds4_qwen_ple_cuda_handle;
 #include "ds41_forward.h"
 #ifndef __APPLE__
 #include "ds4_glmvq.h"
+#include "ds4_qwen4_hvq.h"
 #endif
 #endif
 /* Declarations only: every build sizes Ling-3.1 banks by its latent layout. */
@@ -455,6 +456,9 @@ typedef enum {
     DS4_VARIANT_XING41_VQ       = 28,
     /* Mirrors the Rust Variant::Qwen4_35B (crates/ds4-core/src/shape.rs). */
     DS4_VARIANT_QWEN4_35B       = 29,
+    /* The same graph with the routed experts stored as GVQ1 matrices and
+     * shared E4M3 books (the hVQ refit); mirrors Rust Qwen4_35B_Hvq. */
+    DS4_VARIANT_QWEN4_35B_HVQ   = 30,
 } ds4_variant;
 
 typedef struct {
@@ -3242,6 +3246,11 @@ static void model_apply_host_shape(void) {
     case DS4_VARIANT_QWEN4_35B:
         g_ds4_shape = DS4_SHAPE_QWEN4_35B;
         break;
+    case DS4_VARIANT_QWEN4_35B_HVQ:
+        g_ds4_shape = DS4_SHAPE_QWEN4_35B;
+        g_ds4_shape.variant = DS4_VARIANT_QWEN4_35B_HVQ;
+        g_ds4_shape.name = "Qwen4-35B-A3B-hVQ";
+        break;
     case DS4_VARIANT_GLM53_FLASH:
         g_ds4_shape = DS4_SHAPE_GLM53_FLASH;
         break;
@@ -5812,6 +5821,11 @@ typedef struct {
     ds4_tensor *ffn_gate_exps;
     ds4_tensor *ffn_up_exps;
     ds4_tensor *ffn_down_exps;
+    /* Qwen4-35B hVQ: one GVQ1 matrix per expert and projection plus the
+     * stack books. Bound by weights_bind_qwen4_hvq into the model-wide plan;
+     * the three Q4_K stacks above stay NULL on that variant. */
+    ds4_tensor *hvq_book_gate_up;
+    ds4_tensor *hvq_book_down;
     ds4_tensor *ffn_gate_shexp;
     ds4_tensor *ffn_up_shexp;
     ds4_tensor *ffn_down_shexp;
@@ -6107,6 +6121,11 @@ typedef struct {
     /* Qwen4-35B bounded routed-expert cache, owned by the engine; NULL when
      * DS4_QWEN4_MOE_CACHE_MIB is unset. */
     struct ds4_qwen4_cache *qwen4_cache;
+    /* Qwen4-35B hVQ: the device plan of GVQ1 pointers, one entry per layer.
+     * Built once at bind; NULL on every other variant. */
+#if !defined(DS4_NO_GPU) && !defined(__APPLE__)
+    ds4_gpu_tensor *qwen4_hvq_plan;
+#endif
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__)
     ds4_gvq_model *glmvq_gpu;
 #endif
@@ -7532,6 +7551,30 @@ static void weights_validate_qwen4exp_vision(
                          DS4_N_EMBD, 0u, 0u);
 }
 
+/* The hVQ layer keeps the router and shared expert and replaces only the
+ * routed stacks; the GVQ1 matrices themselves are checked while the device
+ * plan is built. */
+static void weights_validate_qwen4_35b_hvq(
+        const ds4_layer_weights *l) {
+    if (l->ffn_gate_exps || l->ffn_up_exps || l->ffn_down_exps) {
+        ds4_die("Qwen4 hVQ keeps Q4_K expert stacks");
+    }
+    tensor_expect_layout(l->hvq_book_gate_up, DS4_TENSOR_GLM_BOOK, 2,
+                         8, 8192, 0);
+    tensor_expect_layout(l->hvq_book_down, DS4_TENSOR_GLM_BOOK, 2,
+                         8, 8192, 0);
+    tensor_expect_qwen4exp_plain(l->ffn_gate_inp, 2,
+                                 DS4_N_EMBD, DS4_N_EXPERT, 0);
+    tensor_expect_qwen4exp_matrix(l->ffn_gate_shexp, 2,
+                                  DS4_N_EMBD, DS4_N_FF_SHEXP, 0);
+    tensor_expect_qwen4exp_matrix(l->ffn_up_shexp, 2,
+                                  DS4_N_EMBD, DS4_N_FF_SHEXP, 0);
+    tensor_expect_qwen4exp_matrix(l->ffn_down_shexp, 2,
+                                  DS4_N_FF_SHEXP, DS4_N_EMBD, 0);
+    tensor_expect_qwen4exp_plain(l->ffn_shexp_gate_inp, 2,
+                                 DS4_N_EMBD, 1, 0);
+}
+
 /* Qwen4-35B layout: the upstream qwen4exp contract.  The final HC head
  * replaces output_norm, there is no input mixer, the expert-down tensor is
  * single (no Q5_0 tail), and the embedded nextn block carries its own
@@ -7559,7 +7602,10 @@ static void weights_validate_qwen4_35b_layout(
             weights_validate_qwen4exp_qsa(&l->qwen_qsa);
         else
             weights_validate_qwen4exp_linear_attention(&l->qwen_linear_attn);
-        weights_validate_qwen4exp_moe(l, false);
+        if (DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B_HVQ)
+            weights_validate_qwen4_35b_hvq(l);
+        else
+            weights_validate_qwen4exp_moe(l, false);
         weights_validate_qwen4exp_hc(&l->qwen_ffn_hc, true);
         if (il == 1u) weights_validate_qwen4_35b_ple(&l->qwen_ple);
     }
@@ -7567,7 +7613,10 @@ static void weights_validate_qwen4_35b_layout(
     const ds4_layer_weights *mtp = &w->qwen_mtp;
     weights_validate_qwen4exp_hc(&mtp->qwen_attn_hc, true);
     weights_validate_qwen4exp_qsa(&mtp->qwen_qsa);
-    weights_validate_qwen4exp_moe(mtp, true);
+    if (DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B_HVQ)
+        weights_validate_qwen4_35b_hvq(mtp);
+    else
+        weights_validate_qwen4exp_moe(mtp, true);
     weights_validate_qwen4exp_hc(&mtp->qwen_ffn_hc, true);
     tensor_expect_qwen4exp_matrix(w->qwen_mtp_eh_proj, 2, em, 2u * em, 0);
     tensor_expect_qwen4exp_plain(w->qwen_mtp_enorm, 1, em, 0, 0);
@@ -10360,11 +10409,22 @@ static void weights_bind_qwen4_35b_layer(
     ds4_tensor *shexp_gate =
         required_tensorf(m, "blk.%u.ffn_gate_inp_shexp.weight", il);
     l->ffn_shexp_gate_inp = QWEN4_VIEW(w, shexp_gate, 2, hidden, 1);
-    l->ffn_gate_exps = required_tensorf(m, "blk.%u.ffn_gate_exps.weight", il);
-    l->ffn_up_exps = required_tensorf(m, "blk.%u.ffn_up_exps.weight", il);
-    l->ffn_down_exps = required_tensorf(m, "blk.%u.ffn_down_exps.weight", il);
-    l->ffn_down_exps_tail = NULL;
-    l->ffn_gate_shexp = required_tensorf(m, "blk.%u.ffn_gate_shexp.weight", il);
+    if (DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B_HVQ) {
+        /* The hVQ artifact replaces the three Q4_K stacks with per-expert
+         * GVQ1 matrices; the plan binder below resolves them. */
+        l->ffn_gate_exps = NULL;
+        l->ffn_up_exps = NULL;
+        l->ffn_down_exps = NULL;
+        l->hvq_book_gate_up = required_tensorf(
+            m, "model.layers.%u.experts.gate_up_proj.vq_codebook", il);
+        l->hvq_book_down = required_tensorf(
+            m, "model.layers.%u.experts.down_proj.vq_codebook", il);
+    } else {
+        l->ffn_gate_exps = required_tensorf(m, "blk.%u.ffn_gate_exps.weight", il);
+        l->ffn_up_exps = required_tensorf(m, "blk.%u.ffn_up_exps.weight", il);
+        l->ffn_down_exps = required_tensorf(m, "blk.%u.ffn_down_exps.weight", il);
+    }
+    l->ffn_down_exps_tail = NULL;    l->ffn_gate_shexp = required_tensorf(m, "blk.%u.ffn_gate_shexp.weight", il);
     l->ffn_up_shexp = required_tensorf(m, "blk.%u.ffn_up_shexp.weight", il);
     l->ffn_down_shexp = required_tensorf(m, "blk.%u.ffn_down_shexp.weight", il);
 
@@ -10397,10 +10457,112 @@ static void weights_bind_qwen4_35b_layer(
     }
 }
 
+#if !defined(DS4_NO_GPU) && !defined(__APPLE__)
+static uint64_t qwen4_hvq_u64(const uint8_t *p) {
+    uint64_t v;
+    memcpy(&v, p, sizeof v);
+    return v;
+}
+
+static uint32_t qwen4_hvq_u32(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, sizeof v);
+    return v;
+}
+
+/* Read one GVQ1 header from the host map and hold the payload spans the
+ * device plan needs. The header is the source of the layout: the tensor dims
+ * only name the logical matrix, while the spans and the index width come from
+ * this record. */
+static void qwen4_hvq_header(
+        const ds4_model   *m,
+        const ds4_tensor  *t,
+        uint32_t           rows,
+        uint32_t           cols,
+        ds4_qwen4_hvq_source *s) {
+    const uint8_t *h = (const uint8_t *)m->map + t->abs_offset;
+    if (t->bytes < 128u || memcmp(h, "GVQ1", 4u) != 0 ||
+        h[4] != 1u || h[5] != 0u || h[7] != 8u ||
+        (h[6] != 12u && h[6] != 13u) ||
+        qwen4_hvq_u32(h + 8u) != rows ||
+        qwen4_hvq_u32(h + 12u) != cols ||
+        qwen4_hvq_u32(h + 20u) != 1u) {
+        ds4_die("Qwen4 hVQ matrix header");
+    }
+    s->offset = t->abs_offset;
+    s->bytes = t->bytes;
+    s->gain_rel = qwen4_hvq_u64(h + 32u);
+    s->main_rel = qwen4_hvq_u64(h + 40u);
+    s->plane_rel = qwen4_hvq_u64(h + 48u);
+    s->rows = rows;
+    s->cols = cols;
+    s->k = qwen4_hvq_u32(h + 16u);
+    if (s->gain_rel != 128u || s->k != 8192u ||
+        s->main_rel + (uint64_t)rows * ((uint64_t)cols * 3u / 16u) > t->bytes ||
+        (h[6] == 13u) != (s->plane_rel != 0u) ||
+        (s->plane_rel &&
+         s->plane_rel + (uint64_t)rows * ((uint64_t)cols / 64u) > t->bytes)) {
+        ds4_die("Qwen4 hVQ matrix span");
+    }
+}
+
+/* Build the one device plan of GVQ1 pointers. The matrices are the
+ * emitter's names under the checkpoint spelling (`model.layers.N.experts`),
+ * while the untouched skeleton keeps the published `blk.N.*` names. */
+static void weights_bind_qwen4_hvq(ds4_weights *w, const ds4_model *m) {
+    const uint32_t layers = DS4_N_LAYER + 1u;
+    const uint32_t count = layers * (2u + 3u * DS4_N_EXPERT);
+    ds4_qwen4_hvq_source *sources = xcalloc(count, sizeof(*sources));
+    uint32_t n = 0u;
+    for (uint32_t il = 0; il < layers; il++) {
+        const ds4_layer_weights *l =
+            il < DS4_N_LAYER ? &w->layer[il] : &w->qwen_mtp;
+        for (uint32_t b = 0u; b < 2u; b++) {
+            ds4_tensor *book = b ? l->hvq_book_down : l->hvq_book_gate_up;
+            tensor_expect_layout(book, DS4_TENSOR_GLM_BOOK, 2, 8, 8192, 0);
+            sources[n].offset = book->abs_offset;
+            sources[n].bytes = book->bytes;
+            sources[n].layer = il;
+            sources[n].kind = b + 1u;
+            n++;
+        }
+        for (uint32_t e = 0u; e < DS4_N_EXPERT; e++) {
+            for (uint32_t p = 0u; p < 3u; p++) {
+                static const char *const names[3] = {
+                    "gate_proj", "up_proj", "down_proj",
+                };
+                const uint32_t cols = p == 2u ? DS4_N_FF_EXP : DS4_N_EMBD;
+                const uint32_t rows = p == 2u ? DS4_N_EMBD : DS4_N_FF_EXP;
+                char name[96];
+                snprintf(name, sizeof name,
+                         "model.layers.%u.experts.%u.%s", il, e, names[p]);
+                ds4_tensor *t = required_tensor(m, name);
+                tensor_expect_layout(t, DS4_TENSOR_GLM_VQ, 2, cols, rows, 0);
+                qwen4_hvq_header(m, t, rows, cols, &sources[n]);
+                sources[n].layer = il;
+                sources[n].expert = e;
+                sources[n].proj = p;
+                sources[n].kind = 0u;
+                n++;
+            }
+        }
+    }
+    if (n != count) {
+        free(sources);
+        ds4_die("Qwen4 hVQ source count");
+    }
+    const int ok = ds4_gpu_qwen4_hvq_plan(
+        &w->qwen4_hvq_plan, m->map, m->size, sources, count, layers);
+    free(sources);
+    if (!ok) {
+        ds4_die("Qwen4 hVQ plan binding failed");
+    }
+}
+#endif
+
 /* The embedded nextn block: blk.N is a full trunk block and the
  * blk.N.nextn.* tensors carry the input fusion and the head mixer. */
-static void weights_bind_qwen4_35b_mtp(
-        ds4_weights     *w,
+static void weights_bind_qwen4_35b_mtp(        ds4_weights     *w,
         const ds4_model *m) {
     const uint32_t il = DS4_N_LAYER;
     const uint64_t hidden = DS4_N_EMBD;
@@ -10437,6 +10599,13 @@ static void weights_bind_qwen4_35b(
         weights_bind_qwen4_35b_layer(w, &w->layer[il], m, il);
     weights_bind_qwen4_35b_layer(w, &w->qwen_mtp, m, DS4_N_LAYER);
     weights_bind_qwen4_35b_mtp(w, m);
+    if (DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B_HVQ) {
+#if !defined(DS4_NO_GPU) && !defined(__APPLE__)
+        weights_bind_qwen4_hvq(w, m);
+#else
+        ds4_die("Qwen4-35B hVQ requires CUDA");
+#endif
+    }
     /* The 35B text GGUF has no vision tower; its mmproj is a sidecar that
      * Phase 4 wires separately. */
     if (model_find_tensor(m, "vision.patch_embed.weight"))
@@ -11903,6 +12072,7 @@ static void weights_free(ds4_weights *w) {
     ds4_gpu_gvq_unbind(w->glmvq_gpu);
     if (w->xing) ds4_gpu_xing41_unbind(w->xing->device);
     if (w->ernie) ds4_gpu_ernie55_unbind(w->ernie->device);
+    ds4_gpu_tensor_free(w->qwen4_hvq_plan);
 #endif
     if (w->ernie) free(w->ernie->embed);
     free(w->xing);
@@ -26797,6 +26967,9 @@ typedef struct {
     bool tail_fused;
     /* Borrowed from the engine; NULL unless the decode cache lane is on. */
     struct ds4_qwen4_cache *cache;
+    /* Borrowed from the weights on the hVQ variant: one device entry per
+     * layer with the GVQ1 pointers; NULL on every other artifact. */
+    const ds4_gpu_tensor *hvq_plan;
     uint64_t bytes;
 } ds4_qwen_moe_ws;
 
@@ -27012,6 +27185,20 @@ static bool qwen4exp_row_stable_matmul_tensor(
         out, model, weight, in_dim, out_dim, x, n_tokens);
 }
 
+/* hVQ expert down: the weighted SwiGLU rows are the assignment-major input
+ * the GVQ1 kernel reads, one id per assignment. */
+static bool qwen4exp_moe_down_hvq(
+        ds4_qwen_moe_ws *ws,
+        uint32_t         il,
+        uint32_t         n_tokens) {
+    const uint64_t assignments = (uint64_t)n_tokens * ws->n_used;
+    return assignments <= UINT32_MAX &&
+        ds4_gpu_qwen4_hvq_down_tensor(
+            ws->routed_down, ws->routed_mid, ws->selected, ws->hvq_plan,
+            il, ws->expert_ff, ws->hidden_size,
+            (uint32_t)assignments) != 0;
+}
+
 static bool qwen4exp_moe_prepare(
         ds4_qwen_moe_ws       *ws,
         const ds4_model       *model,
@@ -27023,11 +27210,16 @@ static bool qwen4exp_moe_prepare(
         bool                   defer_main,
         bool                   fuse_tail,
         uint32_t               il) {
-    if (!ws || !model || !layer || !input || !output || n_tokens == 0u ||
+    if (!ws) {
+        return false;
+    }
+    const bool hvq = ws->hvq_plan != NULL;
+    if (!model || !layer || !input || !output || n_tokens == 0u ||
         n_tokens > ws->capacity ||
         ds4_gpu_tensor_ptr(input) == ds4_gpu_tensor_ptr(output) ||
-        !layer->ffn_gate_inp || !layer->ffn_gate_exps ||
-        !layer->ffn_up_exps || !layer->ffn_down_exps ||
+        !layer->ffn_gate_inp ||
+        (!hvq && (!layer->ffn_gate_exps ||
+                  !layer->ffn_up_exps || !layer->ffn_down_exps)) ||
         !layer->ffn_gate_shexp ||
         !layer->ffn_up_shexp || !layer->ffn_down_shexp ||
         !layer->ffn_shexp_gate_inp) {
@@ -27035,9 +27227,11 @@ static bool qwen4exp_moe_prepare(
     }
     const uint32_t hidden = (uint32_t)layer->ffn_gate_inp->dim[0];
     const uint32_t n_expert = (uint32_t)layer->ffn_gate_inp->dim[1];
-    const uint32_t expert_ff = (uint32_t)layer->ffn_gate_exps->dim[1];
-    const uint32_t main_dim = (uint32_t)layer->ffn_down_exps->dim[0];
-    const bool has_tail = layer->ffn_down_exps_tail != NULL;
+    const uint32_t expert_ff = hvq
+        ? ws->expert_ff : (uint32_t)layer->ffn_gate_exps->dim[1];
+    const uint32_t main_dim = hvq
+        ? expert_ff : (uint32_t)layer->ffn_down_exps->dim[0];
+    const bool has_tail = !hvq && layer->ffn_down_exps_tail != NULL;
     const uint32_t tail_dim = has_tail
         ? (uint32_t)layer->ffn_down_exps_tail->dim[0] : 0u;
     const uint32_t shared_ff = (uint32_t)layer->ffn_gate_shexp->dim[1];
@@ -27051,31 +27245,35 @@ static bool qwen4exp_moe_prepare(
         layer->ffn_down_exps_tail->type == DS4_TENSOR_Q5_0;
     const bool q8_tail = has_tail &&
         layer->ffn_down_exps_tail->type == DS4_TENSOR_Q8_0;
-    if (hidden != ws->hidden_size || n_expert != ws->n_expert ||
-        expert_ff != ws->expert_ff || shared_ff != ws->shared_ff ||
-        layer->ffn_gate_exps->type != layer->ffn_up_exps->type ||
-        (has_tail
-            ? ((!q5_tail && !q8_tail) ||
-               main_dim + tail_dim != expert_ff || tail_dim % 32u != 0u)
-            : main_dim != expert_ff) ||
-        layer->ffn_gate_exps->dim[0] != hidden ||
-        layer->ffn_gate_exps->dim[2] != n_expert ||
-        layer->ffn_up_exps->dim[0] != hidden ||
-        layer->ffn_up_exps->dim[1] != expert_ff ||
-        layer->ffn_up_exps->dim[2] != n_expert ||
-        layer->ffn_down_exps->dim[1] != hidden ||
-        layer->ffn_down_exps->dim[2] != n_expert ||
-        (has_tail &&
-         (layer->ffn_down_exps_tail->dim[1] != hidden ||
-          layer->ffn_down_exps_tail->dim[2] != n_expert)) ||
-        layer->ffn_up_shexp->dim[0] != hidden ||
-        layer->ffn_up_shexp->dim[1] != shared_ff ||
-        layer->ffn_down_shexp->dim[0] != shared_ff ||
-        layer->ffn_down_shexp->dim[1] != hidden ||
-        layer->ffn_shexp_gate_inp->dim[0] != hidden ||
-        layer->ffn_shexp_gate_inp->dim[1] != 1u ||
-        assignments > UINT32_MAX || routed_count > UINT32_MAX ||
-        shared_count > UINT32_MAX || output_count > UINT32_MAX) {
+    bool shape_ok = hidden == ws->hidden_size && n_expert == ws->n_expert &&
+        expert_ff == ws->expert_ff && shared_ff == ws->shared_ff &&
+        layer->ffn_up_shexp->dim[0] == hidden &&
+        layer->ffn_up_shexp->dim[1] == shared_ff &&
+        layer->ffn_down_shexp->dim[0] == shared_ff &&
+        layer->ffn_down_shexp->dim[1] == hidden &&
+        layer->ffn_shexp_gate_inp->dim[0] == hidden &&
+        layer->ffn_shexp_gate_inp->dim[1] == 1u &&
+        assignments <= UINT32_MAX && routed_count <= UINT32_MAX &&
+        shared_count <= UINT32_MAX && output_count <= UINT32_MAX;
+    if (!hvq) {
+        shape_ok = shape_ok &&
+            layer->ffn_gate_exps->type == layer->ffn_up_exps->type &&
+            (has_tail
+                ? ((!q5_tail && !q8_tail) ||
+                   main_dim + tail_dim != expert_ff || tail_dim % 32u != 0u)
+                : main_dim == expert_ff) &&
+            layer->ffn_gate_exps->dim[0] == hidden &&
+            layer->ffn_gate_exps->dim[2] == n_expert &&
+            layer->ffn_up_exps->dim[0] == hidden &&
+            layer->ffn_up_exps->dim[1] == expert_ff &&
+            layer->ffn_up_exps->dim[2] == n_expert &&
+            layer->ffn_down_exps->dim[1] == hidden &&
+            layer->ffn_down_exps->dim[2] == n_expert &&
+            (!has_tail ||
+             (layer->ffn_down_exps_tail->dim[1] == hidden &&
+              layer->ffn_down_exps_tail->dim[2] == n_expert));
+    }
+    if (!shape_ok) {
         return false;
     }
 
@@ -27092,8 +27290,8 @@ static bool qwen4exp_moe_prepare(
      * shared with another bank, keeps the resident map path -- the same
      * small-batch rule llama.cpp applies (docs/moe-cache.md). */
     bool slot_weights = false;
-    if (ws->cache && n_tokens <= ws->cache->max_rows && !route_ready &&
-        !defer_main && il < ws->cache->n_layer) {
+    if (!hvq && ws->cache && n_tokens <= ws->cache->max_rows &&
+        !route_ready && !defer_main && il < ws->cache->n_layer) {
         slot_weights =
             qwen4_cache_route(ws->cache, il, ws->selected, n_tokens);
         if (!slot_weights) {
@@ -27106,7 +27304,11 @@ static bool qwen4exp_moe_prepare(
             }
         }
     }
-    const bool gate_up_ok = slot_weights
+    const bool gate_up_ok = hvq
+        ? ds4_gpu_qwen4_hvq_gate_up_tensor(
+              ws->routed_gate, ws->routed_up, input, ws->selected,
+              ws->hvq_plan, il, hidden, expert_ff, n_tokens, n_used) != 0
+        : slot_weights
         ? ds4_gpu_qwen4_moe_gate_up_slots_tensor(
               ws->routed_gate, ws->routed_up, input, ws->cache->slot_ids,
               ws->cache->gate, ws->cache->up, /*layer=*/0u, ws->cache->slots,
@@ -27126,7 +27328,7 @@ static bool qwen4exp_moe_prepare(
     }
     /* Prefill widths quantize the weighted SwiGLU straight into the fused
      * expert-down; every other path materializes routed_mid first. */
-    if (!slot_weights && !defer_main && fuse_tail &&
+    if (!hvq && !slot_weights && !defer_main && fuse_tail &&
         qwen4exp_moe_down_swiglu_fused(ws, model, layer, n_tokens)) {
         return true;
     }
@@ -27137,6 +27339,8 @@ static bool qwen4exp_moe_prepare(
     }
     return defer_main
         ? qwen4exp_moe_pack_main(ws, layer, n_tokens)
+        : hvq
+        ? qwen4exp_moe_down_hvq(ws, il, n_tokens)
         : qwen4exp_moe_down_main(ws, model, layer, n_tokens, fuse_tail,
                                  slot_weights, il);
 }
@@ -27180,6 +27384,7 @@ static bool qwen4exp_moe_tail(
         const ds4_model       *model,
         const ds4_layer_weights *layer,
         uint32_t               n_tokens) {
+    if (ws->hvq_plan) return true;
     if (ws->tail_fused || !layer->ffn_down_exps_tail) return true;
     const uint32_t hidden = (uint32_t)layer->ffn_gate_inp->dim[0];
     const uint32_t n_expert = (uint32_t)layer->ffn_gate_inp->dim[1];
@@ -28448,6 +28653,9 @@ static bool qwen4exp_graph_alloc(ds4_qwen_gpu_graph *graph,
         return false;
     }
     graph->moe_ws.cache = weights->qwen4_cache;
+#if !defined(DS4_NO_GPU) && !defined(__APPLE__)
+    graph->moe_ws.hvq_plan = weights->qwen4_hvq_plan;
+#endif
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         const bool ok = ds4_qwen4exp_layer_is_full_attention(il)
             ? qwen4exp_qsa_state_alloc(
@@ -75539,7 +75747,8 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
          * forward reads through this map.  Distinct from the encoder slot
          * below so no V4.1/GLM dispatch can claim it. */
         if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_QWEN4 ||
-            DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B ||
+            (DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B &&
+             DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B_HVQ) ||
             e->backend != DS4_BACKEND_CUDA ||
             opt->distributed.role != DS4_DISTRIBUTED_NONE || load_slice) {
             fprintf(stderr,
@@ -76249,7 +76458,8 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
         /* Phase 5: the routed-expert cache is opt-in and Qwen4-35B-only.
          * The knob sizes a per-layer device pool; the experts stay in the
          * host map, so this allocation is the whole VRAM cost. */
-        if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4) {
+        if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4 &&
+            DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B_HVQ) {
             const uint64_t qwen4_cache_bytes = qwen4_moe_cache_bytes();
             if (qwen4_cache_bytes > 0) {
                 e->qwen4_cache = qwen4_cache_create(

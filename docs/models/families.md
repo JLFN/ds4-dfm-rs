@@ -127,7 +127,11 @@ Qwen4-35B-A3B is a separate entry: it shares the `qwen4exp` GGUF naming but
 has its own family, shape and validator (40 blocks, 256 experts top-8 at
 width 512, 30 GDN and 10 QSA blocks, hidden 2,048). Its artifact and limits
 are in [the family page](qwen4-35b.md); Qwen3.8 behavior, including its
-`qwen4exp` derivative lanes, is unchanged by it.
+`qwen4exp` derivative lanes, is unchanged by it. The same graph also has an
+hVQ variant whose routed experts are GVQ1 matrices and shared E4M3 books;
+the architecture word stays `qwen4exp` and `qwen4exp.variant` selects the
+refit. The engine contract is landed and the artifact is gated on the
+toolkit's layer-0 verdict.
 
 For the optional FP8 PLE sidecar with the existing base and
 [Uncensored](https://huggingface.co/Baekpica/Qwen3.8-Flash-Next-Uncensored-Mixed-Quant-SSD-PLE-GGUF)

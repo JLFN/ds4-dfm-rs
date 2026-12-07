@@ -146,6 +146,13 @@ pub enum Variant {
     Ernie55FlashPreviewVq = 27,
     Xing41PreviewVq = 28,
     Qwen4_35B = 29,
+    /// The same Qwen4-35B-A3B graph with the routed experts stored as GVQ1
+    /// index blobs and shared E4M3 books (the hVQ refit). One family, two
+    /// artifact contracts: the GGUF architecture stays `qwen4exp`, and the
+    /// `qwen4exp.variant` word separates the plain and hVQ files. There is no
+    /// separate VQ8 release; hVQ is the only refit this family ships.
+    #[allow(non_camel_case_types)]
+    Qwen4_35B_Hvq = 30,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -438,6 +445,7 @@ pub fn shape_for_variant(v: Variant) -> Shape {
         Variant::Dots3NotePrev => SHAPE_DOTS3_NOTE_PREV,
         Variant::Qwen38FlashNext => SHAPE_QWEN38_FLASH_NEXT,
         Variant::Qwen4_35B => SHAPE_QWEN4_35B,
+        Variant::Qwen4_35B_Hvq => SHAPE_QWEN4_35B_HVQ,
         Variant::Glm53Flash => SHAPE_GLM53_FLASH,
         Variant::Glm53FlashVq => SHAPE_GLM53_VQ,
         Variant::K2Horizon375B => SHAPE_K2_HORIZON_375B,
@@ -1193,6 +1201,16 @@ pub const SHAPE_QWEN4_35B: Shape = Shape {
     rope_yarn_beta_slow: 0.0,
     compress_rope_freq_base: 0.0,
     rope_orig_ctx: 1_048_576,
+};
+
+/// Qwen4-35B-A3B hVQ: the same graph, with the 82 routed-expert stacks stored
+/// as GVQ1 matrices linked to per-stack E4M3 books instead of Q4_K stacks.
+/// The architecture word and every other tensor stay the published GGUF's,
+/// so the variant is the only identification difference.
+pub const SHAPE_QWEN4_35B_HVQ: Shape = Shape {
+    name: "Qwen4-35B-A3B-hVQ",
+    variant: Variant::Qwen4_35B_Hvq,
+    ..SHAPE_QWEN4_35B
 };
 
 /// Prism Bonsai 2 27B (qwen35). A dense trunk: 3 of every 4 layers are gated

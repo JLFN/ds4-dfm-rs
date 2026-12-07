@@ -90,3 +90,14 @@ STEP 4
     git log --oneline 7545373bbd7dd6fc828e34054df62da819dec939..HEAD
     git diff --stat 7545373bbd7dd6fc828e34054df62da819dec939..HEAD
     git log --grep "Unit: .* complete" 7545373bbd7dd6fc828e34054df62da819dec939..HEAD
+
+## 7. hVQ RUNTIME UNIT (2026-12-07, in progress)
+
+- unit: Qwen4-35B-A3B hVQ runtime support (engine side; the artifact is produced by the toolkit session in /data/VQ_tools).
+- contract: arch `qwen4exp`, `qwen4exp.variant = qwen4-35b-a3b-hvq`, `qwen4exp.format_version = 3`, `qwen4exp.recipe_id = qwen4-35b-a3b-hvq`, `qwen4exp.codebooks` map. No VQ8 base release.
+- landed Rust: `Variant::Qwen4_35B_Hvq = 30` and `SHAPE_QWEN4_35B_HVQ` (shape.rs); identify/route (identify.rs); hVQ metadata and book-map validation (qwen4_35b/metadata.rs); 82 books + 31,488 GVQ1 matrices in bind/layout; serving/changelog/model-page text. Gates: `cargo test -p ds4-core --test qwen4_hvq`, `cargo test -p ds4-core --lib qwen4_35b`, `./ds4 --layout qwen4-35b-hvq` (32,358 specs).
+- landed native: `DS4_VARIANT_QWEN4_35B_HVQ = 30` and the shape case; `ds4_qwen4_hvq.h` source/plan API; `cuda/qwen4_hvq.cuh` (plan builder, gate/up and down row kernels); binder and validator branches; MoE forward branch in `qwen4exp_moe_prepare`; slot cache disabled on the variant; graph carries the plan. Gate: `make test-qwen4-hvq` (both bit widths vs the container reference). `make ds4-server` and `make ds4` link.
+- verified 2026-12-07: plain Qwen4 artifact still `--identify`/`--validate` ok; `cargo check --workspace --all-targets` clean; `cargo test -p ds4-core` 821 passed, 16 ignored, with two unrelated failures on this host: `minimax_h3::render::tests::mux_pipe_lifetimes` (child exit 101) and `ds4-server cache_identity::tests::bounded_sidecar_and_ple` (the /tmp filesystem returns the same mtime/ctime nanoseconds for two back-to-back writes, so its `assert_ne!` cannot pass; probe: two writes to /tmp gave identical `st_mtime_ns`/`st_ctime_ns`). Neither touches the hVQ code.
+- decided with the operator 2026-12-07: runtime/engine support is this session's scope and the target artifact is Route A (patch into the published GGUF). The variant word is `qwen4-35b-a3b-hvq`; there is no VQ8 name. The toolkit recipe's `family.variant` was changed from `qwen4-35b-a3b-vq8` to `qwen4-35b-a3b-hvq` and the example output names dropped `hvq8`.
+- open: load and serve the first toolkit artifact; identical-resend serving check; tiled prefill GEMM (the row kernel is correct but launch-heavy at prefill widths); slot cache for the 12 GiB lane.
+- coordination: the rmux 2:0 toolkit session creates `ds4_qwen4_hvq_stats.cuh` in this worktree and edits `ds4.c` for the hook; do not touch that file or those lines. Artifact assembly route is the user's choice, with Route A (patch into the published GGUF) chosen for the engine target.

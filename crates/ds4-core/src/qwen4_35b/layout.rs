@@ -20,6 +20,13 @@ use crate::layout::{LayoutSpec, TypeClass};
 use crate::shape::{Shape, Variant};
 use crate::ModelFamily;
 
+/// GVQ1 matrix and GVBC codebook type words (`vq-gguf`'s `GVQ8` and `GVBC`).
+const T_GVQ: u32 = 0x4756_5138;
+const T_BOOK: u32 = 0x4756_4342;
+const VQ_VECTOR: u64 = 8;
+/// Qwen4's recipe is one 13-bit book per stack at every layer.
+const VQ_WORDS: u64 = 8192;
+
 fn spec(
     out: &mut Vec<LayoutSpec>,
     name: impl Into<String>,
@@ -59,6 +66,7 @@ fn block_layouts(shape: &Shape, il: u32) -> Vec<LayoutSpec> {
     let p = format!("blk.{il}");
     let plain = TypeClass::Qwen4Plain;
     let matrix = TypeClass::Qwen4Matrix;
+    let hvq = shape.variant == Variant::Qwen4_35B_Hvq;
     let mut out = Vec::new();
 
     // Two hyper-connection mixers per block.
@@ -252,27 +260,58 @@ fn block_layouts(shape: &Shape, il: u32) -> Vec<LayoutSpec> {
         1,
         [e, 0, 0, 0, 0, 0, 0, 0],
     );
-    spec(
-        &mut out,
-        format!("{p}.ffn_gate_exps.weight"),
-        matrix,
-        3,
-        [e, ff, experts, 0, 0, 0, 0, 0],
-    );
-    spec(
-        &mut out,
-        format!("{p}.ffn_up_exps.weight"),
-        matrix,
-        3,
-        [e, ff, experts, 0, 0, 0, 0, 0],
-    );
-    spec(
-        &mut out,
-        format!("{p}.ffn_down_exps.weight"),
-        matrix,
-        3,
-        [ff, e, experts, 0, 0, 0, 0, 0],
-    );
+    if hvq {
+        // The hVQ artifact's routed experts: one GVQ1 matrix per expert and
+        // projection, linked to the stack's shared book. Gate and up are
+        // separate matrices here because the emitter partitions the fused
+        // checkpoint stack at the expert midpoint.
+        for stack in ["gate_up_proj", "down_proj"] {
+            spec(
+                &mut out,
+                crate::qwen4_35b::hvq_book_name(il, stack),
+                TypeClass::Exact(T_BOOK),
+                2,
+                [VQ_VECTOR, VQ_WORDS, 0, 0, 0, 0, 0, 0],
+            );
+        }
+        for expert in 0..experts {
+            for (projection, dim) in [
+                ("gate_proj", [e, ff]),
+                ("up_proj", [e, ff]),
+                ("down_proj", [ff, e]),
+            ] {
+                spec(
+                    &mut out,
+                    crate::qwen4_35b::hvq_expert_name(il, expert as u32, projection),
+                    TypeClass::Exact(T_GVQ),
+                    2,
+                    [dim[0], dim[1], 0, 0, 0, 0, 0, 0],
+                );
+            }
+        }
+    } else {
+        spec(
+            &mut out,
+            format!("{p}.ffn_gate_exps.weight"),
+            matrix,
+            3,
+            [e, ff, experts, 0, 0, 0, 0, 0],
+        );
+        spec(
+            &mut out,
+            format!("{p}.ffn_up_exps.weight"),
+            matrix,
+            3,
+            [e, ff, experts, 0, 0, 0, 0, 0],
+        );
+        spec(
+            &mut out,
+            format!("{p}.ffn_down_exps.weight"),
+            matrix,
+            3,
+            [ff, e, experts, 0, 0, 0, 0, 0],
+        );
+    }
     spec(
         &mut out,
         format!("{p}.ffn_gate_shexp.weight"),
@@ -405,7 +444,10 @@ fn block_layouts(shape: &Shape, il: u32) -> Vec<LayoutSpec> {
 pub fn layouts(shape: &Shape) -> Vec<LayoutSpec> {
     let mut out = Vec::new();
     debug_assert_eq!(shape.family, ModelFamily::Qwen4);
-    debug_assert_eq!(shape.variant, Variant::Qwen4_35B);
+    debug_assert!(matches!(
+        shape.variant,
+        Variant::Qwen4_35B | Variant::Qwen4_35B_Hvq
+    ));
     let e = shape.n_embd as u64;
     let hc = shape.n_hc as u64;
     let hc_dim = e * hc;
@@ -451,4 +493,49 @@ pub fn layouts(shape: &Shape) -> Vec<LayoutSpec> {
         out.extend(block_layouts(shape, il));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shape::{SHAPE_QWEN4_35B, SHAPE_QWEN4_35B_HVQ};
+
+    fn find<'a>(all: &'a [LayoutSpec], name: &str) -> &'a LayoutSpec {
+        all.iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+    }
+
+    #[test]
+    fn hvq_replaces_the_three_stack_tensors_per_layer() {
+        let plain = layouts(&SHAPE_QWEN4_35B);
+        let hvq = layouts(&SHAPE_QWEN4_35B_HVQ);
+        // 911 published tensors; each of the 41 blocks swaps three Q4_K
+        // stacks for two books and 256 x 3 GVQ1 matrices.
+        assert_eq!(plain.len(), 911);
+        assert_eq!(hvq.len(), 911 + 41 * (2 + 256 * 3 - 3));
+        for il in 0..=SHAPE_QWEN4_35B.n_layer {
+            for stack in ["gate_up_proj", "down_proj"] {
+                let name = crate::qwen4_35b::hvq_book_name(il, stack);
+                assert!(hvq.iter().any(|s| s.name == name), "missing {name}");
+            }
+            for stack in ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"] {
+                let name = format!("blk.{il}.{stack}.weight");
+                assert!(hvq.iter().all(|s| s.name != name), "kept {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn hvq_matrix_and_book_shapes_follow_the_emitter() {
+        let hvq = layouts(&SHAPE_QWEN4_35B_HVQ);
+        let book = find(&hvq, "model.layers.0.experts.gate_up_proj.vq_codebook");
+        assert_eq!(book.class, TypeClass::Exact(T_BOOK));
+        assert_eq!(&book.dim[..2], &[8, 8192]);
+        let gate = find(&hvq, "model.layers.0.experts.0.gate_proj");
+        assert_eq!(gate.class, TypeClass::Exact(T_GVQ));
+        assert_eq!(&gate.dim[..2], &[2048, 512]);
+        let down = find(&hvq, "model.layers.40.experts.255.down_proj");
+        assert_eq!(&down.dim[..2], &[512, 2048]);
+    }
 }

@@ -8,6 +8,16 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- Added the Qwen4-35B-A3B hVQ contract and routed-expert path. The artifact
+  keeps the `qwen4exp` architecture and the published skeleton, identifies
+  itself by `qwen4exp.variant = qwen4-35b-a3b-hvq`, and stores the routed
+  experts as GVQ1 matrices linked to one E4M3 book per stack; there is no
+  separate VQ8 release. The Rust layout and bind replace the three Q4_K
+  stacks with 82 books and 31,488 matrices, and CUDA restores gate/up and
+  down with the container's own bf16 boundary. The artifact itself waits on
+  the toolkit's layer-0 gate, so this is a loader and kernel contract, not a
+  qualified serving lane. [Family contract](docs/models/qwen4-35b.md) · [GEMV gate](tests/test_qwen4_hvq.cu).
+
 - Fixed the CUDA build. `make cuda`, `make cuda-spark` and `make -B` no
   longer rebuild the three committed fixture harness binaries through the
   builtin `cc` rule (the vq harness does not compile on x86), and the
