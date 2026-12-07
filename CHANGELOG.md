@@ -15,8 +15,10 @@ for exact provenance. Historical entries retain their original scope.
   raises prefill by 12-17 percent there and 29-38 percent on GB10 at KL below
   1e-5 against the scalar reduce. Images are admitted on the batch lane when
   `--vision` binds the mmproj tower and the request expands to its merged
-  patch span; the tower's reads are not yet qualified against llama.cpp
-  b12992. [Family contract](docs/models/qwen4-35b.md) · [Serving record](docs/evidence/campaigns/2026-12/qwen4-35b-optimization-2026-12-06.md).
+  patch span; the two temporal patch halves are projected separately and
+  summed (the mmproj stores them as separate 768-input convolutions), so the
+  four reference prompts read correctly with both the F16 and BF16 sidecar
+  and match llama.cpp b12992. [Family contract](docs/models/qwen4-35b.md) · [Serving record](docs/evidence/campaigns/2026-12/qwen4-35b-optimization-2026-12-06.md).
 
 - Added CUDA serving for Xing4.1-Preview R13+8 hVQ with published Q8_0
   and Q4_K bodies. The Rust hosts support the released chat

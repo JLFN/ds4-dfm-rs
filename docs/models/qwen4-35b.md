@@ -24,9 +24,9 @@ serial-lane draft gate passes.
 Images are admitted on the batch lane when `--vision` binds the mmproj
 tower (`mmproj-BF16.gguf`, or the official `mmproj-F16.gguf`): the request
 expands the template's single `<|image_pad|>` into the 2x2-merged patch
-count, exactly as Qwen4Exp does. The tower's reads are not yet qualified
-(see the open rows); video and audio remain deferred, and this checkpoint
-has no audio tower.
+count, exactly as Qwen4Exp does. Both towers now read the reference test
+prompts correctly (see the open rows); video and audio remain deferred,
+and this checkpoint has no audio tower.
 
 ## Release
 
@@ -151,17 +151,24 @@ cache.
    parser use, but the key should be written for reference loaders.
 2. Vision fidelity. The sidecar is converted (`mmproj-BF16.gguf`, 333
    tensors, probed by `qwen4_vision::probe`), the tower binds and native
-   runs it (`Qwen vision ready: images=1 patches=... features=...`), but
-   the reads disagree with llama.cpp b12992 serving the same GGUF and
-   mmproj on this host: a red/green/blue stripe image reads `gray, red,
-   black` (reference `red, green, blue`), a red circle on green reads gray
-   on maroon (reference red on green), and the Earth photo reads as an
-   oval patch (reference names Africa and the Atlantic). The official
-   `mmproj-F16.gguf` gives the same wrong read, so the defect is in the
-   shared native tower path, not the sidecar or the host. The Rust pack is
-   bit-identical to the C reference on every PNG fixture
-   (`vit_image::tests::matches_c_reference`). Vision stays admitted but
-   not qualified; video frames and the audio-absent gate stay deferred.
+   runs it (`Qwen vision ready: images=1 patches=... features=...`). The
+   earlier misreads (`gray, red, black` on a red/green/blue stripe image,
+   gray on maroon for a red circle on green) came from folding the two
+   temporal patch halves into one 1536-input GEMM: the mmproj keeps
+   `v.patch_embd.weight` and `.1` as two separate 768-input convolutions,
+   and llama.cpp sums their projections over the same frame
+   (mtmd-graph.cpp:371-375), so a single matrix pairs inputs with the
+   wrong filters. Both halves are now projected separately and summed
+   (`ds4_gpu_qwen4exp_vision_patch_project_tensor`), and the merger GELU
+   matches llama.cpp's tanh form. Measured 2026-12-07 on the 12 GiB RTX
+   4070 lane (`VISION=1`, 128K, 3072 MiB pool, q8_0 K/V and index caches):
+   with `mmproj-F16.gguf` and with `mmproj-BF16.gguf`, the stripe image
+   reads `red, green, blue`, the circle reads a red circle on a green
+   background, the letters read `AB`, and the two-band image reads
+   `red, blue`, matching llama.cpp b12992 on the same host. The Spark
+   sm_121a lane has not repeated the prompts yet; the minimum image budget
+   (65536 px here, 8 tokens in the reference) stays as a separate row.
+   Video frames and the audio-absent gate stay deferred.
 3. Serving API qualification: tools, streaming, reasoning efforts (the
    template accepts `off`/`xhigh`, not the server's `none`/`max`) and
    long-prompt prefill.

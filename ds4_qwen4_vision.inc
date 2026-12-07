@@ -12,50 +12,17 @@
  * and ds4.c's qwen4exp vision kernels (27 blocks, 16 heads x 72, FFN 4304,
  * merger 4608 -> hidden). */
 
-/* The mmproj exporter writes the two temporal patch halves separately but
- * back to back; a still frame duplicates its only frame, so the Conv3D
- * reduces to one 1536-row matrix over the concatenated halves.  Bind a view
- * over both when they are physically adjacent. */
-static ds4_tensor *qwen4v_patch_view(
-        ds4_weights *w, const ds4_tensor *first, const ds4_tensor *second) {
-    if (!w || !first || !second) return NULL;
-    const bool matrix = first->type == DS4_TENSOR_F16 ||
-                        first->type == DS4_TENSOR_BF16;
-    if (!matrix || second->type != first->type ||
-        first->bytes != second->bytes ||
-        second->abs_offset != first->abs_offset + first->bytes) {
-        return NULL;
-    }
-    ds4_tensor *t = xmalloc(sizeof(*t));
-    *t = *first;
-    t->ndim = 5u;
-    memset(t->dim, 0, sizeof(t->dim));
-    t->dim[0] = 16u;
-    t->dim[1] = 16u;
-    t->dim[2] = 2u;  /* temporal patch */
-    t->dim[3] = 3u;  /* RGB */
-    t->dim[4] = DS4_QWEN_VISION_HIDDEN;
-    t->elements *= 2u;
-    t->bytes *= 2u;
-    if (w->n_qwen_views == w->cap_qwen_views) {
-        w->cap_qwen_views = w->cap_qwen_views ? w->cap_qwen_views * 2u : 64u;
-        w->qwen_views = xrealloc(w->qwen_views,
-                                 (size_t)w->cap_qwen_views *
-                                     sizeof(w->qwen_views[0]));
-    }
-    w->qwen_views[w->n_qwen_views++] = t;
-    return t;
-}
-
 static void qwen4v_bind(ds4_weights *w, const ds4_model *m) {
     ds4_qwen_vision_weights *v = &w->qwen_vision;
 
-    v->patch_weight = qwen4v_patch_view(
-        w, required_tensor(m, "v.patch_embd.weight"),
-        required_tensor(m, "v.patch_embd.weight.1"));
-    if (!v->patch_weight) {
-        ds4_die("Qwen vision: temporal patch halves are not adjacent F16");
-    }
+    /* A still image reaches the tower as two temporal patch halves, each a
+     * 768-input convolution over the same frame (a video supplies two frames).
+     * llama.cpp sums the two projections (mtmd-graph.cpp:371-375), and the
+     * exporter stores them as two separate contiguous matrices, so they stay
+     * two weights here: folding them into one 1536-input matrix would pair
+     * inputs with the wrong filters. */
+    v->patch_weight = required_tensor(m, "v.patch_embd.weight");
+    v->patch_weight_2 = required_tensor(m, "v.patch_embd.weight.1");
     v->patch_bias = required_tensor(m, "v.patch_embd.bias");
     v->position_weight = required_tensor(m, "v.position_embd.weight");
     /* The mmproj keeps the learned 48x48 table in F32; the ported kernel
@@ -102,8 +69,17 @@ static void qwen4v_validate(const ds4_qwen_vision_weights *v) {
     if (mt != DS4_TENSOR_F16 && mt != DS4_TENSOR_BF16) {
         ds4_die("Qwen vision: patch weight must be F16 or BF16");
     }
-    tensor_expect_layout5(v->patch_weight, mt,
-                          16u, 16u, 2u, 3u, DS4_QWEN_VISION_HIDDEN);
+    if (v->patch_weight_2) {
+        /* Sidecar export: two separate [16,16,3] convolutions. */
+        tensor_expect_layout4(v->patch_weight, mt, 4,
+                              16u, 16u, 3u, DS4_QWEN_VISION_HIDDEN);
+        tensor_expect_layout4(v->patch_weight_2, mt, 4,
+                              16u, 16u, 3u, DS4_QWEN_VISION_HIDDEN);
+    } else {
+        /* Embedded tower: one 5D conv over both temporal frames. */
+        tensor_expect_layout5(v->patch_weight, mt,
+                              16u, 16u, 2u, 3u, DS4_QWEN_VISION_HIDDEN);
+    }
     tensor_expect_layout(v->patch_bias, DS4_TENSOR_F32, 1,
                          DS4_QWEN_VISION_HIDDEN, 0u, 0u);
     tensor_expect_layout(v->position_weight, DS4_TENSOR_F32, 2,
@@ -166,4 +142,18 @@ static bool qwen4v_matmul(
                    in_dim, out_dim, x, n_tokens) != 0;
     }
     return plain_graph_matmul_tensor(out, m, w, in_dim, out_dim, x, n_tokens);
+}
+
+/* Sidecar patch projection: the two temporal halves are separate 768-input
+ * convolutions summed in the reference, so the device entry splits the packed
+ * frame rows and adds both GEMMs. */
+static bool qwen4v_patch_project(
+        ds4_gpu_tensor *out, const ds4_model *m,
+        const ds4_tensor *w0, const ds4_tensor *w1,
+        const ds4_gpu_tensor *patches, uint64_t n_tokens) {
+    return ds4_gpu_qwen4exp_vision_patch_project_tensor(
+               out, m->map, m->size, w0->abs_offset, w1->abs_offset,
+               patches, (uint32_t)n_tokens,
+               DS4_QWEN_VISION_PATCH_DIM / 2u, DS4_QWEN_VISION_HIDDEN,
+               w0->type == DS4_TENSOR_BF16 ? 1 : 0) != 0;
 }

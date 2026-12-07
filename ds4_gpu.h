@@ -1861,6 +1861,20 @@ int ds4_gpu_qwen4exp_vision_patch_position_f32_tensor(
         const ds4_gpu_tensor *position_weights,
         uint32_t              rows,
         uint32_t              hidden_dim);
+/* mmproj sidecar patch projection: the two temporal halves are separate
+ * 768-input convolutions summed in the reference (mtmd-graph.cpp:371-375),
+ * so this splits the packed row into both frames and adds the two GEMMs. */
+int ds4_gpu_qwen4exp_vision_patch_project_tensor(
+        ds4_gpu_tensor       *out,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              weight0_offset,
+        uint64_t              weight1_offset,
+        const ds4_gpu_tensor *patches,
+        uint32_t              rows,
+        uint32_t              in_dim,
+        uint32_t              out_dim,
+        int                   bf16);
 int ds4_gpu_qwen4exp_vision_layernorm_tensor(
         ds4_gpu_tensor       *out,
         const ds4_gpu_tensor *in,

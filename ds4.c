@@ -2923,6 +2923,10 @@ typedef struct {
 
 typedef struct {
     ds4_tensor *patch_weight;
+    /* mmproj sidecar only: the second temporal patch half.  llama.cpp runs it
+     * as its own 768-input convolution and sums both (mtmd-graph.cpp:371-375);
+     * the file stores the halves as two separate matrices. */
+    ds4_tensor *patch_weight_2;
     ds4_tensor *patch_bias;
     ds4_tensor *position_weight;
     bool position_f32; /* mmproj sidecar table; embedded tower is Q8_0. */
@@ -28666,10 +28670,15 @@ static bool qwen4exp_graph_prepare_images(
     }
 
     const ds4_qwen_vision_weights *v = &weights->qwen_vision;
-    const bool patched = qwen4v_matmul(
-        hidden, model, v->patch_weight,
-        DS4_QWEN_VISION_PATCH_DIM, DS4_QWEN_VISION_HIDDEN,
-        patches, p);
+    /* The sidecar keeps the two temporal patch halves as separate matrices;
+     * the embedded tower carries them as one 5D convolution. */
+    const bool patched = v->patch_weight_2
+        ? qwen4v_patch_project(hidden, model, v->patch_weight,
+                               v->patch_weight_2, patches, p)
+        : qwen4v_matmul(
+              hidden, model, v->patch_weight,
+              DS4_QWEN_VISION_PATCH_DIM, DS4_QWEN_VISION_HIDDEN,
+              patches, p);
     /* The mmproj sidecar keeps the learned table in F32; an embedded tower
      * carries the Q8_0 blocks the ported kernel decodes. */
     const bool positioned = patched &&
@@ -28762,7 +28771,8 @@ static bool qwen4exp_graph_prepare_images(
         !ds4_gpu_qwen4exp_vision_bias_gelu_tensor(
             hidden, model->map, model->size,
             v->merger_up_bias->abs_offset, (uint32_t)f,
-            DS4_QWEN_VISION_MERGED, 0) ||
+            /* llama.cpp's FFN_GELU is the tanh approximation here too. */
+            DS4_QWEN_VISION_MERGED, 1) ||
         !qwen4v_matmul(
             projected, model, v->merger_down_weight,
             DS4_QWEN_VISION_MERGED, DS4_N_EMBD, hidden, f) ||
