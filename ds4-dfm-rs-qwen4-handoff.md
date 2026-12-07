@@ -1,11 +1,11 @@
 ---
 project: ds4-dfm-rs-qwen4
 plan_start_commit: 7545373bbd7dd6fc828e34054df62da819dec939
-last_updated_commit: f2a7af1a
+last_updated_commit: cc5c2322
 branch: qwen4-pr
 remote: https://github.com/JLFN/ds4-dfm-rs.git
-handoff_written_at_context_usage: 62%
-handoff_written_at: 2026-12-07T06:45:00Z
+handoff_written_at_context_usage: 66%
+handoff_written_at: 2026-12-07T07:12:00Z
 session_id: 01a24f26-263e-7e10-a1c1-ec51bd8e1208
 ---
 
@@ -22,79 +22,67 @@ Audience: the next agent. This file is executed, not read as prose.
 
 ## 2. STATE
 
-- unit: Qwen4-35B image admission on the batch lane
-- outcome: images are admitted and served; the tower's reads are wrong and are the open gate
-- verified: `git log --oneline -1` -> `f2a7af1a Run Qwen4-35B images on the Qwen4Exp lane`; the commit before it is `26eebfb3` (rustfmt only)
-- verified: 4070 lane with `VISION=1` (mmproj-BF16.gguf) -> POST /v1/chat/completions with a PNG answers 200, log line `ds4: Qwen vision ready: images=1 patches=256 features=64`, `usage.prompt_tokens=104`
-- verified: same lane, 500x500 JPEG -> 200, `images=1 patches=1024 features=256`, prompt 285, `ttft_ms=800`, `prefill_tok_s=436.5`, `decode_tok_s=47.2`
-- verified: `cargo test -p ds4-server` -> 430 passed, 1 failed (`cache_identity::tests::bounded_sidecar_and_ple`, pre-existing at `8ae78ebc`); `cargo test -p ds4-server --test parse` -> 31 passed
-- verified: `cargo test -p ds4-core --lib vit_image -- --ignored` (needs `make tests/vit_image_ref`) -> Rust `Tower::Qwen` pack is bit-identical to the C reference on every PNG fixture (0 floats differ)
-- verified: reference llama.cpp b12992 (`/app/qwen4-35B/start-qwen4-35b-a3b.sh`, UD-IQ4_XS + official mmproj-F16) on this host reads the test images correctly: 320x320 stripes `red, green, blue`; red circle on green -> red on green; Earth photo -> Africa and the Atlantic; 160x160 halves -> `red blue`
-- verified: the ds4 lane at the same 320x320 geometry (137 prompt tokens on both) reads `gray, red, black` for the stripes and gray on maroon for the circle; the Earth photo reads as an oval patch
-- verified: serving the official `mmproj-F16.gguf` on the ds4 lane gives the same wrong reads, so the extracted sidecar is not the cause
-- verified: reference min image budget is 8 tokens (`tools/mtmd/mtmd-model.cpp:672`), ds4 min is 65536 pixels = 64 tokens (`ds4.c:124`); this changes small-image token counts (66 vs 104) but not the matched-geometry misreads
-- accepted risk: single-sample answers; the reference and ds4 ran sequentially on one card, clocks unpinned
+- unit: Qwen4-35B vision fidelity (the two temporal patch halves)
+- outcome: the tower now reads the reference prompts correctly; measured on the 4070 lane with both sidecars
+- verified: `git log --oneline -1` -> `cc5c2322 Project both Qwen4 patch halves separately` (4 commits ahead of origin/qwen4-pr, none behind, not pushed)
+- cause (verified by reading the artifacts): `v.patch_embd.weight` and `.1` are two separate contiguous 768-input convolutions; llama.cpp runs both over the same still frame and sums them (`tools/mtmd/mtmd-graph.cpp:371-375`). The old binder merged them into one 1536-input GEMM, whose per-output row read across `kernel_0` rows 2o and 2o+1.
+- fix: bind both halves; split the packed frame rows and run one GEMM per half, adding the results (`ds4_gpu_qwen4exp_vision_patch_project_tensor`, `cuda/qwen4_vision.cuh`). Embedded towers keep the single 5D convolution. The merger GELU now matches llama.cpp's tanh form.
+- verified 2026-12-07, 4070 lane `VISION=1` (128K, q8_0 K/V and index caches, 3072 MiB pool, MTP on), `mmproj-F16.gguf` and `mmproj-BF16.gguf` in turn:
+  - stripes320 -> `red, green, blue`; circle320 -> red circle on a green background; letters.png -> `AB`; colors.png -> `red, blue`
+  - each POST 200 in 0.6-1.0 s, `Qwen vision ready: images=1 patches=400 features=100` for 320x320
+  - text-only request -> `ready`; serve log `continuous rolling path=cont served=1 fallback=0`
+- verified: llama.cpp b12992 on this host reads the same prompts correctly (stripes `red, green, blue`, circle red on green, letters `AB`, Earth photo names Africa and the Atlantic)
+- verified: `cargo test -p ds4-server` -> 431 passed, 0 failed; `cargo test -p ds4-server --test parse` -> 31 passed
+- restored: original 4070 lane back on port 8120 (pid 764132, deployed binary, qwen4-v2 artifact, 131072 ctx, q8_0 K/V, 3072 MiB pool, partial reuse, MTP on); text request answered `ready`
+- accepted risk: single-sample answers, clocks unpinned, one card for both engines
+- not run: the native vision unit binaries (`make test-qwen-vision-*`) — the end-to-end tower run exercises the changed kernels; run them if a kernel-level gate is requested
 
 ## 3. PLAN
 
 STEP 1
-  action: Reproduce the fidelity mismatch from the serving path before touching kernels.
+  action: Let the operator decide the push; do not push unprompted.
   files: none
-  command: `VISION=1 ./start.sh start` in the 4070 lane, then POST /tmp/q4img/stripes320.png and circle320.png (scripts in `/tmp/q4img/ask.py`); expect `gray, red, black` and gray/maroon
-  acceptance: both misread exactly as section 2 records; a different read means the state moved and the rest of the plan must be re-derived
-  on_fail: record the new answers and stop
+  command: `git rev-list --left-right --count HEAD...origin/qwen4-pr` (currently `4 0`)
+  acceptance: the operator answers; on approval `git push origin qwen4-pr` and recheck `0 0`
+  on_fail: never amend a pushed commit; add a follow-up
 
 STEP 2
-  action: Isolate the stage: compare the engine's projected image features against llama.cpp for one 320x320 image at matched geometry (100 tokens both).
-  files: tests/test_qwen_vision_model.c (read), ds4.c:28120 (host prepare), ds4.c:28474 (graph prepare)
-  command: run the reference `llama-mtmd-cli` from `/data/llama.cpp-b12992/llama-b12992` on the same mmproj and image, and dump the engine's `graph->image_features` with a readback as `tests/test_qwen_vision_model.c:39` does
-  acceptance: the first diverging stage is named (patch embedding, position indices/mRoPE, merger row order, or pad-row injection) with a numeric delta
-  on_fail: if features match, move to the pad-row injection in the prefill graph and compare the model's frontier logits with the reference's
+  action: Rebuild the Spark (sm_121a) lane from this branch and repeat the four prompts there.
+  files: none
+  command: build on the Spark worktree (`~/ds4-improve`), install into `~/qwen4-art/deploy-linux-aarch64-sm121`, `VISION=1 ./start.sh start`, then the four prompts from `/tmp/q4img`
+  acceptance: the same four reads as the 4070 record
+  on_fail: record the answers and the shape; do not claim Spark vision
 
 STEP 3
-  action: Fix the named stage and prove the reference prompts read correctly.
-  files: ds4.c and/or cuda/qwen4_vision* only after STEP 2 names one
-  command: rerun the four reference prompts (stripes320, circle320, letters, photo)
-  acceptance: stripes read red/green/blue; circle red on green; photo names Earth/Africa; letters read AB
-  on_fail: revert; keep the host admission change and report the tower gate as open
+  action: Reconcile the minimum image budget (ds4 65536 px = 64 tokens vs reference 8 tokens at `tools/mtmd/mtmd-model.cpp:672`) now that reads are correct.
+  files: ds4.c (image probe), crates/ds4-core/src/vit_image.rs
+  command: compare token counts and answers on a 128x128 image between ds4 and the reference
+  acceptance: small images match the reference token count and read
 
 STEP 4
-  action: Record the measurement and rewrite the model page's open row.
-  files: docs/models/qwen4-35b.md, docs/evidence/campaigns/2026-12/
-  command: update the status paragraph and open row 2 with the gate and the numbers
-  acceptance: the page states admitted-and-qualified or admitted-and-open with the measured reads
-  on_fail: none; the page must not claim vision without the reference comparison
-
-STEP 5
-  action: Commit and push qwen4-pr.
-  files: the STEP 3 files and docs
-  command: `git add -A && git commit -F -` then `git push origin qwen4-pr`
-  acceptance: `git rev-list --left-right --count HEAD...origin/qwen4-pr` reads `0 0`
-  on_fail: do not amend a pushed commit; add a follow-up
-
-The final commit of the unit ends with the trailer:
-Unit: 2 complete
+  action: Record the fix in the evidence campaign if a dated report is wanted.
+  files: docs/evidence/campaigns/2026-12/qwen4-35b-optimization-2026-12-06.md
+  command: add the patch-half gate with the measured reads and the commit
+  acceptance: the report names commit `cc5c2322`, the artifact, the host and the prompts
 
 ## 4. FACTS
 
-- paths: worktree = /data/ds4-dfm-rs-qwen4; 4070 lane = /app/qwen4-35B-art/hf/qwen4-v2/deploy/linux-x86_64-sm89; artifact = /app/qwen4-35B-art/hf/qwen4-v2/MQ-Q4K-SSD-PLE-BF16
-- paths: extracted tower = /app/qwen4-35B-art/hf/qwen4-v2/mmproj-BF16.gguf; official tower = /app/qwen4-35B/models/mmproj-F16.gguf
-- paths: reference deployment = /app/qwen4-35B/start-qwen4-35b-a3b.sh (llama.cpp b12992, UD-IQ4_XS + engram PLE, port 8096); reference sources = /data/llama.cpp-b12992-src; release binaries = /data/llama.cpp-b12992/llama-b12992
-- paths: test images and scripts = /tmp/q4img (`stripes320.png`, `circle320.png`, `letters.png`, `photo.jpg`, `ask.py`)
-- installed: 4070 lane bin = lane `bin/ds4-server`, currently the `f2a7af1a` build; lane restarted without `VISION` after the session (original shape)
-- build: `make ds4-server -j8` (Rust host, reuses the native objects); `make ds4-server-c` builds the C host but it has no way to bind the Qwen tower
-- env: lane vision shape = `VISION=1`, pool 3072 at 128K q8_0 index, partial reuse dropped, MTP still on
-- constraints: vision and the 2 GiB partial-reuse checkpoint pool do not fit together at 128K; the launcher handles the pool choice
-- constraints: never edit /data/ds4-dfm-rs (Gemma4); one GPU job at a time (the reference server needs the whole card)
-- constraints: Spark lane `~/qwen4-art/deploy-linux-aarch64-sm121` still carries the old host; rebuild from this branch when the gate lands
+- paths: worktree = /data/ds4-dfm-rs-qwen4; 4070 lane = /app/qwen4-35B-art/hf/qwen4-v2/deploy/linux-x86_64-sm89; artifact root = /app/qwen4-35B-art/hf/Qwen4-35B-A3B-Mixed-Quant-SSD-PLE-GGUF
+- paths: towers = official F16 `/app/qwen4-35B/models/mmproj-F16.gguf`; extracted BF16 `<artifact root>/mmproj-BF16.gguf`
+- paths: reference = /app/qwen4-35B/start-qwen4-35b-a3b.sh (llama.cpp b12992, port 8096); sources /data/llama.cpp-b12992-src; binaries /data/llama.cpp-b12992/llama-b12992
+- paths: test images = /tmp/q4img (`stripes320.png`, `circle320.png`, `letters.png`, `colors.png`); query script `ask2.py` (reasoning off, 60 tokens); launcher shim `ds4-server-shim` maps `--qwen-vision` to the repo host's `--vision`
+- build: `make ds4-server -j8` (173 s for the full native rebuild at sm_89)
+- env: vision shape = `VISION=1`, pool 3072 at 128K q8_0 index, partial reuse dropped, MTP on draft 2; launcher picks the pool
+- constraints: never edit /data/ds4-dfm-rs (Gemma4); one GPU job at a time; restore the lane after testing
+- constraints: with `VISION=1` the launcher passes `--qwen-vision`, which the repo host spells `--vision`
 
 ## 5. OPEN
 
-- OPEN-1: Qwen4-35B tower fidelity against llama.cpp b12992 | owner: agent | blocked_by: nothing
-- OPEN-2: Rebuild and install the Spark (sm_121a) lane from this branch, then repeat the four reference prompts there | owner: agent | blocked_by: OPEN-1
-- OPEN-3: Reconcile the min image budget (ds4 65536 px vs reference 8 tokens) once the tower reads correctly; token counts differ on small images | owner: agent | blocked_by: OPEN-1
-- OPEN-4: MTP draft chain still proposes one token (accepted-prefix catch-up for k drafts) | owner: agent | blocked_by: nothing
-- OPEN-5: Delete remote branch Qwen4 (afed8483) now that qwen4-pr is the reviewable history | owner: operator | blocked_by: operator approval
+- OPEN-1: Spark sm_121a lane still carries the old host; rebuild and repeat the four prompts | owner: agent | blocked_by: nothing
+- OPEN-2: Minimum image budget (65536 px vs the reference 8 tokens) | owner: agent | blocked_by: nothing
+- OPEN-3: MTP draft chain still proposes one token (accepted-prefix catch-up for k drafts) | owner: agent | blocked_by: nothing
+- OPEN-4: Delete remote branch Qwen4 (afed8483) now that qwen4-pr is the reviewable history | owner: operator | blocked_by: operator approval
+- OPEN-5: Push the four local commits on qwen4-pr | owner: operator | blocked_by: operator approval
 
 ## 6. STALENESS AND PROGRESS
 
