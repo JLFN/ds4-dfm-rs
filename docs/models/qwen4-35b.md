@@ -21,9 +21,12 @@ card 128K is the admission ceiling, set by the q8_0 QSA K/V (about
 serving limit and no code caps context at 128K. The artifact also carries
 the nextn predictor and native binds it; serving keeps MTP off until the
 serial-lane draft gate passes.
-Vision, video and audio are deferred by operator instruction; the vision
-tower is inventoried but not converted, and this checkpoint has no audio
-tower.
+Images are admitted on the batch lane when `--vision` binds the mmproj
+tower (`mmproj-BF16.gguf`, or the official `mmproj-F16.gguf`): the request
+expands the template's single `<|image_pad|>` into the 2x2-merged patch
+count, exactly as Qwen4Exp does. The tower's reads are not yet qualified
+(see the open rows); video and audio remain deferred, and this checkpoint
+has no audio tower.
 
 ## Release
 
@@ -146,9 +149,19 @@ cache.
    GGUF also omits `qwen4exp.ple.eos_token_id`; the checkpoint's text EOS
    is 248,044, which is the value both the host descriptor and the C
    parser use, but the key should be written for reference loaders.
-2. Deferred multimodal work: vision sidecar (333 `model.visual.*`
-   tensors, not converted), video frames through the same tower, and the
-   audio-absent gate.
+2. Vision fidelity. The sidecar is converted (`mmproj-BF16.gguf`, 333
+   tensors, probed by `qwen4_vision::probe`), the tower binds and native
+   runs it (`Qwen vision ready: images=1 patches=... features=...`), but
+   the reads disagree with llama.cpp b12992 serving the same GGUF and
+   mmproj on this host: a red/green/blue stripe image reads `gray, red,
+   black` (reference `red, green, blue`), a red circle on green reads gray
+   on maroon (reference red on green), and the Earth photo reads as an
+   oval patch (reference names Africa and the Atlantic). The official
+   `mmproj-F16.gguf` gives the same wrong read, so the defect is in the
+   shared native tower path, not the sidecar or the host. The Rust pack is
+   bit-identical to the C reference on every PNG fixture
+   (`vit_image::tests::matches_c_reference`). Vision stays admitted but
+   not qualified; video frames and the audio-absent gate stay deferred.
 3. Serving API qualification: tools, streaming, reasoning efforts (the
    template accepts `off`/`xhigh`, not the server's `none`/`max`) and
    long-prompt prefill.

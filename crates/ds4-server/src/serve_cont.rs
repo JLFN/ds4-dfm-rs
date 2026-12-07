@@ -1847,7 +1847,12 @@ mod native {
                 cache_spans: Vec::new(),
             });
         }
-        if model_id != 6 {
+        // Both Qwen4 artifacts share one tower and one native image prep
+        // (qwen_batch_runtime_prepare_images, ds4.c:48290); the 35B is a
+        // separate variant, not a separate image path.
+        let qwen4 = model_id == ds4_core::Variant::Qwen38FlashNext as i32
+            || model_id == ds4_core::Variant::Qwen4_35B as i32;
+        if !qwen4 {
             return Err(GenerateError::Unsupported(
                 "image input is supported only by Qwen4Exp",
             ));
