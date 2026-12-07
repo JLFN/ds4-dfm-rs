@@ -1,7 +1,7 @@
 ---
 project: ds4-dfm-rs-qwen4
 plan_start_commit: 7545373bbd7dd6fc828e34054df62da819dec939
-last_updated_commit: cc5c2322
+last_updated_commit: 4c1ee985
 branch: qwen4-pr
 remote: https://github.com/JLFN/ds4-dfm-rs.git
 handoff_written_at_context_usage: 66%
@@ -24,7 +24,9 @@ Audience: the next agent. This file is executed, not read as prose.
 
 - unit: Qwen4-35B vision fidelity (the two temporal patch halves)
 - outcome: the tower now reads the reference prompts correctly; measured on the 4070 lane with both sidecars
-- verified: `git log --oneline -1` -> `cc5c2322 Project both Qwen4 patch halves separately` (4 commits ahead of origin/qwen4-pr, none behind, not pushed)
+- pushed 2026-12-07: `git push origin qwen4-pr` e7e6efaf..4c1ee985; `git rev-list --left-right --count HEAD...origin/qwen4-pr` -> `0 0` (5 commits at the head)
+- rebuilt 2026-12-07 from 4c1ee985: x86 sm_89 `ds4-server` 80,635,432 B sha `ebfa1fca...` installed to the 4070 deploy dir (backup `bin/ds4-server.bak-0725`, `SHA256SUMS` refreshed); aarch64 sm_121a `ds4-server` 56,018,752 B sha `f1fe04a3...` built in `~/ds4-qwen4-vision` on the Spark (CUDA 13.0) and installed to `~/qwen4-art/deploy-linux-aarch64-sm121/bin` (backup `ds4-server.bak-f58bc934`)
+- build pitfall: `make -B` and `make cuda-spark` also re-make the committed fixture binaries through the builtin cc rule; x86 `gen_v2_ref` fails on `__fp16` under gcc 14.2. Both trees were restored clean after the builds.
 - cause (verified by reading the artifacts): `v.patch_embd.weight` and `.1` are two separate contiguous 768-input convolutions; llama.cpp runs both over the same still frame and sums them (`tools/mtmd/mtmd-graph.cpp:371-375`). The old binder merged them into one 1536-input GEMM, whose per-output row read across `kernel_0` rows 2o and 2o+1.
 - fix: bind both halves; split the packed frame rows and run one GEMM per half, adding the results (`ds4_gpu_qwen4exp_vision_patch_project_tensor`, `cuda/qwen4_vision.cuh`). Embedded towers keep the single 5D convolution. The merger GELU now matches llama.cpp's tanh form.
 - verified 2026-12-07, 4070 lane `VISION=1` (128K, q8_0 K/V and index caches, 3072 MiB pool, MTP on), `mmproj-F16.gguf` and `mmproj-BF16.gguf` in turn:
@@ -39,12 +41,11 @@ Audience: the next agent. This file is executed, not read as prose.
 
 ## 3. PLAN
 
-STEP 1
-  action: Let the operator decide the push; do not push unprompted.
+STEP 1 (done 2026-12-07)
+  action: Push approved and executed; nothing left.
   files: none
-  command: `git rev-list --left-right --count HEAD...origin/qwen4-pr` (currently `4 0`)
-  acceptance: the operator answers; on approval `git push origin qwen4-pr` and recheck `0 0`
-  on_fail: never amend a pushed commit; add a follow-up
+  command: `git rev-list --left-right --count HEAD...origin/qwen4-pr` (reads `0 0`)
+  acceptance: met
 
 STEP 2
   action: Rebuild the Spark (sm_121a) lane from this branch and repeat the four prompts there.
@@ -78,11 +79,11 @@ STEP 4
 
 ## 5. OPEN
 
-- OPEN-1: Spark sm_121a lane still carries the old host; rebuild and repeat the four prompts | owner: agent | blocked_by: nothing
+- OPEN-1: Spark sm_121a binary rebuilt and installed at 4c1ee985; its four-prompt lane run remains | owner: agent | blocked_by: nothing
 - OPEN-2: Minimum image budget (65536 px vs the reference 8 tokens) | owner: agent | blocked_by: nothing
 - OPEN-3: MTP draft chain still proposes one token (accepted-prefix catch-up for k drafts) | owner: agent | blocked_by: nothing
 - OPEN-4: Delete remote branch Qwen4 (afed8483) now that qwen4-pr is the reviewable history | owner: operator | blocked_by: operator approval
-- OPEN-5: Push the four local commits on qwen4-pr | owner: operator | blocked_by: operator approval
+- OPEN-5: closed 2026-12-07 (pushed; origin/qwen4-pr at 4c1ee985)
 
 ## 6. STALENESS AND PROGRESS
 
