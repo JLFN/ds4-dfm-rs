@@ -5,10 +5,9 @@
 use ds4_core::{
     attach_host_quote, caps_from_ident, identify_gguf, probe_dspark_sidecar, probe_model_artifact,
     probe_mtp_sidecar, probe_vision_for, probe_vision_sidecar, resolve_plan, Backend,
-    DistributedConfig,
-    DistributedRole, Distribution, EngineFacts, GgufFile, Identified, MaxSeqs, Model,
-    ModelOpenOption, MtpMode, PrefixReuse, ProbeParts, ServingCaps, ServingRequest, Support, Vocab,
-    WeightSlice,
+    DistributedConfig, DistributedRole, Distribution, EngineFacts, GgufFile, Identified, MaxSeqs,
+    Model, ModelOpenOption, MtpMode, PrefixReuse, ProbeParts, ServingCaps, ServingRequest, Support,
+    Vocab, WeightSlice,
 };
 use ds4_server::cache_identity::CacheIdentity;
 use ds4_server::expected_plan::ExpectedPlan;
