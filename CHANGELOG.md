@@ -18,6 +18,16 @@ for exact provenance. Historical entries retain their original scope.
   the toolkit's layer-0 gate, so this is a loader and kernel contract, not a
   qualified serving lane. [Family contract](docs/models/qwen4-35b.md) · [GEMV gate](tests/test_qwen4_hvq.cu).
 
+- The Qwen4-35B hVQ expert path gained an opt-in tiled BF16 tensor-core
+  prefill GEMM, `DS4_QWEN4_HVQ_MMA=1`. It groups the layer's assignments by
+  expert, stages the 64 KiB E4M3 book in shared memory, decodes one codeword
+  per 16-token tile, and accumulates through `mma.sync.m16n8k16` with FP32
+  accumulation, the class the RTX 4070 SUPER unlock restores to full rate.
+  The row kernels stay the default; the switch engages from 16 prompt tokens
+  for gate/up and 128 assignments for down, and the tile is not yet measured
+  against them or part of the qualified lane.
+  [Family contract](docs/models/qwen4-35b.md).
+
 - Fixed the CUDA build. `make cuda`, `make cuda-spark` and `make -B` no
   longer rebuild the three committed fixture harness binaries through the
   builtin `cc` rule (the vq harness does not compile on x86), and the

@@ -12,8 +12,10 @@
  *
  * The kernel is one block per few output rows; each thread owns whole 8-wide
  * vectors, so an index is decoded once and used for eight products. That is
- * enough for decode and for chunked prefill at the VQ byte volume; a tiled
- * gather GEMM is the next step when prefill is measured.
+ * enough for decode and for chunked prefill at the VQ byte volume. The opt-in
+ * DS4_QWEN4_HVQ_MMA=1 path below groups a prefill width by expert and decodes
+ * the same weights into bf16 wmma tiles instead; the row kernels stay the
+ * default and the fallback.
  *
  * Q4HVQ_KERNEL_TEST keeps the file to the device pieces so a standalone
  * harness can launch the kernels without the ds4 host API. */
@@ -21,6 +23,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include <mma.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include "glm_vq.cuh"
@@ -31,6 +34,20 @@ enum {
     Q4HVQ_VECTOR = 8,
     Q4HVQ_ROWS = 4,
     Q4HVQ_THREADS = 256,
+    /* Tiled path: 16-token by 16-output wmma tiles over a 16-wide K chunk,
+     * eight warps per CTA, one CTA per expert, the layer's 64 KiB book in
+     * shared memory. */
+    Q4HVQ_MMA_BM = 16,
+    Q4HVQ_MMA_BK = 16,
+    Q4HVQ_MMA_THREADS = 256,
+    Q4HVQ_MMA_WARPS = 8,
+    Q4HVQ_MMA_BOOK_BYTES = 65536,
+    Q4HVQ_MMA_A_ELEMS = Q4HVQ_MMA_BM * Q4HVQ_MMA_BK,
+    Q4HVQ_MMA_B_ELEMS = Q4HVQ_MMA_BK * 16,
+    Q4HVQ_MMA_SMEM_BYTES = Q4HVQ_MMA_BOOK_BYTES +
+        Q4HVQ_MMA_A_ELEMS * 2 +
+        Q4HVQ_MMA_WARPS * 2 * Q4HVQ_MMA_B_ELEMS * 2 +
+        Q4HVQ_MMA_WARPS * 256 * 4,
 };
 
 typedef struct {
@@ -155,7 +172,244 @@ __global__ void q4hvq_down_kernel(float *out, const float *x,
     }
 }
 
+/* Group the layer's assignments by expert: offsets[257] and rows[assignments]
+ * in the scratch buffers the host sizes to the widest call seen. One block of
+ * 256 threads matches the fixed 256-expert table; the ids array is read twice
+ * (histogram, scatter), never held. */
+__global__ void q4hvq_group_kernel(const int32_t *ids, uint64_t assignments,
+        uint32_t *rows, uint32_t *offsets) {
+    __shared__ uint32_t count[Q4HVQ_EXPERTS];
+    __shared__ uint32_t cursor[Q4HVQ_EXPERTS];
+    const uint32_t tid = threadIdx.x;
+    if (tid < Q4HVQ_EXPERTS) { count[tid] = 0u; }
+    __syncthreads();
+    for (uint64_t a = tid; a < assignments; a += blockDim.x) {
+        const int32_t expert = ids[a];
+        if (expert >= 0 && (uint32_t)expert < Q4HVQ_EXPERTS) {
+            atomicAdd(&count[expert], 1u);
+        }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        uint32_t sum = 0u;
+        for (uint32_t e = 0u; e < Q4HVQ_EXPERTS; e++) {
+            offsets[e] = sum;
+            cursor[e] = sum;
+            sum += count[e];
+        }
+        offsets[Q4HVQ_EXPERTS] = sum;
+    }
+    __syncthreads();
+    for (uint64_t a = tid; a < assignments; a += blockDim.x) {
+        const int32_t expert = ids[a];
+        if (expert >= 0 && (uint32_t)expert < Q4HVQ_EXPERTS) {
+            rows[atomicAdd(&cursor[expert], 1u)] = (uint32_t)a;
+        }
+    }
+}
+
+/* One CTA per expert. Every assignment of that expert is processed in
+ * 16-token tiles, and the layer's E4M3 book is staged once in shared memory,
+ * so a codeword is decoded once per 16 output products instead of once per
+ * product. Weights are bf16(gain * codeword) and activations bf16(x), exactly
+ * the row kernels' operands; mma.sync accumulates them in f32. The
+ * summation order differs, which is the prefill tile's usual reassociation.
+ *
+ * DOWN reads the assignment-major SwiGLU rows directly; gate/up read the
+ * assignment's token row (assignment / n_used). Gate and up share the book
+ * and are accumulated side by side. */
+template <bool DOWN>
+__global__ void q4hvq_mma_kernel(float *out0, float *out1, const float *x,
+        const uint32_t *rows, const uint32_t *offsets,
+        const q4hvq_layer *layers, uint32_t layer, uint32_t in_dim,
+        uint32_t out_dim, uint32_t n_used) {
+    extern __shared__ __align__(16) uint8_t q4hvq_smem[];
+    uint8_t *s_book = q4hvq_smem;
+    __nv_bfloat16 *s_a =
+        (__nv_bfloat16 *)(q4hvq_smem + Q4HVQ_MMA_BOOK_BYTES);
+    __nv_bfloat16 *s_b = s_a + Q4HVQ_MMA_A_ELEMS;
+    float *s_c = (float *)(s_b +
+        Q4HVQ_MMA_WARPS * 2 * Q4HVQ_MMA_B_ELEMS);
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t expert = blockIdx.x;
+    const uint32_t begin = offsets[expert];
+    const uint32_t end = offsets[expert + 1u];
+    if (begin >= end) { return; }
+
+    const uint32_t kchunks = in_dim / Q4HVQ_MMA_BK;
+    const uint32_t npasses =
+        (out_dim + Q4HVQ_MMA_WARPS * 16u - 1u) / (Q4HVQ_MMA_WARPS * 16u);
+    constexpr uint32_t PN = DOWN ? 1u : 2u;
+    const uint32_t base_proj = DOWN ? 2u : 0u;
+    const uint8_t *book = layers[layer].book[DOWN ? 1u : 0u];
+    if (kchunks == 0u || npasses == 0u) { return; }
+
+    for (uint32_t i = tid; i < Q4HVQ_MMA_BOOK_BYTES; i += Q4HVQ_MMA_THREADS) {
+        s_book[i] = book[i];
+    }
+    __syncthreads();
+
+    for (uint32_t base = begin; base < end; base += Q4HVQ_MMA_BM) {
+        const uint32_t valid = (end - base < Q4HVQ_MMA_BM)
+            ? end - base : Q4HVQ_MMA_BM;
+        for (uint32_t pass = 0u; pass < npasses; pass++) {
+            const uint32_t ntile = pass * Q4HVQ_MMA_WARPS + warp;
+            const uint32_t row0 = ntile * 16u;
+            nvcuda::wmma::fragment<nvcuda::wmma::accumulator,
+                16, 16, 16, float> acc[PN];
+            #pragma unroll
+            for (uint32_t p = 0u; p < PN; p++) {
+                nvcuda::wmma::fill_fragment(acc[p], 0.0f);
+            }
+            for (uint32_t kc = 0u; kc < kchunks; kc++) {
+                __syncthreads();
+                {
+                    const uint32_t t = tid >> 4u, kk = tid & 15u;
+                    float value = 0.0f;
+                    if (t < valid) {
+                        const uint32_t a = rows[base + t];
+                        const uint32_t src = DOWN ? a : (a / n_used);
+                        value = x[(uint64_t)src * in_dim +
+                                  kc * Q4HVQ_MMA_BK + kk];
+                    }
+                    s_a[tid] = __float2bfloat16_rn(value);
+                }
+                #pragma unroll
+                for (uint32_t p = 0u; p < PN; p++) {
+                    const q4hvq_mat m = layers[layer].matrix[
+                        expert * 3u + base_proj + p];
+                    const uint32_t vectors = m.cols / Q4HVQ_VECTOR;
+                    __nv_bfloat16 *dst =
+                        s_b + (warp * 2u + p) * Q4HVQ_MMA_B_ELEMS;
+                    /* One lane owns one 8-wide GVQ1 vector: 32 lanes cover
+                     * the 16 rows x 16 columns tile, so the index is decoded
+                     * once per eight weights. */
+                    {
+                        const uint32_t n = lane >> 1u;
+                        const uint32_t half = lane & 1u;
+                        const uint32_t out_row = row0 + n;
+                        float w[Q4HVQ_VECTOR];
+                        #pragma unroll
+                        for (uint32_t d = 0u; d < Q4HVQ_VECTOR; d++) {
+                            w[d] = 0.0f;
+                        }
+                        if (out_row < out_dim) {
+                            const uint32_t k0 =
+                                kc * Q4HVQ_MMA_BK + half * Q4HVQ_VECTOR;
+                            const uint32_t index = q4hvq_index(m,
+                                (uint64_t)out_row * vectors +
+                                k0 / Q4HVQ_VECTOR);
+                            const float g = __half2float(
+                                ((const __half *)m.gain)[out_row]);
+                            const uint8_t *word = s_book +
+                                (uint64_t)index * Q4HVQ_VECTOR;
+                            #pragma unroll
+                            for (uint32_t d = 0u; d < Q4HVQ_VECTOR; d++) {
+                                w[d] = q4hvq_bf16(glmvq_mul(g,
+                                    glmvq_e4m3(word[d])));
+                            }
+                        }
+                        #pragma unroll
+                        for (uint32_t d = 0u; d < Q4HVQ_VECTOR; d++) {
+                            dst[n * Q4HVQ_MMA_BK + half * Q4HVQ_VECTOR + d] =
+                                __float2bfloat16_rn(w[d]);
+                        }
+                    }
+                }
+                __syncthreads();
+                if (row0 < out_dim) {
+                    nvcuda::wmma::fragment<nvcuda::wmma::matrix_a,
+                        16, 16, 16, __nv_bfloat16,
+                        nvcuda::wmma::row_major> a_frag;
+                    nvcuda::wmma::load_matrix_sync(
+                        a_frag, s_a, Q4HVQ_MMA_BK);
+                    #pragma unroll
+                    for (uint32_t p = 0u; p < PN; p++) {
+                        nvcuda::wmma::fragment<nvcuda::wmma::matrix_b,
+                            16, 16, 16, __nv_bfloat16,
+                            nvcuda::wmma::col_major> b_frag;
+                        nvcuda::wmma::load_matrix_sync(b_frag,
+                            s_b + (warp * 2u + p) * Q4HVQ_MMA_B_ELEMS,
+                            Q4HVQ_MMA_BK);
+                        nvcuda::wmma::mma_sync(acc[p], a_frag, b_frag,
+                            acc[p]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint32_t p = 0u; p < PN; p++) {
+                if (row0 >= out_dim) { break; }
+                nvcuda::wmma::store_matrix_sync(s_c + warp * 256u, acc[p],
+                    16, nvcuda::wmma::mem_row_major);
+                __syncwarp();
+                for (uint32_t e = lane; e < 256u; e += 32u) {
+                    const uint32_t t = e >> 4u, col = e & 15u;
+                    if (t >= valid) { continue; }
+                    const uint32_t out_col = row0 + col;
+                    if (out_col >= out_dim) { continue; }
+                    const uint32_t a = rows[base + t];
+                    float *dst = p ? out1 : out0;
+                    dst[(uint64_t)a * out_dim + out_col] =
+                        s_c[warp * 256u + e];
+                }
+                __syncwarp();
+            }
+        }
+    }
+}
+
 #ifndef Q4HVQ_KERNEL_TEST
+
+/* --- Opt-in tiled path, host side -------------------------------------- */
+
+static int q4hvq_mma_on(void) {
+    const char *v = getenv("DS4_QWEN4_HVQ_MMA");
+    return v && *v && v[0] != '0';
+}
+
+static uint32_t *q4hvq_mma_rows = NULL;
+static uint32_t *q4hvq_mma_offsets = NULL;
+static uint64_t q4hvq_mma_cap = 0u;
+
+/* Grouping scratch, grown to the widest call seen. The hVQ variant runs on the
+ * serial lane; a concurrent second stream would share these buffers, which is
+ * why the opt-in path is not offered to banks. */
+static int q4hvq_mma_scratch(uint64_t assignments) {
+    if (assignments > q4hvq_mma_cap) {
+        uint32_t *grown = NULL;
+        if (cudaMalloc((void **)&grown,
+                (size_t)assignments * sizeof(uint32_t)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+        if (q4hvq_mma_rows) { (void)cudaFree(q4hvq_mma_rows); }
+        q4hvq_mma_rows = grown;
+        q4hvq_mma_cap = assignments;
+    }
+    if (!q4hvq_mma_offsets) {
+        if (cudaMalloc((void **)&q4hvq_mma_offsets,
+                (Q4HVQ_EXPERTS + 1u) * sizeof(uint32_t)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+    }
+    return 1;
+}
+
+template <bool DOWN>
+static int q4hvq_mma_ready(void) {
+    static int ready = -1;
+    if (ready < 0) {
+        ready = cudaFuncSetAttribute((const void *)q4hvq_mma_kernel<DOWN>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            (int)Q4HVQ_MMA_SMEM_BYTES) == cudaSuccess ? 1 : 0;
+        if (!ready) { (void)cudaGetLastError(); }
+    }
+    return ready;
+}
 
 extern "C" int ds4_gpu_qwen4_hvq_plan(ds4_gpu_tensor **out,
         const void *model_map, uint64_t model_size,
@@ -249,6 +503,25 @@ extern "C" int ds4_gpu_qwen4_hvq_gate_up_tensor(ds4_gpu_tensor *gate,
         total_rows > (uint64_t)0x7fffffff * Q4HVQ_ROWS) {
         return 0;
     }
+    if (q4hvq_mma_on() && n_tokens >= Q4HVQ_MMA_BM &&
+        in_dim % Q4HVQ_MMA_BK == 0u && out_dim % 16u == 0u &&
+        q4hvq_mma_scratch(assignments)) {
+        q4hvq_group_kernel<<<1, Q4HVQ_EXPERTS, 0, ds4_current_stream()>>>(
+            (const int32_t *)ids->ptr, assignments,
+            q4hvq_mma_rows, q4hvq_mma_offsets);
+        if (cuda_ok(cudaGetLastError(), "qwen4 hvq group") &&
+            q4hvq_mma_ready<false>()) {
+            q4hvq_mma_kernel<false><<<Q4HVQ_EXPERTS, Q4HVQ_MMA_THREADS,
+                Q4HVQ_MMA_SMEM_BYTES, ds4_current_stream()>>>(
+                (float *)gate->ptr, (float *)up->ptr, (const float *)x->ptr,
+                q4hvq_mma_rows, q4hvq_mma_offsets,
+                (const q4hvq_layer *)plan->ptr, layer, in_dim, out_dim,
+                n_used);
+            if (cuda_ok(cudaGetLastError(), "qwen4 hvq gate/up mma")) {
+                return 1;
+            }
+        }
+    }
     const uint64_t blocks = (total_rows + Q4HVQ_ROWS - 1u) / Q4HVQ_ROWS;
     q4hvq_gate_up_kernel<<<(uint32_t)blocks, Q4HVQ_THREADS, 0,
                            ds4_current_stream()>>>(
@@ -273,6 +546,24 @@ extern "C" int ds4_gpu_qwen4_hvq_down_tensor(ds4_gpu_tensor *out,
         total_rows == 0u ||
         total_rows > (uint64_t)0x7fffffff * Q4HVQ_ROWS) {
         return 0;
+    }
+    if (q4hvq_mma_on() && assignments >= Q4HVQ_MMA_WARPS * Q4HVQ_MMA_BM &&
+        in_dim % Q4HVQ_MMA_BK == 0u && out_dim % 16u == 0u &&
+        q4hvq_mma_scratch(assignments)) {
+        q4hvq_group_kernel<<<1, Q4HVQ_EXPERTS, 0, ds4_current_stream()>>>(
+            (const int32_t *)ids->ptr, assignments,
+            q4hvq_mma_rows, q4hvq_mma_offsets);
+        if (cuda_ok(cudaGetLastError(), "qwen4 hvq group") &&
+            q4hvq_mma_ready<true>()) {
+            q4hvq_mma_kernel<true><<<Q4HVQ_EXPERTS, Q4HVQ_MMA_THREADS,
+                Q4HVQ_MMA_SMEM_BYTES, ds4_current_stream()>>>(
+                (float *)out->ptr, NULL, (const float *)x->ptr,
+                q4hvq_mma_rows, q4hvq_mma_offsets,
+                (const q4hvq_layer *)plan->ptr, layer, in_dim, out_dim, 1u);
+            if (cuda_ok(cudaGetLastError(), "qwen4 hvq down mma")) {
+                return 1;
+            }
+        }
     }
     const uint64_t blocks = (total_rows + Q4HVQ_ROWS - 1u) / Q4HVQ_ROWS;
     q4hvq_down_kernel<<<(uint32_t)blocks, Q4HVQ_THREADS, 0,

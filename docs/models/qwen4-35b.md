@@ -164,9 +164,30 @@ three Q4_K expert stacks with the 82 books and 31,488 matrices
 (`crates/ds4-core/src/qwen4_35b/layout.rs`, `bind.rs`), and the CUDA path
 restores a row per output with the container's own arithmetic: `w =
 bf16(gain * codeword)`, `x = bf16(x)`, f32 accumulation
-(`cuda/qwen4_hvq.cuh`). One launch covers gate and up, one covers down; the
-blocked tile GEMM is the next step, not the current one. The slot cache is
-disabled on this variant because its slot size is a Q4_K slice. The artifact
+(`cuda/qwen4_hvq.cuh`). One launch covers gate and up, one covers down.
+
+### hVQ tiled GEMM (opt-in)
+
+- Switch: `DS4_QWEN4_HVQ_MMA=1`. Unset, empty, or first byte `0` keeps the row kernels.
+- Source: `cuda/qwen4_hvq.cuh`.
+- `q4hvq_group_kernel` `:179` — 256-expert histogram, serial prefix over the table, atomic scatter; writes `rows[assignments]` and `offsets[257]`.
+- `q4hvq_mma_kernel<false>` `:222` — gate/up; 1 CTA per expert, 256 threads, `Q4HVQ_MMA_SMEM_BYTES` = 82,432 B dynamic shared.
+- `q4hvq_mma_kernel<true>` — down; same geometry, `PN=1`, `base_proj=2`.
+- `q4hvq_mma_on` `:368` — switch. `q4hvq_mma_scratch` `:380` — grows the grouping scratch to the widest call. `q4hvq_mma_ready<DOWN>` `:403` — one `cudaFuncSetAttribute` per instantiation.
+- Entries: `ds4_gpu_qwen4_hvq_gate_up_tensor` `:488`, `ds4_gpu_qwen4_hvq_down_tensor` `:534`.
+- Constants `:40`: `Q4HVQ_MMA_BM=16`, `Q4HVQ_MMA_BK=16`, `Q4HVQ_MMA_THREADS=256`, `Q4HVQ_MMA_WARPS=8`, `Q4HVQ_MMA_BOOK_BYTES=65536`.
+- Engagement: gate/up `n_tokens >= 16`; down `assignments >= 128`; `in_dim % 16 == 0`; `out_dim % 16 == 0`; scratch allocation succeeds.
+- Tiles: 16 tokens x 16 outputs x 16 K per warp; gate/up `PN=2`, down `PN=1`; `mma.sync.m16n8k16` BF16 with FP32 accumulate.
+- Arithmetic: `w = bf16(gain * codeword)`, `x = bf16(x)`; f32 sum reassociated versus the row kernels.
+- Fallback: `q4hvq_gate_up_kernel` `:118` / `q4hvq_down_kernel` `:149` on any failed condition, attribute, or launch.
+- Assumes the 8192-word book, router ids 0..255, and `in_dim` equal to the matrix column count.
+- Scratch is process-static: serial lane only, not banks. First-call `cudaMalloc` is not capture-safe. One CTA per SM at 82,432 B.
+- Status: added, unbuilt, unmeasured. Gate: row-versus-tile at 2K/8K/16K with greedy tokens and frontier logits.
+- Tests: `tests/test_qwen4_hvq.cu` covers the row GEMV; no tile test exists.
+- Model estimate, not measured: 8-12x prefill at 2K-8K; ~10x expert GEMM; 3-5x if row indexes hit L2; 1.2-2x at 32K+; decode unchanged; HMMA doubling worth a few percent because the kernel is decode-bound.
+
+The slot cache is disabled on this variant because its slot size is a Q4_K
+slice. The artifact
 is produced by `vq-tools` (`hvq/QWEN4-AGENTS.md`); until its layer-0 gate and
 an identical-resend serving check pass, the variant is a loader and kernel
 contract, not a qualified lane.
@@ -212,5 +233,9 @@ Gates: `cargo test -p ds4-core --test qwen4_hvq` (variant and book map),
    a token-level gate on the artifact passes. `--mtp-mode on` is the
    experiment; `auto` starts drafting only after the support flag is
    raised.
+5. hVQ tile measurement. The opt-in tiled GEMM (`DS4_QWEN4_HVQ_MMA=1`) is
+   added but unbuilt and unmeasured. A row-versus-tile comparison at 2K,
+   8K and 16K, with greedy tokens and frontier logits checked, is the gate
+   before the tile can be more than opt-in.
 
 Evidence: [serving on 12 GiB and GB10](../evidence/campaigns/2026-12/qwen4-35b-optimization-2026-12-06.md).
