@@ -19,10 +19,12 @@ for exact provenance. Historical entries retain their original scope.
   qualified serving lane. [Family contract](docs/models/qwen4-35b.md) · [GEMV gate](tests/test_qwen4_hvq.cu).
 
 - The Qwen4-35B hVQ expert path gained an opt-in tiled BF16 tensor-core
-  prefill GEMM, `DS4_QWEN4_HVQ_MMA=1`. It groups the layer's assignments by
-  expert, stages the 64 KiB E4M3 book in shared memory, decodes one codeword
-  per 16-token tile, and accumulates through `mma.sync.m16n8k16` with FP32
-  accumulation, the class the RTX 4070 SUPER unlock restores to full rate.
+  prefill GEMM, `DS4_QWEN4_HVQ_MMA`. Mode 1 groups the layer's assignments by
+  expert, stages the 64 KiB E4M3 book in shared memory, decodes each codeword
+  once and reuses it across four 16-token tiles, and accumulates through
+  `mma.sync.m16n8k16` with FP32 accumulation, the class the RTX 4070 SUPER
+  unlock restores to full rate. Mode 2 additionally moves the row gain from
+  every weight to the epilogue, a named deviation that needs the logits gate.
   The row kernels stay the default; the switch engages from 16 prompt tokens
   for gate/up and 128 assignments for down, and the tile is not yet measured
   against them or part of the qualified lane.

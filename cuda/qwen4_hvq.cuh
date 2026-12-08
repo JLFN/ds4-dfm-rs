@@ -41,11 +41,12 @@ enum {
     Q4HVQ_MMA_BK = 16,
     Q4HVQ_MMA_THREADS = 256,
     Q4HVQ_MMA_WARPS = 8,
+    Q4HVQ_MMA_TILES = 4,
     Q4HVQ_MMA_BOOK_BYTES = 65536,
     Q4HVQ_MMA_A_ELEMS = Q4HVQ_MMA_BM * Q4HVQ_MMA_BK,
     Q4HVQ_MMA_B_ELEMS = Q4HVQ_MMA_BK * 16,
     Q4HVQ_MMA_SMEM_BYTES = Q4HVQ_MMA_BOOK_BYTES +
-        Q4HVQ_MMA_A_ELEMS * 2 +
+        Q4HVQ_MMA_TILES * Q4HVQ_MMA_A_ELEMS * 2 +
         Q4HVQ_MMA_WARPS * 2 * Q4HVQ_MMA_B_ELEMS * 2 +
         Q4HVQ_MMA_WARPS * 256 * 4,
 };
@@ -218,7 +219,7 @@ __global__ void q4hvq_group_kernel(const int32_t *ids, uint64_t assignments,
  * DOWN reads the assignment-major SwiGLU rows directly; gate/up read the
  * assignment's token row (assignment / n_used). Gate and up share the book
  * and are accumulated side by side. */
-template <bool DOWN>
+template <bool DOWN, bool EPI>
 __global__ void q4hvq_mma_kernel(float *out0, float *out1, const float *x,
         const uint32_t *rows, const uint32_t *offsets,
         const q4hvq_layer *layers, uint32_t layer, uint32_t in_dim,
@@ -227,7 +228,7 @@ __global__ void q4hvq_mma_kernel(float *out0, float *out1, const float *x,
     uint8_t *s_book = q4hvq_smem;
     __nv_bfloat16 *s_a =
         (__nv_bfloat16 *)(q4hvq_smem + Q4HVQ_MMA_BOOK_BYTES);
-    __nv_bfloat16 *s_b = s_a + Q4HVQ_MMA_A_ELEMS;
+    __nv_bfloat16 *s_b = s_a + Q4HVQ_MMA_TILES * Q4HVQ_MMA_A_ELEMS;
     float *s_c = (float *)(s_b +
         Q4HVQ_MMA_WARPS * 2 * Q4HVQ_MMA_B_ELEMS);
 
@@ -252,30 +253,42 @@ __global__ void q4hvq_mma_kernel(float *out0, float *out1, const float *x,
     }
     __syncthreads();
 
-    for (uint32_t base = begin; base < end; base += Q4HVQ_MMA_BM) {
-        const uint32_t valid = (end - base < Q4HVQ_MMA_BM)
-            ? end - base : Q4HVQ_MMA_BM;
+    for (uint32_t base = begin; base < end;
+         base += Q4HVQ_MMA_BM * Q4HVQ_MMA_TILES) {
+        uint32_t valid[Q4HVQ_MMA_TILES];
+        #pragma unroll
+        for (uint32_t t = 0u; t < Q4HVQ_MMA_TILES; t++) {
+            const uint32_t at = base + t * Q4HVQ_MMA_BM;
+            valid[t] = at < end ? ((end - at < Q4HVQ_MMA_BM)
+                ? end - at : Q4HVQ_MMA_BM) : 0u;
+        }
         for (uint32_t pass = 0u; pass < npasses; pass++) {
             const uint32_t ntile = pass * Q4HVQ_MMA_WARPS + warp;
             const uint32_t row0 = ntile * 16u;
             nvcuda::wmma::fragment<nvcuda::wmma::accumulator,
-                16, 16, 16, float> acc[PN];
+                16, 16, 16, float> acc[Q4HVQ_MMA_TILES][PN];
             #pragma unroll
-            for (uint32_t p = 0u; p < PN; p++) {
-                nvcuda::wmma::fill_fragment(acc[p], 0.0f);
+            for (uint32_t t = 0u; t < Q4HVQ_MMA_TILES; t++) {
+                #pragma unroll
+                for (uint32_t p = 0u; p < PN; p++) {
+                    nvcuda::wmma::fill_fragment(acc[t][p], 0.0f);
+                }
             }
             for (uint32_t kc = 0u; kc < kchunks; kc++) {
                 __syncthreads();
-                {
-                    const uint32_t t = tid >> 4u, kk = tid & 15u;
+                #pragma unroll
+                for (uint32_t t = 0u; t < Q4HVQ_MMA_TILES; t++) {
+                    const uint32_t tt = tid >> 4u, kk = tid & 15u;
                     float value = 0.0f;
-                    if (t < valid) {
-                        const uint32_t a = rows[base + t];
+                    if (tt < valid[t]) {
+                        const uint32_t a =
+                            rows[base + t * Q4HVQ_MMA_BM + tt];
                         const uint32_t src = DOWN ? a : (a / n_used);
                         value = x[(uint64_t)src * in_dim +
                                   kc * Q4HVQ_MMA_BK + kk];
                     }
-                    s_a[tid] = __float2bfloat16_rn(value);
+                    s_a[t * Q4HVQ_MMA_A_ELEMS + tid] =
+                        __float2bfloat16_rn(value);
                 }
                 #pragma unroll
                 for (uint32_t p = 0u; p < PN; p++) {
@@ -286,7 +299,7 @@ __global__ void q4hvq_mma_kernel(float *out0, float *out1, const float *x,
                         s_b + (warp * 2u + p) * Q4HVQ_MMA_B_ELEMS;
                     /* One lane owns one 8-wide GVQ1 vector: 32 lanes cover
                      * the 16 rows x 16 columns tile, so the index is decoded
-                     * once per eight weights. */
+                     * once per eight weights and reused by every token tile. */
                     {
                         const uint32_t n = lane >> 1u;
                         const uint32_t half = lane & 1u;
@@ -302,14 +315,21 @@ __global__ void q4hvq_mma_kernel(float *out0, float *out1, const float *x,
                             const uint32_t index = q4hvq_index(m,
                                 (uint64_t)out_row * vectors +
                                 k0 / Q4HVQ_VECTOR);
-                            const float g = __half2float(
-                                ((const __half *)m.gain)[out_row]);
                             const uint8_t *word = s_book +
                                 (uint64_t)index * Q4HVQ_VECTOR;
-                            #pragma unroll
-                            for (uint32_t d = 0u; d < Q4HVQ_VECTOR; d++) {
-                                w[d] = q4hvq_bf16(glmvq_mul(g,
-                                    glmvq_e4m3(word[d])));
+                            if (EPI) {
+                                #pragma unroll
+                                for (uint32_t d = 0u; d < Q4HVQ_VECTOR; d++) {
+                                    w[d] = q4hvq_bf16(glmvq_e4m3(word[d]));
+                                }
+                            } else {
+                                const float g = __half2float(
+                                    ((const __half *)m.gain)[out_row]);
+                                #pragma unroll
+                                for (uint32_t d = 0u; d < Q4HVQ_VECTOR; d++) {
+                                    w[d] = q4hvq_bf16(glmvq_mul(g,
+                                        glmvq_e4m3(word[d])));
+                                }
                             }
                         }
                         #pragma unroll
@@ -321,41 +341,55 @@ __global__ void q4hvq_mma_kernel(float *out0, float *out1, const float *x,
                 }
                 __syncthreads();
                 if (row0 < out_dim) {
-                    nvcuda::wmma::fragment<nvcuda::wmma::matrix_a,
-                        16, 16, 16, __nv_bfloat16,
-                        nvcuda::wmma::row_major> a_frag;
-                    nvcuda::wmma::load_matrix_sync(
-                        a_frag, s_a, Q4HVQ_MMA_BK);
                     #pragma unroll
-                    for (uint32_t p = 0u; p < PN; p++) {
-                        nvcuda::wmma::fragment<nvcuda::wmma::matrix_b,
+                    for (uint32_t t = 0u; t < Q4HVQ_MMA_TILES; t++) {
+                        nvcuda::wmma::fragment<nvcuda::wmma::matrix_a,
                             16, 16, 16, __nv_bfloat16,
-                            nvcuda::wmma::col_major> b_frag;
-                        nvcuda::wmma::load_matrix_sync(b_frag,
-                            s_b + (warp * 2u + p) * Q4HVQ_MMA_B_ELEMS,
-                            Q4HVQ_MMA_BK);
-                        nvcuda::wmma::mma_sync(acc[p], a_frag, b_frag,
-                            acc[p]);
+                            nvcuda::wmma::row_major> a_frag;
+                        nvcuda::wmma::load_matrix_sync(a_frag,
+                            s_a + t * Q4HVQ_MMA_A_ELEMS, Q4HVQ_MMA_BK);
+                        #pragma unroll
+                        for (uint32_t p = 0u; p < PN; p++) {
+                            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b,
+                                16, 16, 16, __nv_bfloat16,
+                                nvcuda::wmma::col_major> b_frag;
+                            nvcuda::wmma::load_matrix_sync(b_frag,
+                                s_b + (warp * 2u + p) * Q4HVQ_MMA_B_ELEMS,
+                                Q4HVQ_MMA_BK);
+                            nvcuda::wmma::mma_sync(acc[t][p], a_frag, b_frag,
+                                acc[t][p]);
+                        }
                     }
                 }
             }
             #pragma unroll
-            for (uint32_t p = 0u; p < PN; p++) {
-                if (row0 >= out_dim) { break; }
-                nvcuda::wmma::store_matrix_sync(s_c + warp * 256u, acc[p],
-                    16, nvcuda::wmma::mem_row_major);
-                __syncwarp();
-                for (uint32_t e = lane; e < 256u; e += 32u) {
-                    const uint32_t t = e >> 4u, col = e & 15u;
-                    if (t >= valid) { continue; }
-                    const uint32_t out_col = row0 + col;
-                    if (out_col >= out_dim) { continue; }
-                    const uint32_t a = rows[base + t];
-                    float *dst = p ? out1 : out0;
-                    dst[(uint64_t)a * out_dim + out_col] =
-                        s_c[warp * 256u + e];
+            for (uint32_t t = 0u; t < Q4HVQ_MMA_TILES; t++) {
+                if (valid[t] == 0u) { continue; }
+                #pragma unroll
+                for (uint32_t p = 0u; p < PN; p++) {
+                    if (row0 >= out_dim) { break; }
+                    nvcuda::wmma::store_matrix_sync(s_c + warp * 256u,
+                        acc[t][p], 16, nvcuda::wmma::mem_row_major);
+                    __syncwarp();
+                    for (uint32_t e = lane; e < 256u; e += 32u) {
+                        const uint32_t tt = e >> 4u, col = e & 15u;
+                        if (tt >= valid[t]) { continue; }
+                        const uint32_t out_col = row0 + col;
+                        if (out_col >= out_dim) { continue; }
+                        const uint32_t a =
+                            rows[base + t * Q4HVQ_MMA_BM + tt];
+                        float value = s_c[warp * 256u + e];
+                        if (EPI) {
+                            const q4hvq_mat m = layers[layer].matrix[
+                                expert * 3u + base_proj + p];
+                            value *= __half2float(
+                                ((const __half *)m.gain)[out_col]);
+                        }
+                        float *dst = p ? out1 : out0;
+                        dst[(uint64_t)a * out_dim + out_col] = value;
+                    }
+                    __syncwarp();
                 }
-                __syncwarp();
             }
         }
     }
@@ -365,9 +399,10 @@ __global__ void q4hvq_mma_kernel(float *out0, float *out1, const float *x,
 
 /* --- Opt-in tiled path, host side -------------------------------------- */
 
-static int q4hvq_mma_on(void) {
+static int q4hvq_mma_mode(void) {
     const char *v = getenv("DS4_QWEN4_HVQ_MMA");
-    return v && *v && v[0] != '0';
+    if (!v || !*v) { return 0; }
+    return atoi(v);
 }
 
 static uint32_t *q4hvq_mma_rows = NULL;
@@ -399,11 +434,12 @@ static int q4hvq_mma_scratch(uint64_t assignments) {
     return 1;
 }
 
-template <bool DOWN>
+template <bool DOWN, bool EPI>
 static int q4hvq_mma_ready(void) {
     static int ready = -1;
     if (ready < 0) {
-        ready = cudaFuncSetAttribute((const void *)q4hvq_mma_kernel<DOWN>,
+        ready = cudaFuncSetAttribute(
+            (const void *)q4hvq_mma_kernel<DOWN, EPI>,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             (int)Q4HVQ_MMA_SMEM_BYTES) == cudaSuccess ? 1 : 0;
         if (!ready) { (void)cudaGetLastError(); }
@@ -503,22 +539,39 @@ extern "C" int ds4_gpu_qwen4_hvq_gate_up_tensor(ds4_gpu_tensor *gate,
         total_rows > (uint64_t)0x7fffffff * Q4HVQ_ROWS) {
         return 0;
     }
-    if (q4hvq_mma_on() && n_tokens >= Q4HVQ_MMA_BM &&
+    const int mode = q4hvq_mma_mode();
+    if (mode > 0 && n_tokens >= Q4HVQ_MMA_BM &&
         in_dim % Q4HVQ_MMA_BK == 0u && out_dim % 16u == 0u &&
         q4hvq_mma_scratch(assignments)) {
         q4hvq_group_kernel<<<1, Q4HVQ_EXPERTS, 0, ds4_current_stream()>>>(
             (const int32_t *)ids->ptr, assignments,
             q4hvq_mma_rows, q4hvq_mma_offsets);
-        if (cuda_ok(cudaGetLastError(), "qwen4 hvq group") &&
-            q4hvq_mma_ready<false>()) {
-            q4hvq_mma_kernel<false><<<Q4HVQ_EXPERTS, Q4HVQ_MMA_THREADS,
-                Q4HVQ_MMA_SMEM_BYTES, ds4_current_stream()>>>(
-                (float *)gate->ptr, (float *)up->ptr, (const float *)x->ptr,
-                q4hvq_mma_rows, q4hvq_mma_offsets,
-                (const q4hvq_layer *)plan->ptr, layer, in_dim, out_dim,
-                n_used);
-            if (cuda_ok(cudaGetLastError(), "qwen4 hvq gate/up mma")) {
-                return 1;
+        if (cuda_ok(cudaGetLastError(), "qwen4 hvq group")) {
+            if (mode >= 2) {
+                if (q4hvq_mma_ready<false, true>()) {
+                    q4hvq_mma_kernel<false, true><<<Q4HVQ_EXPERTS,
+                        Q4HVQ_MMA_THREADS, Q4HVQ_MMA_SMEM_BYTES,
+                        ds4_current_stream()>>>(
+                        (float *)gate->ptr, (float *)up->ptr,
+                        (const float *)x->ptr, q4hvq_mma_rows,
+                        q4hvq_mma_offsets, (const q4hvq_layer *)plan->ptr,
+                        layer, in_dim, out_dim, n_used);
+                    if (cuda_ok(cudaGetLastError(),
+                            "qwen4 hvq gate/up mma epi")) {
+                        return 1;
+                    }
+                }
+            } else if (q4hvq_mma_ready<false, false>()) {
+                q4hvq_mma_kernel<false, false><<<Q4HVQ_EXPERTS,
+                    Q4HVQ_MMA_THREADS, Q4HVQ_MMA_SMEM_BYTES,
+                    ds4_current_stream()>>>(
+                    (float *)gate->ptr, (float *)up->ptr,
+                    (const float *)x->ptr, q4hvq_mma_rows,
+                    q4hvq_mma_offsets, (const q4hvq_layer *)plan->ptr,
+                    layer, in_dim, out_dim, n_used);
+                if (cuda_ok(cudaGetLastError(), "qwen4 hvq gate/up mma")) {
+                    return 1;
+                }
             }
         }
     }
@@ -547,21 +600,39 @@ extern "C" int ds4_gpu_qwen4_hvq_down_tensor(ds4_gpu_tensor *out,
         total_rows > (uint64_t)0x7fffffff * Q4HVQ_ROWS) {
         return 0;
     }
-    if (q4hvq_mma_on() && assignments >= Q4HVQ_MMA_WARPS * Q4HVQ_MMA_BM &&
+    const int mode = q4hvq_mma_mode();
+    if (mode > 0 && assignments >= Q4HVQ_MMA_WARPS * Q4HVQ_MMA_BM &&
         in_dim % Q4HVQ_MMA_BK == 0u && out_dim % 16u == 0u &&
         q4hvq_mma_scratch(assignments)) {
         q4hvq_group_kernel<<<1, Q4HVQ_EXPERTS, 0, ds4_current_stream()>>>(
             (const int32_t *)ids->ptr, assignments,
             q4hvq_mma_rows, q4hvq_mma_offsets);
-        if (cuda_ok(cudaGetLastError(), "qwen4 hvq group") &&
-            q4hvq_mma_ready<true>()) {
-            q4hvq_mma_kernel<true><<<Q4HVQ_EXPERTS, Q4HVQ_MMA_THREADS,
-                Q4HVQ_MMA_SMEM_BYTES, ds4_current_stream()>>>(
-                (float *)out->ptr, NULL, (const float *)x->ptr,
-                q4hvq_mma_rows, q4hvq_mma_offsets,
-                (const q4hvq_layer *)plan->ptr, layer, in_dim, out_dim, 1u);
-            if (cuda_ok(cudaGetLastError(), "qwen4 hvq down mma")) {
-                return 1;
+        if (cuda_ok(cudaGetLastError(), "qwen4 hvq group")) {
+            if (mode >= 2) {
+                if (q4hvq_mma_ready<true, true>()) {
+                    q4hvq_mma_kernel<true, true><<<Q4HVQ_EXPERTS,
+                        Q4HVQ_MMA_THREADS, Q4HVQ_MMA_SMEM_BYTES,
+                        ds4_current_stream()>>>(
+                        (float *)out->ptr, NULL, (const float *)x->ptr,
+                        q4hvq_mma_rows, q4hvq_mma_offsets,
+                        (const q4hvq_layer *)plan->ptr, layer, in_dim,
+                        out_dim, 1u);
+                    if (cuda_ok(cudaGetLastError(),
+                            "qwen4 hvq down mma epi")) {
+                        return 1;
+                    }
+                }
+            } else if (q4hvq_mma_ready<true, false>()) {
+                q4hvq_mma_kernel<true, false><<<Q4HVQ_EXPERTS,
+                    Q4HVQ_MMA_THREADS, Q4HVQ_MMA_SMEM_BYTES,
+                    ds4_current_stream()>>>(
+                    (float *)out->ptr, NULL, (const float *)x->ptr,
+                    q4hvq_mma_rows, q4hvq_mma_offsets,
+                    (const q4hvq_layer *)plan->ptr, layer, in_dim,
+                    out_dim, 1u);
+                if (cuda_ok(cudaGetLastError(), "qwen4 hvq down mma")) {
+                    return 1;
+                }
             }
         }
     }
