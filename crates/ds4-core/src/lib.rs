@@ -2253,10 +2253,13 @@ impl Model {
         }
         let c_path = cstring_path(path)?;
         // Qwen4-35B ships its tower as an mmproj beside (or named by) the
-        // model; the text GGUF has no vision tensors.
+        // model; the text GGUF has no vision tensors.  DS4_QWEN_VISION=0
+        // keeps the 0.84 GiB tower out of a text-only long-context run.
+        let qwen_vision_off = std::env::var_os("DS4_QWEN_VISION").is_some_and(|value| value == "0");
         if (identified.shape.variant == Variant::Qwen4_35B
             || identified.shape.variant == Variant::Qwen4_35B_Hvq)
             && tuning.vision_path.is_none()
+            && !qwen_vision_off
         {
             tuning.vision_path =
                 qwen4_vision::discover(Path::new(path)).map(|p| p.to_string_lossy().into_owned());

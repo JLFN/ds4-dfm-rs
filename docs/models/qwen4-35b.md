@@ -202,6 +202,33 @@ single-file GGUF keeps the old path.
 - Tests: `tests/test_qwen4_hvq.cu` covers the row GEMV; no tile test exists.
 - Model estimate, superseded by the measurement above: 8-12x prefill at 2K-8K; ~10x expert GEMM; 3-5x if row indexes hit L2; 1.2-2x at 32K+; decode unchanged; HMMA doubling worth a few percent because the kernel is decode-bound.
 
+### Long context (128K/256K)
+
+The 12 GiB lane runs 128K and 256K with the q8_0 K/V and index caches:
+
+```
+DS4_QWEN4_HVQ_MMA=1 DS4_QWEN_VISION=0 \
+DS4_QWEN4_KV=q8_0 DS4_QWEN4_INDEX_KV=q8_0 \
+./ds4 --cuda -m <release-dir> -c 262144 ...
+```
+
+The F32 KV estimate is 12.69 GiB at 256K and the fit gate refuses it; the
+q8_0 estimate is 4.20 GiB (1.17 GiB committed for the graph). The dense
+skeleton is copied to the card at bind (`weights_promote_qwen4_hvq_dense`,
+3.22 GiB in two spans) and only the 6.32 GiB of experts stay host-mapped.
+`DS4_QWEN_VISION=0` keeps the 0.84 GiB mmproj tower out of a text-only run.
+Measured with `ds4-bench`, exact tile, 16 greedy tokens:
+
+| ctx | prefill tok/s | decode tok/s | first token | KV cache |
+| --- | --- | --- | --- | --- |
+| 32768 | 305.93 | 20.33 | 0.0501 s | 480 MB |
+| 131072 | 304.95 | 19.87 | 0.0508 s | 1.60 GiB |
+| 262144 | see the 256K run | see the 256K run | | |
+
+The prefill holds because the routed-expert tile is per-token work and the
+indexer selects a bounded top-k; the growing KV cache is q8_0. Decode is the
+row kernels and stays near 20 tok/s from 32K through 128K.
+
 The slot cache is disabled on this variant because its slot size is a Q4_K
 slice. The artifact
 is produced by `vq-tools` (`hvq/QWEN4-AGENTS.md`); until its layer-0 gate and

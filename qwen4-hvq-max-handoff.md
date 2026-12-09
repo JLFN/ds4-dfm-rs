@@ -3,10 +3,23 @@
 Goal: load the completed split hVQ release in the engine and run it with the
 RTX 4070 SUPER gpu-unlock path at full rate.
 
-Status 2026-12-09: the split release loads and runs. Prefill uses the opt-in
-BF16 tensor-core tile (4.9x the row kernels at 1K context); decode uses the
-row kernels and is PCIe-bound. The unlock is active and is what doubles the
-tile's FMLA16/FMLA32 rate.
+Status 2026-12-09: the split release loads and runs at 128K and 256K
+context. Prefill uses the opt-in BF16 tensor-core tile (about 305 tok/s at
+32K and 128K); decode is about 20 tok/s after the dense skeleton moved to
+the card. The unlock is active and is what doubles the tile's FMLA16/FMLA32
+rate.
+
+Long-context command:
+
+```
+DS4_QWEN4_HVQ_MMA=1 DS4_QWEN_VISION=0 \
+DS4_QWEN4_KV=q8_0 DS4_QWEN4_INDEX_KV=q8_0 \
+./ds4 --cuda -m /app/qwen4-hvq-artifact/full/release -c 262144 ...
+```
+
+The q8_0 KV and index caches are what make 256K fit the 12 GiB card; the
+default F32 estimate is 12.69 GiB at 256K and is refused. `DS4_QWEN_VISION=0`
+keeps the 0.84 GiB mmproj tower out of a text-only run.
 
 Workspace: `/data/ds4-qwen4-hvq-max`
 Branch: `qwen4-hvq-max`, base `1bb0e113` plus the uncommitted loader and tile
@@ -61,25 +74,28 @@ R=/app/qwen4-hvq-artifact/full/release
 One-token and short-chat runs also work; the 8-token continuation is identical
 under `DS4_QWEN4_HVQ_MMA=0`, `1` and `2` on the same prompt.
 
-Measured with `ds4-bench`, 1024-token prompt, 16 greedy tokens:
+Measured with `ds4-bench`, exact tile, q8_0 KV/index, vision off, dense
+skeleton on device:
 
-| mode | prefill tok/s | decode tok/s | boot prewarm 512 tok |
-| --- | --- | --- | --- |
-| 0 (row kernels) | 43.06 | 5.56 | 12.1 s |
-| 1 (exact tile) | 210.87 | 5.56 | 4.1 s |
-| 2 (epilogue gain) | 215.56 | 5.58 | 4.0 s |
+| ctx | prefill tok/s | decode tok/s | first token | KV cache |
+| --- | --- | --- | --- | --- |
+| 1024 | 210.87 | 5.56 (before dense promotion) | 0.1807 s | 117 MB |
+| 32768 | 305.93 | 20.33 | 0.0501 s | 480 MB |
+| 131072 | 304.95 | 19.87 | 0.0508 s | 1.60 GiB |
+| 262144 | see the 256K run | see the 256K run | | |
 
-Command:
+Commands:
 
 ```
-DS4_QWEN4_HVQ_MMA=1 ./ds4-bench -m "$R" --cuda \
-  --prompt-file /tmp/bench2k.txt --ctx-start 1024 --ctx-max 1024 \
-  --ctx-alloc 2048 --gen-tokens 16
+DS4_QWEN4_HVQ_MMA=1 DS4_QWEN_VISION=0 DS4_QWEN4_KV=q8_0 \
+DS4_QWEN4_INDEX_KV=q8_0 ./ds4-bench -m "$R" --cuda \
+  --prompt-file /tmp/bench140k.txt --ctx-start 131072 --ctx-max 131072 \
+  --ctx-alloc 139264 --gen-tokens 16
 ```
 
 The tile engages for prefill (`gate/up n_tokens >= 16`, `down assignments >=
-128`); decode is below both gates, so its 5.56 tok/s is the row kernels and is
-not affected by the tile mode. The unlock doubles the BF16 FMLA rate the tile
+128`); decode is below both gates, so its speed is the row kernels and is not
+affected by the tile mode. The unlock doubles the BF16 FMLA rate the tile
 uses; the row kernels use scalar FFMA and do not benefit.
 
 ## What changed to make it load
@@ -122,7 +138,8 @@ uses; the row kernels use scalar FFMA and do not benefit.
    `ds4_gpu_set_model_map(m->map, m->size)` before
    `ds4_gpu_qwen4_hvq_plan`; the later `set_model_map_range` sees the same map
    and returns without repeating the registration. This pins the 9.55 GiB
-   map (`cudaHostRegister`), which is why decode is PCIe-bound.
+   map and makes the plan resolvable; the dense promotion below then moves
+   the every-token skeleton to the card.
 
 5. `crates/ds4-core/src/tensors.rs` and `metadata.rs`: the hVQ metadata check
    follows the part's own `block_count` (80 books for a 40-block split trunk,
@@ -136,18 +153,28 @@ uses; the row kernels use scalar FFMA and do not benefit.
    `w = bf16(gain * codeword)`, mode 2 epilogue gain, 94,208 B shared memory.
    `DS4_QWEN4_HVQ_MMA` selects 0/1/2; unset or 0 keeps the row kernels.
 
+7. Dense promotion: `weights_promote_qwen4_hvq_dense` in `ds4.c` merges the
+   non-expert tensors into contiguous spans (two on the split release: the
+   trunk skeleton, and the mtp skeleton plus token table) and calls
+   `ds4_gpu_qwen4_hvq_promote_dense` in `cuda/qwen4_hvq.cuh`, which copies
+   each span to a device buffer and publishes a device range over the host
+   map. 3.22 GiB moves to the card; the 6.32 GiB of experts stay mapped.
+   `DS4_QWEN4_HVQ_DENSE=0` disables it; the default cap is 4 GiB
+   (`DS4_QWEN4_HVQ_DENSE_MAX_MIB`). This is what raised decode from 5.56 to
+   about 20 tok/s.
+
+8. `DS4_QWEN_VISION=0` in `Model::open` keeps the 0.84 GiB Qwen4 mmproj tower
+   out of a text-only run. It is not needed for text and 128K/256K needs the
+   VRAM.
+
 ## Remaining work
 
-1. Decode performance. The 5.56 tok/s is dominated by dense weights read over
-   PCIe because the whole map is host-pinned. The next step is to register
-   only the expert spans (the 41 layer stacks are contiguous, ~6.7 GiB in the
-   trunk plus ~225 MiB in mtp) and let the dense skeleton (~2.9 GiB) live in
-   device memory. That needs either the shard-aware staged copy
-   (`cuda_stage_copy_to_dev`, which reads shard fds and does not care about
-   registration boundaries) in place of the simple `cudaMemcpy` fallback, or
-   an explicit dense-tensor device-cache pass that publishes device ranges
-   over the mapped experts. Do not simply drop the early registration: the
-   plan then fails on the first matrix.
+1. 256K benchmark. The 256K smoke test loads and generates; the full prefill
+   and decode run is in progress. The 128K run held 304.95 prefill and 19.87
+   decode, so the expectation is that 256K is close. The q8_0 KV and index
+   caches are required: the F32 estimate is 12.69 GiB at 256K and is refused,
+   while the q8_0 plan is 4.20 GiB (measured 1.17 GiB committed for the
+   graph).
 
 2. Quality gate for mode 2. Mode 2 is a named deviation (gain applied to the
    f32 dot product instead of to each codeword). The short-prompt greedy

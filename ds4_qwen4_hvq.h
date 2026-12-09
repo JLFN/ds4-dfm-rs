@@ -30,6 +30,13 @@ int ds4_gpu_qwen4_hvq_plan(ds4_gpu_tensor **out, const void *model_map,
     uint64_t model_size, const ds4_qwen4_hvq_source *sources,
     uint32_t count, uint32_t layers);
 
+/* Copy the dense skeleton spans to device memory and publish them over the
+ * mapped experts, so decode does not read the every-token weights over PCIe.
+ * `offsets`/`sizes` are the merged contiguous dense spans of the model map.
+ * 0 on failure; any span that cannot be allocated stays mapped. */
+int ds4_gpu_qwen4_hvq_promote_dense(const void *model_map, uint64_t model_size,
+    const uint64_t *offsets, const uint64_t *sizes, uint32_t count);
+
 /* Routed expert gate and up for one layer. ids is [tokens * n_used] in
  * token-major assignment order; gate and up are [assignments * out_dim].
  * Each row is the GVQ1 restore's arithmetic: bf16(gain * codeword) times

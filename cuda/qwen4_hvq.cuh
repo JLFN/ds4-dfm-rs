@@ -539,6 +539,93 @@ extern "C" int ds4_gpu_qwen4_hvq_plan(ds4_gpu_tensor **out,
     return 1;
 }
 
+#ifndef Q4HVQ_KERNEL_TEST
+/* The dense skeleton is read on every token; the experts are not.  Copy the
+ * merged dense spans to device memory once and publish them over the host
+ * map, so only the routed experts stay on the PCIe side.  The whole-map
+ * registration that made the plan resolvable also makes these copies cheap
+ * (pinned source).  A span that cannot be allocated stays mapped. */
+extern "C" int ds4_gpu_qwen4_hvq_promote_dense(
+        const void *model_map, uint64_t model_size,
+        const uint64_t *offsets, const uint64_t *sizes, uint32_t count) {
+    if (!model_map || model_size == 0 || !offsets || !sizes || count == 0) {
+        return 0;
+    }
+    const char *off_env = getenv("DS4_QWEN4_HVQ_DENSE");
+    if (off_env && off_env[0] == '0' && off_env[1] == '\0') { return 0; }
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (offsets[i] > model_size || sizes[i] == 0 ||
+            sizes[i] > model_size - offsets[i]) {
+            return 0;
+        }
+        if (total > UINT64_MAX - sizes[i]) { return 0; }
+        total += sizes[i];
+    }
+    uint64_t cap = 4096ull << 20;
+    const char *cap_env = getenv("DS4_QWEN4_HVQ_DENSE_MAX_MIB");
+    if (cap_env && cap_env[0]) {
+        char *end = NULL;
+        unsigned long long mib = strtoull(cap_env, &end, 10);
+        if (end != cap_env && *end == '\0') { cap = mib << 20; }
+    }
+    if (total > cap) {
+        fprintf(stderr,
+                "ds4: Qwen4 hVQ dense weights %.2f GiB exceed the %.2f GiB cap; "
+                "staying host-mapped\n",
+                (double)total / 1073741824.0, (double)cap / 1073741824.0);
+        return 0;
+    }
+    uint64_t copied = 0;
+    uint32_t spans = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        void *dev = NULL;
+        cudaError_t err = cudaMalloc(&dev, (size_t)sizes[i]);
+        if (err != cudaSuccess) {
+            (void)cudaGetLastError();
+            fprintf(stderr,
+                    "ds4: Qwen4 hVQ dense span %.2f GiB did not fit; "
+                    "staying host-mapped\n",
+                    (double)sizes[i] / 1073741824.0);
+            continue;
+        }
+        err = cudaMemcpy(dev, (const char *)model_map + offsets[i],
+                         (size_t)sizes[i], cudaMemcpyHostToDevice);
+        if (err != cudaSuccess) {
+            (void)cudaGetLastError();
+            (void)cudaFree(dev);
+            fprintf(stderr,
+                    "ds4: Qwen4 hVQ dense span copy failed; staying host-mapped\n");
+            continue;
+        }
+        cuda_model_range nr = {};
+        nr.host_base = model_map;
+        nr.offset = offsets[i];
+        nr.bytes = sizes[i];
+        nr.device_ptr = (char *)dev;
+        if (!cuda_model_range_publish(nr)) {
+            (void)cudaFree(dev);
+            continue;
+        }
+        g_model_range_bytes += sizes[i];
+        cuda_mem_note_alloc_src(DS4_MEMC_WEIGHT_SPAN, DS4_MEMD_UNIFIED_DEVICE,
+                                sizes[i], sizes[i], model_map);
+        if (!g_model_plan_frozen) {
+            ds4_gov_publish_use(DS4_GOVC_ENGINE_BOOT, g_model_range_bytes,
+                                g_model_range_bytes);
+        }
+        copied += sizes[i];
+        spans++;
+    }
+    if (copied) {
+        fprintf(stderr,
+                "ds4: Qwen4 hVQ dense weights on device: %.2f GiB in %u spans\n",
+                (double)copied / 1073741824.0, spans);
+    }
+    return copied == total ? 1 : 0;
+}
+#endif
+
 extern "C" int ds4_gpu_qwen4_hvq_gate_up_tensor(ds4_gpu_tensor *gate,
         ds4_gpu_tensor *up, const ds4_gpu_tensor *x, const ds4_gpu_tensor *ids,
         const ds4_gpu_tensor *plan, uint32_t layer, uint32_t in_dim,

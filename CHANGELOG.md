@@ -16,7 +16,11 @@ for exact provenance. Historical entries retain their original scope.
   GGUF type table cannot size. The binder registers the host map before the
   expert plan resolves its pointers. Measured on the 4070 SUPER at 1024
   context: 210.87 prefill tok/s with the exact BF16 tile, 43.06 with the row
-  kernels, 5.56 decode in both. [Family contract](docs/models/qwen4-35b.md).
+  kernels, 5.56 decode in both. At 32K and 128K with q8_0 K/V and index
+  caches, prefill holds at 305.93/304.95 tok/s and decode at 20.33/19.87
+  tok/s; the dense skeleton (3.22 GiB) is copied to the card and only the
+  6.32 GiB of experts stay host-mapped. 256K loads with a 4.20 GiB graph
+  plan. [Family contract](docs/models/qwen4-35b.md).
 
 - Added the Qwen4-35B-A3B hVQ contract and routed-expert path. The artifact
   keeps the `qwen4exp` architecture and the published skeleton, identifies

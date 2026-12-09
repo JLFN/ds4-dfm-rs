@@ -10509,6 +10509,64 @@ static void qwen4_hvq_header(
 /* Build the one device plan of GVQ1 pointers. The matrices are the
  * emitter's names under the checkpoint spelling (`model.layers.N.experts`),
  * while the untouched skeleton keeps the published `blk.N.*` names. */
+typedef struct {
+    uint64_t off, end;
+} qwen4_hvq_dense_span;
+
+static int qwen4_hvq_dense_span_cmp(const void *a, const void *b) {
+    const qwen4_hvq_dense_span *x = a;
+    const qwen4_hvq_dense_span *y = b;
+    return x->off < y->off ? -1 : x->off > y->off;
+}
+
+static bool qwen4_hvq_expert_tensor(const ds4_tensor *t) {
+    static const char prefix[] = "model.layers.";
+    return t->bytes != 0 && t->name.len >= sizeof prefix - 1u &&
+           memcmp(t->name.ptr, prefix, sizeof prefix - 1u) == 0;
+}
+
+/* The dense skeleton is read on every token and the experts are not, so copy
+ * the merged dense spans to device memory and leave only the experts on the
+ * PCIe side.  The spans are contiguous runs of non-expert tensors; two on the
+ * split release (the trunk skeleton, and the mtp skeleton plus token table). */
+static void weights_promote_qwen4_hvq_dense(const ds4_model *m) {
+    if (m->n_tensors == 0 || m->n_tensors > UINT32_MAX) return;
+    qwen4_hvq_dense_span *spans =
+        xcalloc((size_t)m->n_tensors, sizeof(*spans));
+    uint32_t n = 0;
+    for (uint64_t i = 0; i < m->n_tensors; i++) {
+        const ds4_tensor *t = &m->tensors[i];
+        if (t->bytes == 0 || qwen4_hvq_expert_tensor(t)) continue;
+        spans[n].off = t->abs_offset;
+        spans[n].end = t->abs_offset + t->bytes;
+        n++;
+    }
+    qsort(spans, n, sizeof(*spans), qwen4_hvq_dense_span_cmp);
+    uint32_t merged = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (merged && spans[i].off <= spans[merged - 1u].end + 65536u) {
+            if (spans[i].end > spans[merged - 1u].end) {
+                spans[merged - 1u].end = spans[i].end;
+            }
+        } else {
+            spans[merged++] = spans[i];
+        }
+    }
+    if (merged) {
+        uint64_t *offsets = xmalloc((size_t)merged * sizeof(*offsets));
+        uint64_t *sizes = xmalloc((size_t)merged * sizeof(*sizes));
+        for (uint32_t i = 0; i < merged; i++) {
+            offsets[i] = spans[i].off;
+            sizes[i] = spans[i].end - spans[i].off;
+        }
+        (void)ds4_gpu_qwen4_hvq_promote_dense(m->map, m->size, offsets, sizes,
+                                              merged);
+        free(offsets);
+        free(sizes);
+    }
+    free(spans);
+}
+
 static void weights_bind_qwen4_hvq(ds4_weights *w, const ds4_model *m) {
     const uint32_t layers = DS4_N_LAYER + 1u;
     const uint32_t count = layers * (2u + 3u * DS4_N_EXPERT);
@@ -10569,6 +10627,7 @@ static void weights_bind_qwen4_hvq(ds4_weights *w, const ds4_model *m) {
     if (!ok) {
         ds4_die("Qwen4 hVQ plan binding failed");
     }
+    weights_promote_qwen4_hvq_dense(m);
 }
 #endif
 
