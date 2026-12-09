@@ -221,13 +221,19 @@ Measured with `ds4-bench`, exact tile, 16 greedy tokens:
 
 | ctx | prefill tok/s | decode tok/s | first token | KV cache |
 | --- | --- | --- | --- | --- |
-| 32768 | 305.93 | 20.33 | 0.0501 s | 480 MB |
-| 131072 | 304.95 | 19.87 | 0.0508 s | 1.60 GiB |
-| 262144 | see the 256K run | see the 256K run | | |
+| 32768 | 305.93 | 27.07 | 0.0383 s | 480 MB |
+| 131072 | 305.25 | 26.39 | 0.0383 s | 1.60 GiB |
+| 262144 | 301.85 | 19.44 before the decode-kernel unit | 0.0527 s | 3.14 GiB |
 
 The prefill holds because the routed-expert tile is per-token work and the
 indexer selects a bounded top-k; the growing KV cache is q8_0. Decode is the
-row kernels and stays near 20 tok/s from 32K through 128K.
+row kernels and stays near 27 tok/s from 32K through 128K. The decode kernel
+is instruction-bound on the per-weight E4M3 conversion, row gain and bf16
+round; the GLM VQ decode kernel and a per-layer expert staging copy both
+plateau at the same 27, so host-mapped latency is not the limit. The Q4_K
+MMQ path's higher decode rate uses int8 DP4A and per-block scales, a
+different arithmetic; matching it needs an FP8/INT8 tensor-core decode with
+its own quality gate.
 
 The slot cache is disabled on this variant because its slot size is a Q4_K
 slice. The artifact

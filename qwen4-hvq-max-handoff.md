@@ -80,9 +80,9 @@ skeleton on device:
 | ctx | prefill tok/s | decode tok/s | first token | KV cache |
 | --- | --- | --- | --- | --- |
 | 1024 | 210.87 | 5.56 (before dense promotion) | 0.1807 s | 117 MB |
-| 32768 | 305.93 | 20.33 | 0.0501 s | 480 MB |
-| 131072 | 304.95 | 19.87 | 0.0508 s | 1.60 GiB |
-| 262144 | see the 256K run | see the 256K run | | |
+| 32768 | 305.93 | 27.07 | 0.0383 s | 480 MB |
+| 131072 | 305.25 | 26.39 | 0.0383 s | 1.60 GiB |
+| 262144 | 301.85 | 19.44 before the decode-kernel unit; not re-measured | 0.0527 s | 3.14 GiB |
 
 Commands:
 
@@ -167,29 +167,53 @@ uses; the row kernels use scalar FFMA and do not benefit.
    out of a text-only run. It is not needed for text and 128K/256K needs the
    VRAM.
 
+9. Decode GEMV (`cuda/qwen4_hvq.cuh`): one warp per output row with a shuffle
+   reduction, the layer's 64 KiB book staged in shared memory once per CTA,
+   the row's 12-bit index block loaded as three coalesced words per lane, a
+   bf16 x stage reused across rows, and two E4M3 codewords per hardware
+   conversion. Decode at 32K rose from 20.33 to 27.07 tok/s; 128K is 26.39.
+   The tile gates stay at 16 prompt tokens and 128 assignments.
+
+## Decode ceiling
+
+The Q4_K model's ~70 tok/s decode uses the mature MMQ path (int8 DP4A, per
+block scales). The hVQ GVQ1 container needs a per-weight E4M3 conversion,
+a per-row gain multiply and a bf16 round before the f32 fma; that is the
+instruction bound, not PCIe. Measured attempts at the same 32K frontier:
+
+- persistent block-index kernel: 27.07 tok/s;
+- GLM VQ decode kernel reused through `glmvq_decode_item`
+  (`DS4_QWEN4_HVQ_DECODE=glm`): 26.98;
+- per-layer staging of the eight experts' blobs into VRAM before the GLM
+  kernel (5.1 MB copy per layer): 26.41, so host-mapped latency is not the
+  limit.
+
+The format therefore plateaus near 27 tok/s on this card without a different
+dot-product path. Reaching 70 needs an FP8/INT8 tensor-core decode (a
+precision change that needs a quality gate) or a different quantization.
+The Q4_K model cannot hold 256K on the 12 GiB card; hVQ is what makes the
+long context fit.
+
 ## Remaining work
 
-1. 256K benchmark. The 256K smoke test loads and generates; the full prefill
-   and decode run is in progress. The 128K run held 304.95 prefill and 19.87
-   decode, so the expectation is that 256K is close. The q8_0 KV and index
-   caches are required: the F32 estimate is 12.69 GiB at 256K and is refused,
-   while the q8_0 plan is 4.20 GiB (measured 1.17 GiB committed for the
-   graph).
-
-2. Quality gate for mode 2. Mode 2 is a named deviation (gain applied to the
+1. Quality gate for mode 2. Mode 2 is a named deviation (gain applied to the
    f32 dot product instead of to each codeword). The short-prompt greedy
    outputs match modes 0 and 1, but frontier logits, NLL and KL against mode 0
    or the checkpoint are not measured. Mode 1 is the safe default until then.
 
-3. Optional full verification. `release.rs` checks sizes, part identity and
+2. Optional full verification. `release.rs` checks sizes, part identity and
    container structure but does not re-hash the 10.25 GB of part bytes at
    load. A `DS4_QWEN4_RELEASE_VERIFY=1` pass over `files.json` would make a
    corrupted index stream fail before the kernels read it.
 
-4. Tests. Unit tests cover the release roles/paths and the container span
+3. Tests. Unit tests cover the release roles/paths and the container span
    helper; `crates/ds4-core/tests/qwen4_hvq.rs` covers 40 vs 41 blocks. A
    real-release integration test gated on `QWEN4_HVQ_RELEASE=<dir>` would
    exercise identify, inventory and bind without a GPU.
+
+4. A faster decode dot-product path, if the Q4_K speed is the priority:
+   FP8/INT8 tensor cores or a different quantization. Measure frontier logits
+   against the current mode 1 before changing the arithmetic.
 
 ## Traps
 
