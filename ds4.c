@@ -82530,6 +82530,18 @@ static int ds4_session_eval_qwen_mtp(
             s, first_token, accepted, err, errlen);
 
     const uint32_t pos = (uint32_t)s->checkpoint.len;
+    const bool paired = qwen4exp_mtp_pair_verify_enabled() &&
+        qwen4exp_graph_verify_ready(g, pos) &&
+        qwen4exp_graph_verify_ensure(g);
+    /* A sampling session verifies with the caller's sampler (sample-and-match,
+     * ds4_spec_sampler). That needs both verify rows: row 0 decides the draft
+     * and row 1 is the caller's next draw. Only the 35B cycle has the pair;
+     * Qwen3.8 keeps its argmax cycle (reference: antirez/ds4 434ac1de). */
+    const bool sampling = spec_sampling(&s->spec) &&
+        DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B;
+    if (sampling && !paired)
+        return ds4_session_qwen_mtp_plain_step(
+            s, first_token, accepted, err, errlen);
     const double cycle_t0 = now_sec();
     int draft = 0;
     if (!qwen4exp_graph_mtp_step(
@@ -82540,9 +82552,6 @@ static int ds4_session_eval_qwen_mtp(
             s, first_token, accepted, err, errlen);
     }
     ds4_metric_add(&ds4_metrics_get()->spec_drafts, 1);
-    const bool paired = qwen4exp_mtp_pair_verify_enabled() &&
-        qwen4exp_graph_verify_ready(g, pos) &&
-        qwen4exp_graph_verify_ensure(g);
     const bool verified = paired
         ? qwen4exp_graph_verify_pair(
               g, &e->model, &e->weights,
@@ -82560,7 +82569,19 @@ static int ds4_session_eval_qwen_mtp(
     }
 
     int n_accepted = 1;
-    const int target_next = sample_argmax(s->mtp_logits, DS4_N_VOCAB);
+    int target_next = 0;
+    if (sampling) {
+        /* match_rows draws row 0 and stops unless that draw equals the draft;
+         * a matching draw also spends row 1, the caller's next token. The
+         * native acceptance below mirrors the same comparison. */
+        int verify_tokens[2] = { first_token, draft };
+        int drawn[2] = { first_token, draft };
+        spec_sample_rows(&s->spec, s->mtp_logits, DS4_N_VOCAB, DS4_N_VOCAB,
+                         verify_tokens, 2, drawn);
+        target_next = drawn[0];
+    } else {
+        target_next = sample_argmax(s->mtp_logits, DS4_N_VOCAB);
+    }
     if (target_next == draft) {
         const uint64_t hc_row_bytes =
             (uint64_t)DS4_N_EMBD * DS4_N_HC * sizeof(float);
@@ -82738,8 +82759,11 @@ int ds4_session_eval_speculative_argmax(ds4_session *s, int first_token,
 #ifndef DS4_NO_GPU
     /* The Qwen and DeepSeek V4 serial verifiers below compare argmax rows; a
      * sampling session commits one target token (their bank lanes verify
-     * sampled drafts). */
-    if (spec_sampling(&s->spec)) {
+     * sampled drafts). Qwen4-35B is the exception: its pair verifier has both
+     * sampled rows, so ds4_session_eval_qwen_mtp draws them with the caller's
+     * sampler (antirez/ds4 434ac1de). */
+    if (spec_sampling(&s->spec) &&
+        DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B) {
         if (ds4_session_eval(s, first_token, err, errlen) != 0) { return -1; }
         accepted[0] = first_token;
         return 1;
