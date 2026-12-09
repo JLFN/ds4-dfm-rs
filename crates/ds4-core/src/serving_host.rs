@@ -276,6 +276,7 @@ const GEMMA4_CPU_LAYERS_ENV: &str = "DS4_GEMMA4_MOE_CPU_LAYERS";
 const GEMMA4_CACHE_MIB_ENV: &str = "DS4_GEMMA4_MOE_CACHE_MIB";
 /// Qwen4-35B's two 12 GiB-lane switches (ds4_qwen4_cache.inc, ds4.c).
 const QWEN4_CACHE_MIB_ENV: &str = "DS4_QWEN4_MOE_CACHE_MIB";
+const QWEN4_HVQ_CACHE_MIB_ENV: &str = "DS4_QWEN4_HVQ_EXPERT_MIB";
 const QWEN4_KV_ENV: &str = "DS4_QWEN4_KV";
 const QWEN4_INDEX_KV_ENV: &str = "DS4_QWEN4_INDEX_KV";
 const GEMMA4_NATIVE_DEFAULT: u32 = 512;
@@ -455,7 +456,23 @@ fn quote_native_rows(
         }
     }
     let ctx = u64::from(ctx_tokens);
-    let kv = shape.map(|s| bank_kv_bytes(s, ctx, native)).unwrap_or(0);
+    // Qwen4-35B hVQ: price the packed FP8 KV primary, not the F32 bank.
+    // The packed row keeps the 96 non-rotary channels as one E4M3FN byte
+    // and the 32 rotary channels as F32 (ds4_cuda.cu, the FP8 primary
+    // active by default since v0.2.4). The q8_0 QSA and index rows are
+    // priced in qwen_graph_bytes through qwen4_kv_q8/qwen4_index_q8.
+    let kv = match (caps.family, shape) {
+        (ModelFamily::Qwen4, Some(s)) => {
+            let f32 = bank_kv_bytes(s, ctx, native);
+            let dim = u64::from(s.n_head_dim);
+            let packed = dim
+                .saturating_sub(u64::from(s.n_rot))
+                .saturating_add(u64::from(s.n_rot).saturating_mul(SIZEOF_F32));
+            f32.saturating_mul(packed)
+                .saturating_div(dim.saturating_mul(SIZEOF_F32))
+        }
+        _ => shape.map(|s| bank_kv_bytes(s, ctx, native)).unwrap_or(0),
+    };
     // Other families gate speculative allocations on execution settings.
     // Without a bank driver the host does not publish an auto Qwen draft.
     // Explicit drafts still reach native open; its default is one.
@@ -1065,16 +1082,26 @@ fn quote_native_rows(
     // the routed experts are host-cold and only the dense spans are
     // resident, so the shared-weights term must not charge the whole map.
     if caps.family == ModelFamily::Qwen4 {
-        let pool = qwen4_pool_bytes();
+        let hvq = qwen4_hvq_pool_bytes();
+        let pool = if hvq > 0 { hvq } else { qwen4_pool_bytes() };
         if pool > 0 {
             facts.qwen4_pool_bytes = Some(pool);
         }
     }
     let shared_weights = match (caps.family, facts.qwen4_pool_bytes, shape) {
-        (ModelFamily::Qwen4, Some(_), Some(s)) => host
-            .weights_bytes
-            .saturating_sub(qwen4_cold_expert_bytes(s))
-            .saturating_add(host.mtp_bytes),
+        (ModelFamily::Qwen4, Some(_), Some(s)) => {
+            // The hVQ release keeps only the 6.31 GiB expert payload cold;
+            // the Q4_K lane keeps its routed slices cold. Both add the
+            // device pool through quote.expert_cache.
+            let cold = if qwen4_hvq_pool_bytes() > 0 {
+                qwen4_hvq_cold_expert_bytes(s)
+            } else {
+                qwen4_cold_expert_bytes(s)
+            };
+            host.weights_bytes
+                .saturating_sub(cold)
+                .saturating_add(host.mtp_bytes)
+        }
         _ => host.weights_bytes.saturating_add(host.mtp_bytes),
     };
     facts.shared_weights_bytes = Some(shared_weights);
@@ -3977,6 +4004,25 @@ fn qwen4_cold_expert_bytes(shape: Shape) -> u64 {
         .saturating_mul(values)
         .saturating_mul(Q4_K_BLOCK_BYTES)
         / Q4_K_BLOCK_VALUES
+}
+
+/// Qwen4-35B-A3B hVQ device expert cache. The hVQ slot cache reads the same
+/// DS4_QWEN4_MOE_CACHE_MIB knob as the Q4K lane; the old static-copy knob
+/// remains as the fallback when the slot cache is unset.
+fn qwen4_hvq_pool_bytes() -> u64 {
+    let moe = gemma4_env_count(QWEN4_CACHE_MIB_ENV);
+    if moe > 0 {
+        return u64::from(moe) << 20;
+    }
+    u64::from(gemma4_env_count(QWEN4_HVQ_CACHE_MIB_ENV)) << 20
+}
+
+/// Routed-expert payload of the Qwen4-35B-A3B hVQ release: 6.31 GiB of
+/// GVQ1 gate/up/down across the 40 trunk blocks and 256 experts. The dense
+/// skeleton is the complementary span; the quote charges the device cache
+/// term separately (serving.rs quote.expert_cache).
+fn qwen4_hvq_cold_expert_bytes(_shape: Shape) -> u64 {
+    6_775_310_909
 }
 
 /// Peak shared split/softmax buffer. Match the native geometry and its strtol span.

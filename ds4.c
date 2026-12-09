@@ -6125,6 +6125,8 @@ typedef struct {
      * Built once at bind; NULL on every other variant. */
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__)
     ds4_gpu_tensor *qwen4_hvq_plan;
+    /* Q4K-style GVQ1 slot cache (DS4_QWEN4_MOE_CACHE_MIB); NULL when off. */
+    void *qwen4_hvq_cache;
 #endif
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__)
     ds4_gvq_model *glmvq_gpu;
@@ -10648,11 +10650,13 @@ static void weights_bind_qwen4_hvq(ds4_weights *w, const ds4_model *m) {
         ds4_die("Qwen4 hVQ model map registration failed");
     }
     const int ok = ds4_gpu_qwen4_hvq_plan(
-        &w->qwen4_hvq_plan, m->map, m->size, sources, count, layers);
+        &w->qwen4_hvq_plan, m->map, m->size, sources, count, layers,
+        DS4_N_EXPERT_USED);
     free(sources);
     if (!ok) {
         ds4_die("Qwen4 hVQ plan binding failed");
     }
+    w->qwen4_hvq_cache = ds4_gpu_qwen4_hvq_cache();
     weights_promote_qwen4_hvq_dense(m);
 }
 #endif
@@ -12169,6 +12173,8 @@ static void weights_free(ds4_weights *w) {
     ds4_gpu_gvq_unbind(w->glmvq_gpu);
     if (w->xing) ds4_gpu_xing41_unbind(w->xing->device);
     if (w->ernie) ds4_gpu_ernie55_unbind(w->ernie->device);
+    ds4_gpu_qwen4_hvq_cache_free(w->qwen4_hvq_cache);
+    w->qwen4_hvq_cache = NULL;
     ds4_gpu_tensor_free(w->qwen4_hvq_plan);
 #endif
     if (w->ernie) free(w->ernie->embed);
@@ -27067,6 +27073,10 @@ typedef struct {
     /* Borrowed from the weights on the hVQ variant: one device entry per
      * layer with the GVQ1 pointers; NULL on every other artifact. */
     const ds4_gpu_tensor *hvq_plan;
+    /* Borrowed Q4K-style GVQ1 slot cache; NULL unless the MoE cache is on. */
+    void *hvq_cache;
+    /* The cache's route ids: -1 marks a lane the host computes. */
+    ds4_gpu_tensor *hvq_ids;
     uint64_t bytes;
 } ds4_qwen_moe_ws;
 
@@ -27287,11 +27297,12 @@ static bool qwen4exp_row_stable_matmul_tensor(
 static bool qwen4exp_moe_down_hvq(
         ds4_qwen_moe_ws *ws,
         uint32_t         il,
+        const ds4_gpu_tensor *ids,
         uint32_t         n_tokens) {
     const uint64_t assignments = (uint64_t)n_tokens * ws->n_used;
     return assignments <= UINT32_MAX &&
         ds4_gpu_qwen4_hvq_down_tensor(
-            ws->routed_down, ws->routed_mid, ws->selected, ws->hvq_plan,
+            ws->routed_down, ws->routed_mid, ids, ws->hvq_plan,
             il, ws->expert_ff, ws->hidden_size,
             (uint32_t)assignments) != 0;
 }
@@ -27382,6 +27393,45 @@ static bool qwen4exp_moe_prepare(
                 n_expert, n_used, n_tokens))) {
         return false;
     }
+    /* Q4K-style GVQ1 slot cache: decode fills the selected experts into the
+     * global LRU pool and rewrites their plan entries to the slots. The
+     * kernels still read the plan, so the arithmetic is unchanged. A route
+     * shared with another bank or a prefill width keeps the mapped plan. */
+    uint32_t cache_cpu[64];
+    uint32_t cache_ncpu = 0u;
+    const ds4_gpu_tensor *hvq_ids = ws->selected;
+    if (hvq && ws->hvq_cache && !route_ready && !defer_main &&
+        n_tokens <= 2u &&
+        il < ds4_gpu_qwen4_hvq_cache_layers(ws->hvq_cache)) {
+        if (ds4_gpu_qwen4_hvq_cache_route(
+                ws->hvq_cache, il, ws->selected, n_tokens,
+                cache_cpu, &cache_ncpu)) {
+            hvq_ids = ws->hvq_ids;
+        } else {
+            static bool cache_warned = false;
+            if (!cache_warned) {
+                cache_warned = true;
+                fprintf(stderr,
+                        "ds4: Qwen4 hVQ expert cache route failed at layer "
+                        "%u; using the plan as-is\n", il);
+            }
+            cache_ncpu = 0u;
+        }
+    }
+    /* hVQ CPU cold-layer split, llama.cpp's -ncmoe shape: decode widths run
+     * the first N layers' routed experts on the AVX2 host path; the GPU
+     * kernel serves the remaining layers. Prefill keeps the GPU path. The
+     * slot cache owns the misses, so the CPU path is off when it is on. */
+    if (hvq && !ws->hvq_cache && !route_ready && !defer_main &&
+        n_tokens <= 2u &&
+        il < (uint32_t)ds4_gpu_qwen4_hvq_cpu_layers()) {
+        if (!ds4_gpu_qwen4_hvq_cpu_layer(
+                ws->routed_down, input, ws->selected, ws->router_weights,
+                il, hidden, expert_ff, n_tokens, n_used)) {
+            return false;
+        }
+        return true;
+    }
     /* Decode lane: the bounded expert cache translates the selected ids
      * into slot ids and fills what is missing. A prefill width, or a route
      * shared with another bank, keeps the resident map path -- the same
@@ -27403,7 +27453,7 @@ static bool qwen4exp_moe_prepare(
     }
     const bool gate_up_ok = hvq
         ? ds4_gpu_qwen4_hvq_gate_up_tensor(
-              ws->routed_gate, ws->routed_up, input, ws->selected,
+              ws->routed_gate, ws->routed_up, input, hvq_ids,
               ws->hvq_plan, il, hidden, expert_ff, n_tokens, n_used) != 0
         : slot_weights
         ? ds4_gpu_qwen4_moe_gate_up_slots_tensor(
@@ -27434,12 +27484,24 @@ static bool qwen4exp_moe_prepare(
                 ws->router_weights, expert_ff, routed_count)) {
         return false;
     }
-    return defer_main
-        ? qwen4exp_moe_pack_main(ws, layer, n_tokens)
-        : hvq
-        ? qwen4exp_moe_down_hvq(ws, il, n_tokens)
-        : qwen4exp_moe_down_main(ws, model, layer, n_tokens, fuse_tail,
-                                 slot_weights, il);
+    if (defer_main) {
+        return qwen4exp_moe_pack_main(ws, layer, n_tokens);
+    }
+    if (hvq) {
+        if (!qwen4exp_moe_down_hvq(ws, il, hvq_ids, n_tokens)) {
+            return false;
+        }
+        if (cache_ncpu &&
+            !ds4_gpu_qwen4_hvq_cpu_miss(
+                ws->routed_down, input, ws->selected, ws->router_weights,
+                il, hidden, expert_ff, n_tokens, n_used,
+                cache_cpu, cache_ncpu)) {
+            return false;
+        }
+        return true;
+    }
+    return qwen4exp_moe_down_main(ws, model, layer, n_tokens, fuse_tail,
+                                  slot_weights, il);
 }
 
 static bool qwen4exp_moe_main_bank2(
@@ -28752,6 +28814,9 @@ static bool qwen4exp_graph_alloc(ds4_qwen_gpu_graph *graph,
     graph->moe_ws.cache = weights->qwen4_cache;
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__)
     graph->moe_ws.hvq_plan = weights->qwen4_hvq_plan;
+    graph->moe_ws.hvq_cache = weights->qwen4_hvq_cache;
+    graph->moe_ws.hvq_ids = weights->qwen4_hvq_cache
+        ? ds4_gpu_qwen4_hvq_cache_ids(weights->qwen4_hvq_cache) : NULL;
 #endif
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         const bool ok = ds4_qwen4exp_layer_is_full_attention(il)

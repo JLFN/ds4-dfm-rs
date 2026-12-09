@@ -28,7 +28,20 @@ typedef struct {
  * ownership of the returned tensor. 0 on failure (nothing returned). */
 int ds4_gpu_qwen4_hvq_plan(ds4_gpu_tensor **out, const void *model_map,
     uint64_t model_size, const ds4_qwen4_hvq_source *sources,
-    uint32_t count, uint32_t layers);
+    uint32_t count, uint32_t layers, uint32_t n_used);
+
+/* Q4K-style global LRU slot cache for GVQ1 experts
+ * (DS4_QWEN4_MOE_CACHE_MIB). The cache is created by the plan builder with
+ * every expert host-cold; a decode route fills the selected (layer, expert)
+ * blobs into a slot and rewrites that plan entry to the slot. NULL when the
+ * knob is unset. */
+void *ds4_gpu_qwen4_hvq_cache(void);
+uint32_t ds4_gpu_qwen4_hvq_cache_layers(const void *cache);
+int ds4_gpu_qwen4_hvq_cache_route(void *cache, uint32_t layer,
+    const ds4_gpu_tensor *selected, uint32_t n_rows,
+    uint32_t *cpu, uint32_t *ncpu);
+ds4_gpu_tensor *ds4_gpu_qwen4_hvq_cache_ids(void *cache);
+void ds4_gpu_qwen4_hvq_cache_free(void *cache);
 
 /* Whether the plan points at a device-resident copy of the expert blobs and
  * books (the Gemma hVQ placement), rather than the registered host map. */
@@ -56,6 +69,23 @@ int ds4_gpu_qwen4_hvq_down_tensor(ds4_gpu_tensor *out,
     const ds4_gpu_tensor *x, const ds4_gpu_tensor *ids,
     const ds4_gpu_tensor *plan, uint32_t layer, uint32_t in_dim,
     uint32_t out_dim, uint32_t assignments);
+
+/* Decode-only CPU cold-layer path (llama.cpp -ncmoe shape). The first N
+ * layers keep their experts host-cold and run on the CPU AVX2; the device
+ * cache serves the remaining layers. */
+int ds4_gpu_qwen4_hvq_cpu_layers(void);
+int ds4_gpu_qwen4_hvq_cpu_layer(ds4_gpu_tensor *down,
+    const ds4_gpu_tensor *input, const ds4_gpu_tensor *ids,
+    const ds4_gpu_tensor *weights, uint32_t layer, uint32_t hidden,
+    uint32_t ff, uint32_t n_tokens, uint32_t n_used);
+
+/* Gemma-4 MOE_MISS=cpu policy: compute only the listed assignments on the
+ * host pool and overwrite their routed_down rows (the GPU skipped them). */
+int ds4_gpu_qwen4_hvq_cpu_miss(ds4_gpu_tensor *down,
+    const ds4_gpu_tensor *input, const ds4_gpu_tensor *ids,
+    const ds4_gpu_tensor *weights, uint32_t layer, uint32_t hidden,
+    uint32_t ff, uint32_t n_tokens, uint32_t n_used,
+    const uint32_t *assign, uint32_t count);
 
 #ifdef __cplusplus
 }

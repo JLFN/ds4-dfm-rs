@@ -24,6 +24,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <mma.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,6 +74,16 @@ typedef struct {
     const uint8_t *book[2];
     q4hvq_mat matrix[Q4HVQ_MATS];
 } q4hvq_layer;
+
+/* Host plan and expanded books for the CPU cold-layer path.  The device plan
+ * below points cached experts at their device copies; this copy keeps the
+ * host pointers for the layers DS4_QWEN4_HVQ_CPU_LAYERS routes to AVX2. */
+#include "qwen4_cpu_moe.cuh"
+
+static q4hvq_layer *q4hvq_cpu_plan = NULL;
+static uint32_t q4hvq_cpu_plan_layers = 0;
+static uint32_t q4hvq_cpu_limit = 0;
+static __half *q4hvq_cpu_books[64][2];
 
 __device__ __forceinline__ float q4hvq_bf16(float value) {
     return __bfloat162float(__float2bfloat16_rn(value));
@@ -826,15 +837,384 @@ static int q4hvq_mma_ready(void) {
     return ready;
 }
 
+/* ------------------------------------------------------- expert slot cache */
+
+/* The Q4K lane's ds4_qwen4_cache.inc shape, applied to GVQ1 blobs: one
+ * global LRU pool of expert slots, the experts host-cold in the registered
+ * map, and a decode miss fills the selected expert's three blobs into a
+ * slot. Instead of a slot id array, the plan entry for that (layer, expert)
+ * is rewritten to point at the slot; the existing hVQ kernels keep reading
+ * plan[layer].matrix[expert * 3 + proj], so the arithmetic and every kernel
+ * stay unchanged. Prefill keeps the mapped path, as the Q4K cache does.
+ * Sized by DS4_QWEN4_MOE_CACHE_MIB, the same knob as the Q4K lane. */
+
+#define Q4HVQ_CACHE_MAX_ROWS 2
+#define Q4HVQ_CACHE_MAX_USED 32
+#define Q4HVQ_CACHE_MAX_LAYERS 64
+#define Q4HVQ_CACHE_MAX_MIB (1u << 20)
+
+typedef struct {
+    const uint8_t *base;
+    uint64_t bytes;
+} q4hvq_cache_src;
+
+typedef struct {
+    uint64_t gain_rel, main_rel, plane_rel;
+    uint32_t rows, cols, k;
+} q4hvq_cache_tmpl;
+
+typedef struct q4hvq_slot_cache {
+    ds4_gpu_tensor *plan;          /* borrowed from the weights */
+    uint32_t layers, n_used;
+    uint32_t slots, free_slots;
+    uint64_t clock;
+    uint64_t gate_stride, up_stride, down_stride;
+    ds4_gpu_tensor *gate, *up, *down;
+    ds4_gpu_tensor *route_ids;     /* [-1 for a CPU miss] */
+    int32_t route_host[Q4HVQ_CACHE_MAX_ROWS * Q4HVQ_CACHE_MAX_USED];
+    int miss_cpu;                  /* DS4_QWEN4_MOE_MISS=cpu */
+    int32_t *slot_of;              /* [layers * Q4HVQ_EXPERTS] */
+    int32_t *key_of;               /* [slots] layer * experts + expert */
+    uint64_t *used;                /* [slots] LRU stamp */
+    q4hvq_cache_src src[Q4HVQ_CACHE_MAX_LAYERS][Q4HVQ_EXPERTS][3];
+    q4hvq_cache_tmpl tmpl[Q4HVQ_CACHE_MAX_LAYERS][3];
+    const uint8_t *book[Q4HVQ_CACHE_MAX_LAYERS][2];
+    uint64_t hits, misses, evictions, cpu_misses, upload_bytes;
+} q4hvq_slot_cache;
+
+static q4hvq_slot_cache *q4hvq_slot_cache_g = NULL;
+
+static uint64_t q4hvq_cache_mib(void) {
+    const char *v = getenv("DS4_QWEN4_MOE_CACHE_MIB");
+    long mib = v ? strtol(v, NULL, 10) : 0;
+    if (mib <= 0) { return 0; }
+    if (mib > (long)Q4HVQ_CACHE_MAX_MIB) { mib = Q4HVQ_CACHE_MAX_MIB; }
+    return (uint64_t)mib << 20;
+}
+
+/* Gemma-4's DS4_GEMMA4_MOE_MISS=cpu policy: once the pool is full, a decode
+ * miss is computed by the host instead of evicting a resident slot. */
+static int q4hvq_cache_miss_cpu(void) {
+    const char *v = getenv("DS4_QWEN4_MOE_MISS");
+    return v && strcmp(v, "cpu") == 0;
+}
+
+static void q4hvq_cache_free(q4hvq_slot_cache *c) {
+    if (!c) { return; }
+    const uint64_t total = c->hits + c->misses;
+    if (total) {
+        fprintf(stderr,
+                "ds4: Qwen4 hVQ expert cache: hits %llu misses %llu "
+                "cpu %llu evictions %llu (%.1f%% hit), uploaded %.0f MiB\n",
+                (unsigned long long)c->hits,
+                (unsigned long long)c->misses,
+                (unsigned long long)c->cpu_misses,
+                (unsigned long long)c->evictions,
+                total ? 100.0 * (double)c->hits / (double)total : 0.0,
+                (double)c->upload_bytes / 1048576.0);
+    }
+    ds4_gpu_tensor_free(c->gate);
+    ds4_gpu_tensor_free(c->up);
+    ds4_gpu_tensor_free(c->down);
+    ds4_gpu_tensor_free(c->route_ids);
+    free(c->slot_of);
+    free(c->key_of);
+    free(c->used);
+    free(c);
+    if (q4hvq_slot_cache_g == c) { q4hvq_slot_cache_g = NULL; }
+}
+
+static q4hvq_slot_cache *q4hvq_cache_fail(q4hvq_slot_cache *c) {
+    q4hvq_cache_free(c);
+    return NULL;
+}
+
+static void q4hvq_cache_host_mats(const q4hvq_slot_cache *c, uint32_t layer,
+        uint32_t expert, q4hvq_mat mats[3]) {
+    for (uint32_t p = 0u; p < 3u; p++) {
+        const q4hvq_cache_tmpl *t = &c->tmpl[layer][p];
+        const q4hvq_cache_src *s = &c->src[layer][expert][p];
+        q4hvq_mat m;
+        m.rows = t->rows;
+        m.cols = t->cols;
+        m.k = t->k;
+        m.book = c->book[layer][p == 2u ? 1u : 0u];
+        m.gain = s->base + t->gain_rel;
+        m.main = s->base + t->main_rel;
+        m.plane = t->plane_rel ? s->base + t->plane_rel : NULL;
+        mats[p] = m;
+    }
+}
+
+static void q4hvq_cache_slot_mats(const q4hvq_slot_cache *c, uint32_t layer,
+        uint32_t slot, q4hvq_mat mats[3]) {
+    for (uint32_t p = 0u; p < 3u; p++) {
+        const q4hvq_cache_tmpl *t = &c->tmpl[layer][p];
+        const ds4_gpu_tensor *tab = p == 0u ? c->gate
+            : p == 1u ? c->up : c->down;
+        const uint64_t stride = p == 0u ? c->gate_stride
+            : p == 1u ? c->up_stride : c->down_stride;
+        const uint8_t *base = (const uint8_t *)tab->ptr +
+            (uint64_t)slot * stride;
+        q4hvq_mat m;
+        m.rows = t->rows;
+        m.cols = t->cols;
+        m.k = t->k;
+        m.book = c->book[layer][p == 2u ? 1u : 0u];
+        m.gain = base + t->gain_rel;
+        m.main = base + t->main_rel;
+        m.plane = t->plane_rel ? base + t->plane_rel : NULL;
+        mats[p] = m;
+    }
+}
+
+/* One plan entry is three adjacent mats; the sync write is below the slot
+ * copies in bytes and the route has already synchronized to read the ids. */
+static int q4hvq_cache_plan_write(q4hvq_slot_cache *c, uint32_t layer,
+        uint32_t expert, const q4hvq_mat mats[3]) {
+    const uint64_t off = (uint64_t)layer * sizeof(q4hvq_layer) +
+        offsetof(q4hvq_layer, matrix) +
+        (uint64_t)expert * 3u * sizeof(q4hvq_mat);
+    if (off + 3u * sizeof(q4hvq_mat) > c->plan->bytes) { return 0; }
+    return ds4_gpu_tensor_write(c->plan, off, mats,
+                                3u * sizeof(q4hvq_mat));
+}
+
+static int q4hvq_cache_fill(q4hvq_slot_cache *c, uint32_t layer,
+        uint32_t expert, uint32_t slot) {
+    for (uint32_t p = 0u; p < 3u; p++) {
+        const q4hvq_cache_src *s = &c->src[layer][expert][p];
+        ds4_gpu_tensor *tab = p == 0u ? c->gate
+            : p == 1u ? c->up : c->down;
+        const uint64_t stride = p == 0u ? c->gate_stride
+            : p == 1u ? c->up_stride : c->down_stride;
+        if (!s->base || s->bytes == 0u || s->bytes > stride ||
+            !ds4_gpu_tensor_write_async(tab, (uint64_t)slot * stride,
+                                        s->base, s->bytes)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int32_t q4hvq_cache_evict(q4hvq_slot_cache *c) {
+    uint32_t victim = 0u;
+    for (uint32_t s = 1u; s < c->slots; s++) {
+        if (c->used[s] < c->used[victim]) { victim = s; }
+    }
+    const int32_t key = c->key_of[victim];
+    if (key >= 0) {
+        const uint32_t layer = (uint32_t)key / Q4HVQ_EXPERTS;
+        const uint32_t expert = (uint32_t)key % Q4HVQ_EXPERTS;
+        q4hvq_mat mats[3];
+        q4hvq_cache_host_mats(c, layer, expert, mats);
+        if (!q4hvq_cache_plan_write(c, layer, expert, mats)) {
+            return -1;
+        }
+        c->slot_of[key] = -1;
+    }
+    c->evictions++;
+    return (int32_t)victim;
+}
+
+static int q4hvq_cache_route(q4hvq_slot_cache *c, uint32_t layer,
+        const ds4_gpu_tensor *selected, uint32_t n_rows,
+        uint32_t *cpu, uint32_t *ncpu) {
+    if (!c || !selected || !c->route_ids || layer >= c->layers ||
+        n_rows == 0u || n_rows > Q4HVQ_CACHE_MAX_ROWS ||
+        n_rows * c->n_used > Q4HVQ_CACHE_MAX_USED || !cpu || !ncpu) {
+        return 0;
+    }
+    *ncpu = 0u;
+    int32_t ids[Q4HVQ_CACHE_MAX_USED];
+    const uint64_t id_bytes = (uint64_t)n_rows * c->n_used * sizeof(int32_t);
+    if (!ds4_gpu_tensor_read(selected, 0, ids, id_bytes)) { return 0; }
+    for (uint32_t row = 0u; row < n_rows; row++) {
+        for (uint32_t i = 0u; i < c->n_used; i++) {
+            const int32_t e = ids[row * c->n_used + i];
+            if (e < 0 || (uint32_t)e >= Q4HVQ_EXPERTS) { return 0; }
+            const size_t key = (size_t)layer * Q4HVQ_EXPERTS + (uint32_t)e;
+            int32_t s = c->slot_of[key];
+            int32_t rid = e;
+            if (s < 0) {
+                if (c->free_slots > 0u) {
+                    s = (int32_t)(--c->free_slots);
+                } else if (c->miss_cpu) {
+                    /* Gemma's full-pool policy: the host computes this
+                     * expert; the GPU lane is -1 and writes nothing. */
+                    rid = -1;
+                    cpu[(*ncpu)++] = row * c->n_used + i;
+                    c->cpu_misses++;
+                    c->misses++;
+                    c->route_host[row * c->n_used + i] = rid;
+                    continue;
+                } else {
+                    s = q4hvq_cache_evict(c);
+                    if (s < 0) { return 0; }
+                }
+                if (!q4hvq_cache_fill(c, layer, (uint32_t)e, (uint32_t)s)) {
+                    return 0;
+                }
+                q4hvq_mat mats[3];
+                q4hvq_cache_slot_mats(c, layer, (uint32_t)s, mats);
+                if (!q4hvq_cache_plan_write(c, layer, (uint32_t)e, mats)) {
+                    return 0;
+                }
+                c->slot_of[key] = s;
+                c->key_of[s] = (int32_t)key;
+                c->misses++;
+                for (uint32_t p = 0u; p < 3u; p++) {
+                    c->upload_bytes += c->src[layer][(uint32_t)e][p].bytes;
+                }
+            } else {
+                c->hits++;
+            }
+            c->used[s] = ++c->clock;
+            c->route_host[row * c->n_used + i] = rid;
+        }
+    }
+    return ds4_gpu_tensor_write(c->route_ids, 0, c->route_host, id_bytes);
+}
+
+static q4hvq_slot_cache *q4hvq_cache_create(ds4_gpu_tensor *plan,
+        const q4hvq_layer *host, const ds4_qwen4_hvq_source *sources,
+        uint32_t count, uint32_t layers, uint32_t n_used, uint64_t bytes) {
+    if (!plan || !host || !sources || bytes == 0u || layers == 0u ||
+        layers > Q4HVQ_CACHE_MAX_LAYERS || n_used == 0u ||
+        n_used > Q4HVQ_CACHE_MAX_USED ||
+        plan->bytes < (uint64_t)layers * sizeof(q4hvq_layer)) {
+        return NULL;
+    }
+    q4hvq_slot_cache *c =
+        (q4hvq_slot_cache *)calloc(1u, sizeof(*c));
+    if (!c) { return NULL; }
+    c->plan = plan;
+    c->layers = layers;
+    c->n_used = n_used;
+    for (uint32_t i = 0u; i < count; i++) {
+        const ds4_qwen4_hvq_source s = sources[i];
+        if (s.kind != 0u) { continue; }
+        if (s.layer >= layers || s.expert >= Q4HVQ_EXPERTS || s.proj > 2u) {
+            return q4hvq_cache_fail(c);
+        }
+        const q4hvq_mat m =
+            host[s.layer].matrix[s.expert * 3u + s.proj];
+        if (!m.gain || !m.main || m.rows == 0u || m.cols == 0u ||
+            s.bytes == 0u) {
+            return q4hvq_cache_fail(c);
+        }
+        c->src[s.layer][s.expert][s.proj].base =
+            (const uint8_t *)(m.gain - 128);
+        c->src[s.layer][s.expert][s.proj].bytes = s.bytes;
+    }
+    for (uint32_t l = 0u; l < layers; l++) {
+        for (uint32_t p = 0u; p < 3u; p++) {
+            const q4hvq_mat m0 = host[l].matrix[p];
+            if (!m0.gain || !m0.main || !m0.book ||
+                m0.rows == 0u || m0.cols == 0u) {
+                return q4hvq_cache_fail(c);
+            }
+            q4hvq_cache_tmpl *t = &c->tmpl[l][p];
+            t->gain_rel = 128u;
+            t->main_rel = (uint64_t)(m0.main - m0.gain) + 128u;
+            t->plane_rel = m0.plane
+                ? (uint64_t)(m0.plane - m0.gain) + 128u : 0u;
+            t->rows = m0.rows;
+            t->cols = m0.cols;
+            t->k = m0.k;
+            const uint8_t *layer_book = host[l].book[p == 2u ? 1u : 0u];
+            if (!layer_book) { return q4hvq_cache_fail(c); }
+            c->book[l][p == 2u ? 1u : 0u] = layer_book;
+            for (uint32_t e = 0u; e < Q4HVQ_EXPERTS; e++) {
+                const q4hvq_mat m = host[l].matrix[e * 3u + p];
+                if (!m.gain || !m.main || m.rows != t->rows ||
+                    m.cols != t->cols || m.k != t->k ||
+                    (uint64_t)(m.main - m.gain) + 128u != t->main_rel ||
+                    (m.plane ? (uint64_t)(m.plane - m.gain) + 128u : 0u) !=
+                        t->plane_rel ||
+                    c->src[l][e][p].bytes == 0u ||
+                    c->src[l][e][p].bytes > (uint64_t)UINT32_MAX) {
+                    return q4hvq_cache_fail(c);
+                }
+            }
+        }
+    }
+    c->gate_stride = 0u;
+    c->up_stride = 0u;
+    c->down_stride = 0u;
+    for (uint32_t l = 0u; l < layers; l++) {
+        for (uint32_t e = 0u; e < Q4HVQ_EXPERTS; e++) {
+            for (uint32_t p = 0u; p < 3u; p++) {
+                const uint64_t b = c->src[l][e][p].bytes;
+                if (p == 0u && b > c->gate_stride) { c->gate_stride = b; }
+                if (p == 1u && b > c->up_stride) { c->up_stride = b; }
+                if (p == 2u && b > c->down_stride) { c->down_stride = b; }
+            }
+        }
+    }
+    if (!c->gate_stride || !c->up_stride || !c->down_stride) {
+        return q4hvq_cache_fail(c);
+    }
+    const uint64_t per_slot =
+        c->gate_stride + c->up_stride + c->down_stride;
+    uint64_t slots = bytes / per_slot;
+    const uint64_t cap = (uint64_t)layers * Q4HVQ_EXPERTS;
+    if (slots > cap) { slots = cap; }
+    if (slots < n_used) {
+        fprintf(stderr,
+                "ds4: Qwen4 hVQ expert cache: %llu MiB gives %llu slots, "
+                "below the top-%u decode minimum (%llu MiB)\n",
+                (unsigned long long)(bytes >> 20),
+                (unsigned long long)slots, n_used,
+                (unsigned long long)((per_slot * n_used) >> 20));
+        return q4hvq_cache_fail(c);
+    }
+    c->slots = (uint32_t)slots;
+    c->free_slots = c->slots;
+    c->slot_of = (int32_t *)malloc((size_t)layers * Q4HVQ_EXPERTS *
+                                   sizeof(c->slot_of[0]));
+    c->key_of = (int32_t *)malloc((size_t)c->slots * sizeof(c->key_of[0]));
+    c->used = (uint64_t *)calloc(c->slots, sizeof(c->used[0]));
+    c->gate = ds4_gpu_tensor_alloc((uint64_t)c->slots * c->gate_stride);
+    c->up = ds4_gpu_tensor_alloc((uint64_t)c->slots * c->up_stride);
+    c->down = ds4_gpu_tensor_alloc((uint64_t)c->slots * c->down_stride);
+    c->route_ids = ds4_gpu_tensor_alloc(
+        (uint64_t)Q4HVQ_CACHE_MAX_ROWS * n_used * sizeof(int32_t));
+    c->miss_cpu = q4hvq_cache_miss_cpu();
+    if (!c->slot_of || !c->key_of || !c->used ||
+        !c->gate || !c->up || !c->down || !c->route_ids) {
+        fprintf(stderr,
+                "ds4: Qwen4 hVQ expert cache: device allocation of %.0f MiB "
+                "failed\n",
+                (double)per_slot * (double)c->slots / 1048576.0);
+        return q4hvq_cache_fail(c);
+    }
+    for (size_t i = 0u; i < (size_t)layers * Q4HVQ_EXPERTS; i++) {
+        c->slot_of[i] = -1;
+    }
+    for (uint32_t i = 0u; i < c->slots; i++) { c->key_of[i] = -1; }
+    fprintf(stderr,
+            "ds4: Qwen4 hVQ expert cache: %u slots (global LRU), %.0f MiB, "
+            "slot %.0f KiB, miss=%s\n",
+            c->slots,
+            (double)per_slot * (double)c->slots / 1048576.0,
+            (double)per_slot / 1024.0,
+            c->miss_cpu ? "cpu" : "evict");
+    return c;
+}
+
 extern "C" int ds4_gpu_qwen4_hvq_plan(ds4_gpu_tensor **out,
         const void *model_map, uint64_t model_size,
         const ds4_qwen4_hvq_source *sources, uint32_t count,
-        uint32_t layers) {
+        uint32_t layers, uint32_t n_used) {
     if (!out || !model_map || !sources || layers == 0u || layers > 64u ||
-        count == 0u || model_size == 0u) {
+        count == 0u || model_size == 0u || n_used == 0u ||
+        n_used > Q4HVQ_CACHE_MAX_USED) {
         return 0;
     }
     *out = NULL;
+    q4hvq_cache_free(q4hvq_slot_cache_g);
+    const uint64_t slot_bytes = q4hvq_cache_mib();
     q4hvq_layer *host =
         (q4hvq_layer *)calloc(layers, sizeof(q4hvq_layer));
     if (!host) { return 0; }
@@ -892,17 +1272,57 @@ extern "C" int ds4_gpu_qwen4_hvq_plan(ds4_gpu_tensor **out,
                 host[layer].book[i % 3u == 2u ? 1u : 0u];
         }
     }
-    /* Gemma's hVQ lane is fast because its expert set is device-resident;
-     * the Qwen4 set is 6.3 GiB and fits the 12 GiB card beside a 32K graph.
-     * Copy every GVQ1 blob and book once, then point the plan at the copies.
-     * DS4_QWEN4_HVQ_EXPERTS=0 keeps the host map; a failed allocation falls
-     * back to it. The dense promotion yields to the experts unless forced. */
+    /* CPU cold-layer split (llama.cpp's -ncmoe shape): keep the host plan and
+     * expand the two E4M3 books per layer to FP16.  The device cache below
+     * skips these layers so its budget serves only the GPU layers. */
+    free(q4hvq_cpu_plan);
+    q4hvq_cpu_plan =
+        (q4hvq_layer *)malloc((size_t)layers * sizeof(q4hvq_layer));
+    if (!q4hvq_cpu_plan) {
+        free(host);
+        return 0;
+    }
+    memcpy(q4hvq_cpu_plan, host, (size_t)layers * sizeof(q4hvq_layer));
+    q4hvq_cpu_plan_layers = layers;
+    for (uint32_t l = 0u; l < layers && ok; l++) {
+        for (uint32_t b = 0u; b < 2u; b++) {
+            free(q4hvq_cpu_books[l][b]);
+            q4hvq_cpu_books[l][b] =
+                q4cpu_book_expand(q4hvq_cpu_plan[l].book[b]);
+            if (!q4hvq_cpu_books[l][b]) { ok = 0; }
+        }
+    }
+    if (!ok) {
+        free(host);
+        return 0;
+    }
+    const char *cpu_env = getenv("DS4_QWEN4_HVQ_CPU_LAYERS");
+    long cpu_layers = cpu_env ? strtol(cpu_env, NULL, 10) : 0;
+    if (cpu_layers < 0) { cpu_layers = 0; }
+    if (cpu_layers > (long)layers) { cpu_layers = layers; }
+    q4hvq_cpu_limit = (uint32_t)cpu_layers;
+    /* The slot cache keeps every expert host-cold and copies only the two
+     * codebooks per layer; the cache fills one expert slot per routed miss.
+     * That is the Q4K lane's ds4_qwen4_cache.inc shape. Without the cache,
+     * the old static device copy remains: every GVQ1 blob and book once, with
+     * the plan pointed at the copies. A CPU layer keeps only its matrices on
+     * the host; its two codebooks stay on the card because the GPU prefill
+     * reads them by index. DS4_QWEN4_HVQ_EXPERTS=0 keeps the host map; the
+     * dense promotion yields to the static experts unless forced. */
     const char *expert_env = getenv("DS4_QWEN4_HVQ_EXPERTS");
-    const int want_device = !(expert_env && expert_env[0] == '0' &&
-                              expert_env[1] == '\0');
+    const int static_off = expert_env && expert_env[0] == '0' &&
+                           expert_env[1] == '\0';
+    const int books_only = slot_bytes > 0u;
+    const int want_device = books_only || !static_off;
     if (ok && want_device) {
         uint64_t total = 0u;
         for (uint32_t i = 0u; i < count; i++) {
+            if (books_only) {
+                if (sources[i].kind == 0u) { continue; }
+            } else if (sources[i].kind == 0u &&
+                       (uint32_t)sources[i].layer < q4hvq_cpu_limit) {
+                continue;
+            }
             if (total > UINT64_MAX - sources[i].bytes) {
                 ok = 0;
                 break;
@@ -910,13 +1330,15 @@ extern "C" int ds4_gpu_qwen4_hvq_plan(ds4_gpu_tensor **out,
             total += sources[i].bytes;
         }
         uint64_t budget = total;
-        const char *mib_env = getenv("DS4_QWEN4_HVQ_EXPERT_MIB");
-        if (mib_env && mib_env[0]) {
-            char *end = NULL;
-            const unsigned long long mib = strtoull(mib_env, &end, 10);
-            if (end != mib_env && *end == '\0') {
-                budget = (uint64_t)mib << 20;
-                if (budget > total) { budget = total; }
+        if (!books_only) {
+            const char *mib_env = getenv("DS4_QWEN4_HVQ_EXPERT_MIB");
+            if (mib_env && mib_env[0]) {
+                char *end = NULL;
+                const unsigned long long mib = strtoull(mib_env, &end, 10);
+                if (end != mib_env && *end == '\0') {
+                    budget = (uint64_t)mib << 20;
+                    if (budget > total) { budget = total; }
+                }
             }
         }
         void *device = NULL;
@@ -925,6 +1347,12 @@ extern "C" int ds4_gpu_qwen4_hvq_plan(ds4_gpu_tensor **out,
             uint64_t used = 0u;
             for (uint32_t i = 0u; i < count && ok; i++) {
                 const ds4_qwen4_hvq_source *s = &sources[i];
+                if (books_only) {
+                    if (s->kind == 0u) { continue; }
+                } else if (s->kind == 0u &&
+                           (uint32_t)s->layer < q4hvq_cpu_limit) {
+                    continue;
+                }
                 if (used + s->bytes > budget) { continue; }
                 if (cudaMemcpy(at, (const uint8_t *)model_map + s->offset,
                                (size_t)s->bytes,
@@ -947,7 +1375,12 @@ extern "C" int ds4_gpu_qwen4_hvq_plan(ds4_gpu_tensor **out,
                 at += s->bytes;
                 used += s->bytes;
             }
-            if (ok && used) {
+            if (ok && used && books_only) {
+                fprintf(stderr,
+                        "ds4: Qwen4 hVQ codebooks on device: %.2f of %.2f MiB\n",
+                        (double)used / 1048576.0,
+                        (double)total / 1048576.0);
+            } else if (ok && used) {
                 q4hvq_experts_device = 1;
                 fprintf(stderr,
                         "ds4: Qwen4 hVQ experts on device: %.2f of %.2f GiB\n",
@@ -963,16 +1396,212 @@ extern "C" int ds4_gpu_qwen4_hvq_plan(ds4_gpu_tensor **out,
                     "ds4: Qwen4 hVQ experts did not fit; staying host-mapped\n");
         }
     }
+    /* The device plan must carry the post-copy book pointers; the CPU plan
+     * above was copied before the copy and keeps its host books. */
+    for (uint32_t l = 0u; l < layers && ok; l++) {
+        for (uint32_t i = 0u; i < Q4HVQ_MATS; i++) {
+            host[l].matrix[i].book =
+                host[l].book[i % 3u == 2u ? 1u : 0u];
+        }
+    }
     const uint64_t bytes = (uint64_t)layers * sizeof(q4hvq_layer);
     ds4_gpu_tensor *plan = ok ? ds4_gpu_tensor_alloc(bytes) : NULL;
     if (plan && !ds4_gpu_tensor_write(plan, 0u, host, bytes)) {
         ds4_gpu_tensor_free(plan);
         plan = NULL;
     }
+    if (ok && plan && books_only) {
+        q4hvq_slot_cache_g = q4hvq_cache_create(
+            plan, host, sources, count, layers, n_used, slot_bytes);
+        if (!q4hvq_slot_cache_g) { ok = 0; }
+    }
     free(host);
-    if (!plan) { return 0; }
+    if (!plan || !ok) {
+        if (plan) { ds4_gpu_tensor_free(plan); }
+        return 0;
+    }
     *out = plan;
     return 1;
+}
+
+extern "C" void *ds4_gpu_qwen4_hvq_cache(void) {
+    return q4hvq_slot_cache_g;
+}
+
+extern "C" uint32_t ds4_gpu_qwen4_hvq_cache_layers(const void *cache) {
+    const q4hvq_slot_cache *c = (const q4hvq_slot_cache *)cache;
+    return c ? c->layers : 0u;
+}
+
+extern "C" int ds4_gpu_qwen4_hvq_cache_route(void *cache, uint32_t layer,
+        const ds4_gpu_tensor *selected, uint32_t n_rows,
+        uint32_t *cpu, uint32_t *ncpu) {
+    return q4hvq_cache_route((q4hvq_slot_cache *)cache, layer, selected,
+                             n_rows, cpu, ncpu);
+}
+
+extern "C" ds4_gpu_tensor *ds4_gpu_qwen4_hvq_cache_ids(void *cache) {
+    q4hvq_slot_cache *c = (q4hvq_slot_cache *)cache;
+    return c ? c->route_ids : NULL;
+}
+
+extern "C" void ds4_gpu_qwen4_hvq_cache_free(void *cache) {
+    q4hvq_cache_free((q4hvq_slot_cache *)cache);
+}
+
+extern "C" int ds4_gpu_qwen4_hvq_cpu_layers(void) {
+    return (int)q4hvq_cpu_limit;
+}
+
+/* Decode-only cold-layer MoE on the CPU, mirroring the CUDA row arithmetic.
+ * The caller has already routed the token; this writes the layer's
+ * assignment-major routed_down rows and leaves the GPU kernels untouched. */
+extern "C" int ds4_gpu_qwen4_hvq_cpu_layer(
+        ds4_gpu_tensor *down, const ds4_gpu_tensor *input,
+        const ds4_gpu_tensor *ids, const ds4_gpu_tensor *weights,
+        uint32_t layer, uint32_t hidden, uint32_t ff,
+        uint32_t n_tokens, uint32_t n_used) {
+    if (!down || !input || !ids || !weights ||
+        layer >= q4hvq_cpu_plan_layers || hidden == 0u || ff == 0u ||
+        n_tokens == 0u || n_used == 0u) {
+        return 0;
+    }
+    const uint64_t in_count = (uint64_t)n_tokens * hidden;
+    const uint64_t id_count = (uint64_t)n_tokens * n_used;
+    const uint64_t out_count = id_count * hidden;
+    if (in_count > UINT64_MAX / sizeof(float) ||
+        id_count > UINT64_MAX / sizeof(int32_t) ||
+        out_count > UINT64_MAX / sizeof(float) ||
+        input->bytes < in_count * sizeof(float) ||
+        ids->bytes < id_count * sizeof(int32_t) ||
+        weights->bytes < id_count * sizeof(float) ||
+        down->bytes < out_count * sizeof(float)) {
+        return 0;
+    }
+    static float *xin, *win, *dout;
+    static int32_t *iin;
+    static uint64_t cap_in, cap_id, cap_out;
+    if (in_count > cap_in) {
+        free(xin);
+        xin = (float *)malloc((size_t)in_count * sizeof(float));
+        cap_in = xin ? in_count : 0u;
+    }
+    if (id_count > cap_id) {
+        free(iin);
+        free(win);
+        iin = (int32_t *)malloc((size_t)id_count * sizeof(int32_t));
+        win = (float *)malloc((size_t)id_count * sizeof(float));
+        cap_id = (iin && win) ? id_count : 0u;
+    }
+    if (out_count > cap_out) {
+        free(dout);
+        dout = (float *)malloc((size_t)out_count * sizeof(float));
+        cap_out = dout ? out_count : 0u;
+    }
+    if (!xin || !iin || !win || !dout ||
+        in_count > cap_in || id_count > cap_id || out_count > cap_out) {
+        return 0;
+    }
+    cudaStream_t s = ds4_current_stream();
+    if (cudaStreamSynchronize(s) != cudaSuccess ||
+        cudaMemcpyAsync(xin, input->ptr, (size_t)in_count * sizeof(float),
+                        cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+        cudaMemcpyAsync(iin, ids->ptr, (size_t)id_count * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+        cudaMemcpyAsync(win, weights->ptr, (size_t)id_count * sizeof(float),
+                        cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+        cudaStreamSynchronize(s) != cudaSuccess) {
+        return 0;
+    }
+    if (!q4cpu_layer(&q4hvq_cpu_plan[layer], q4hvq_cpu_books[layer],
+                     hidden, ff, n_used, iin, win, xin, n_tokens, dout)) {
+        return 0;
+    }
+    if (cudaMemcpyAsync(down->ptr, dout, (size_t)out_count * sizeof(float),
+                        cudaMemcpyHostToDevice, s) != cudaSuccess) {
+        return 0;
+    }
+    return cudaStreamSynchronize(s) == cudaSuccess;
+}
+
+/* Gemma-4's full-pool CPU miss: compute only the listed assignments on the
+ * AVX2 pool and overwrite their assignment-major routed_down rows, which the
+ * GPU skipped with id -1. The stream is synchronized before the overwrite so
+ * the resident lanes' down kernel has finished. */
+extern "C" int ds4_gpu_qwen4_hvq_cpu_miss(
+        ds4_gpu_tensor *down, const ds4_gpu_tensor *input,
+        const ds4_gpu_tensor *ids, const ds4_gpu_tensor *weights,
+        uint32_t layer, uint32_t hidden, uint32_t ff,
+        uint32_t n_tokens, uint32_t n_used,
+        const uint32_t *assign, uint32_t count) {
+    if (!down || !input || !ids || !weights || !assign || count == 0u ||
+        layer >= q4hvq_cpu_plan_layers || hidden == 0u || ff == 0u ||
+        n_tokens == 0u || n_tokens > 2u || n_used == 0u ||
+        count > n_tokens * n_used) {
+        return 0;
+    }
+    const uint64_t in_count = (uint64_t)n_tokens * hidden;
+    const uint64_t id_count = (uint64_t)n_tokens * n_used;
+    const uint64_t out_count = (uint64_t)count * hidden;
+    if (input->bytes < in_count * sizeof(float) ||
+        ids->bytes < id_count * sizeof(int32_t) ||
+        weights->bytes < id_count * sizeof(float) ||
+        down->bytes < id_count * hidden * sizeof(float)) {
+        return 0;
+    }
+    static float *xin, *win, *dout;
+    static int32_t *iin;
+    static uint64_t cap_in, cap_id, cap_out;
+    if (in_count > cap_in) {
+        free(xin);
+        xin = (float *)malloc((size_t)in_count * sizeof(float));
+        cap_in = xin ? in_count : 0u;
+    }
+    if (id_count > cap_id) {
+        free(iin);
+        free(win);
+        iin = (int32_t *)malloc((size_t)id_count * sizeof(int32_t));
+        win = (float *)malloc((size_t)id_count * sizeof(float));
+        cap_id = (iin && win) ? id_count : 0u;
+    }
+    if (out_count > cap_out) {
+        free(dout);
+        dout = (float *)malloc((size_t)out_count * sizeof(float));
+        cap_out = dout ? out_count : 0u;
+    }
+    if (!xin || !iin || !win || !dout ||
+        in_count > cap_in || id_count > cap_id || out_count > cap_out) {
+        return 0;
+    }
+    cudaStream_t s = ds4_current_stream();
+    if (cudaStreamSynchronize(s) != cudaSuccess ||
+        cudaMemcpyAsync(xin, input->ptr, (size_t)in_count * sizeof(float),
+                        cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+        cudaMemcpyAsync(iin, ids->ptr, (size_t)id_count * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+        cudaMemcpyAsync(win, weights->ptr,
+                        (size_t)id_count * sizeof(float),
+                        cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+        cudaStreamSynchronize(s) != cudaSuccess) {
+        return 0;
+    }
+    if (!q4cpu_miss(&q4hvq_cpu_plan[layer], q4hvq_cpu_books[layer],
+                    hidden, ff, n_used, iin, win, xin, n_tokens,
+                    assign, count, dout)) {
+        return 0;
+    }
+    for (uint32_t k = 0u; k < count; k++) {
+        const uint64_t row = (uint64_t)assign[k] * hidden;
+        if (assign[k] >= n_tokens * n_used ||
+            cudaMemcpyAsync((uint8_t *)down->ptr +
+                                row * sizeof(float),
+                            dout + (size_t)k * hidden,
+                            (size_t)hidden * sizeof(float),
+                            cudaMemcpyHostToDevice, s) != cudaSuccess) {
+            return 0;
+        }
+    }
+    return cudaStreamSynchronize(s) == cudaSuccess;
 }
 
 extern "C" int ds4_gpu_qwen4_hvq_experts_on_device(void) {
