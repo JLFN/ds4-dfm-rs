@@ -949,15 +949,18 @@ struct PartialLimits {
     cut_kind: PartialCut,
 }
 
-/// Qwen4-35B is the one family whose native runtime accepts a cut at the
-/// prompt end: it captures a boundary checkpoint with logits at every request
-/// end (ds4.c:68755) and, on an identical resend, copies the bank at the
-/// frontier it already holds, sampling the retained row with nothing
-/// prefilled (ds4.c:68146, guard ds4.c:68568). Every other family keeps the
-/// one-token-back cut that guarantees a suffix row to prefill.
+/// Qwen4-35B and its hVQ variant are the family whose native runtime accepts
+/// a cut at the prompt end: it captures a boundary checkpoint with logits at
+/// every request end (ds4.c:68755) and, on an identical resend, copies the
+/// bank at the frontier it already holds, sampling the retained row with
+/// nothing prefilled (ds4.c:68146, guard ds4.c:68568). Every other family
+/// keeps the one-token-back cut that guarantees a suffix row to prefill.
+/// The hVQ variant is a separate variant word (30), so it has to be named
+/// here; the plain Qwen4 check alone reproduced the identical-resend bug.
 #[cfg(any(feature = "native", test))]
 fn partial_cut_floor(model_id: i32) -> PartialCut {
-    if model_id == ds4_core::Variant::Qwen4_35B as i32 {
+    if model_id == ds4_core::Variant::Qwen4_35B as i32 ||
+        model_id == ds4_core::Variant::Qwen4_35B_Hvq as i32 {
         PartialCut::WholePrefix
     } else {
         PartialCut::LeaveTailToken
@@ -5145,9 +5148,13 @@ mod bank_tests {
     }
 
     #[test]
-    fn the_full_prefix_cut_is_qwen4_only() {
+    fn the_full_prefix_cut_is_qwen4_family() {
         assert_eq!(
             partial_cut_floor(ds4_core::Variant::Qwen4_35B as i32),
+            PartialCut::WholePrefix
+        );
+        assert_eq!(
+            partial_cut_floor(ds4_core::Variant::Qwen4_35B_Hvq as i32),
             PartialCut::WholePrefix
         );
         for model_id in [
