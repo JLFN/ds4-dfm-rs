@@ -4,22 +4,26 @@ Goal: load the completed split hVQ release in the engine and run it with the
 RTX 4070 SUPER gpu-unlock path at full rate.
 
 Status 2026-12-09: the split release loads and runs at 128K and 256K
-context. Prefill uses the opt-in BF16 tensor-core tile (about 305 tok/s at
-32K and 128K); decode is about 20 tok/s after the dense skeleton moved to
-the card. The unlock is active and is what doubles the tile's FMLA16/FMLA32
-rate.
+context. The Gemma hVQ placement lesson is applied: a bounded expert cache
+keeps the routed GVQ1 blobs and books on the card, which lifts 32K to 719.55
+prefill / 48.18 decode and 128K to 583.64 / 41.16. The all-host lane is
+305.93 / 27.07 at 32K and 305.25 / 26.39 at 128K. The unlock is active and is
+what doubles the tile's FMLA16/FMLA32 rate.
 
-Long-context command:
+Long-context command (budget chosen to fit the session graph):
 
 ```
 DS4_QWEN4_HVQ_MMA=1 DS4_QWEN_VISION=0 \
 DS4_QWEN4_KV=q8_0 DS4_QWEN4_INDEX_KV=q8_0 \
-./ds4 --cuda -m /app/qwen4-hvq-artifact/full/release -c 262144 ...
+DS4_QWEN4_HVQ_EXPERT_MIB=5300 DS4_QWEN4_HVQ_DENSE=1 \
+./ds4 --cuda -m /app/qwen4-hvq-artifact/full/release -c 32768 ...
 ```
 
-The q8_0 KV and index caches are what make 256K fit the 12 GiB card; the
-default F32 estimate is 12.69 GiB at 256K and is refused. `DS4_QWEN_VISION=0`
-keeps the 0.84 GiB mmproj tower out of a text-only run.
+Use 5,300 MiB at 32K, 4,500 MiB at 128K, and about 3,000 MiB at 256K. The
+q8_0 KV and index caches are what make 256K fit the 12 GiB card; the default
+F32 estimate is 12.69 GiB at 256K and is refused. `DS4_QWEN_VISION=0` keeps
+the 0.84 GiB mmproj tower out of a text-only run. `DS4_QWEN4_HVQ_EXPERTS=0`
+restores the all-host lane.
 
 Workspace: `/data/ds4-qwen4-hvq-max`
 Branch: `qwen4-hvq-max`, base `1bb0e113` plus the uncommitted loader and tile
@@ -77,12 +81,19 @@ under `DS4_QWEN4_HVQ_MMA=0`, `1` and `2` on the same prompt.
 Measured with `ds4-bench`, exact tile, q8_0 KV/index, vision off, dense
 skeleton on device:
 
+| ctx | expert cache | prefill tok/s | decode tok/s | first token | KV cache |
+| --- | --- | --- | --- | --- | --- |
+| 32768 | 5,300 MiB | 719.55 | 48.18 | 0.0255 s | 480 MB |
+| 131072 | 4,500 MiB | 583.64 | 41.16 | 0.0246 s | 1.60 GiB |
+| 262144 | 3,000 MiB | pending | pending | | 3.14 GiB |
+
+All-host reference, same kernels without the expert cache:
+
 | ctx | prefill tok/s | decode tok/s | first token | KV cache |
 | --- | --- | --- | --- | --- |
-| 1024 | 210.87 | 5.56 (before dense promotion) | 0.1807 s | 117 MB |
 | 32768 | 305.93 | 27.07 | 0.0383 s | 480 MB |
 | 131072 | 305.25 | 26.39 | 0.0383 s | 1.60 GiB |
-| 262144 | 301.85 | 19.44 before the decode-kernel unit; not re-measured | 0.0527 s | 3.14 GiB |
+| 262144 | 301.85 | 19.44 before the decode-kernel unit | 0.0527 s | 3.14 GiB |
 
 Commands:
 
@@ -171,28 +182,31 @@ uses; the row kernels use scalar FFMA and do not benefit.
    reduction, the layer's 64 KiB book staged in shared memory once per CTA,
    the row's 12-bit index block loaded as three coalesced words per lane, a
    bf16 x stage reused across rows, and two E4M3 codewords per hardware
-   conversion. Decode at 32K rose from 20.33 to 27.07 tok/s; 128K is 26.39.
-   The tile gates stay at 16 prompt tokens and 128 assignments.
+   conversion. This took the all-host lane from 20.33 to 27.07 tok/s at 32K.
 
-## Decode ceiling
+10. Device expert cache: `ds4_gpu_qwen4_hvq_plan` copies the GVQ1 blobs and
+    books to one device buffer up to `DS4_QWEN4_HVQ_EXPERT_MIB` and points the
+    plan at the copies. The dense trunk stays on the card; the nextn block and
+    token table return to the host map (`qwen4_hvq_dense_tail`). 5,300 MiB
+    fits 32K, 4,500 MiB fits 128K, about 3,000 MiB fits 256K. This is the
+    Gemma hVQ lesson and the biggest decode gain: 32K 719.55 / 48.18, 128K
+    583.64 / 41.16.
 
-The Q4_K model's ~70 tok/s decode uses the mature MMQ path (int8 DP4A, per
-block scales). The hVQ GVQ1 container needs a per-weight E4M3 conversion,
-a per-row gain multiply and a bf16 round before the f32 fma; that is the
-instruction bound, not PCIe. Measured attempts at the same 32K frontier:
+## Decode placement
 
-- persistent block-index kernel: 27.07 tok/s;
-- GLM VQ decode kernel reused through `glmvq_decode_item`
-  (`DS4_QWEN4_HVQ_DECODE=glm`): 26.98;
-- per-layer staging of the eight experts' blobs into VRAM before the GLM
-  kernel (5.1 MB copy per layer): 26.41, so host-mapped latency is not the
-  limit.
+The all-host lane plateaus at 27 tok/s because the GVQ1 decode needs a
+per-weight E4M3 conversion, row gain and bf16 round. The GLM VQ decode kernel
+measured the same 26.98, and a per-layer staging copy of the eight selected
+experts measured 26.41: that copy moved the same 5.1 MB per layer the kernel
+would have read, so it did not reduce per-token traffic.
 
-The format therefore plateaus near 27 tok/s on this card without a different
-dot-product path. Reaching 70 needs an FP8/INT8 tensor-core decode (a
-precision change that needs a quality gate) or a different quantization.
-The Q4_K model cannot hold 256K on the 12 GiB card; hVQ is what makes the
-long context fit.
+The persistent device cache is different. It keeps 70-82% of the expert set
+resident across tokens, so the tile and row kernels read most expert weights
+from VRAM. The remaining host-mapped fraction and the conversion arithmetic
+still bound the rate; a dynamic cache with eviction (the Gemma 4 GiB pool
+shape) or a release that fits entirely would add more. The Q4_K model's
+70 tok/s uses int8 DP4A and per-block scales, a different arithmetic; it
+cannot hold 256K on the 12 GiB card.
 
 ## Remaining work
 

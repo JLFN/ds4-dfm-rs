@@ -227,13 +227,42 @@ Measured with `ds4-bench`, exact tile, 16 greedy tokens:
 
 The prefill holds because the routed-expert tile is per-token work and the
 indexer selects a bounded top-k; the growing KV cache is q8_0. Decode is the
-row kernels and stays near 27 tok/s from 32K through 128K. The decode kernel
-is instruction-bound on the per-weight E4M3 conversion, row gain and bf16
-round; the GLM VQ decode kernel and a per-layer expert staging copy both
-plateau at the same 27, so host-mapped latency is not the limit. The Q4_K
-MMQ path's higher decode rate uses int8 DP4A and per-block scales, a
-different arithmetic; matching it needs an FP8/INT8 tensor-core decode with
-its own quality gate.
+row kernels and stays near 27 tok/s from 32K through 128K when every expert
+stays host-mapped. The decode kernel is instruction-bound on the per-weight
+E4M3 conversion, row gain and bf16 round; the GLM VQ decode kernel and a
+per-layer expert staging copy both plateau at the same 27, so host-mapped
+latency is not the limit. The Q4_K MMQ path's higher decode rate uses int8
+DP4A and per-block scales, a different arithmetic.
+
+### Device expert cache
+
+The Gemma hVQ lane is fast because its routed experts are device-resident.
+The same placement works here: `DS4_QWEN4_HVQ_EXPERT_MIB` copies as many
+GVQ1 blobs and books as fit into one device buffer at bind, and the plan
+points at the copies. The dense trunk stays on the card; the nextn block and
+token table go back to the host map because the table is read one row per
+token and the nextn block only runs under MTP. `DS4_QWEN4_HVQ_DENSE=1`
+forces the dense promotion beside the experts; without it the experts win the
+VRAM.
+
+| ctx | expert cache | prefill tok/s | decode tok/s | first token |
+| ---: | ---: | ---: | ---: | ---: |
+| 32768 | 5,300 MiB | 719.55 | 48.18 | 0.0255 s |
+| 131072 | 4,500 MiB | 583.64 | 41.16 | 0.0246 s |
+| 262144 | 3,000 MiB | pending | pending | |
+
+Against the all-host rows above that is 2.35x prefill and 1.78x decode at
+32K, and 1.91x / 1.56x at 128K. The budget is what keeps the session graph
+inside 12 GiB: 32K fits 5,300 MiB, 128K 4,500 MiB, and 256K about 3,000 MiB
+beside its 4.30 GiB graph and 3.14 GiB q8_0 KV. `DS4_QWEN4_HVQ_EXPERTS=0`
+restores the all-host lane.
+
+```
+DS4_QWEN4_HVQ_MMA=1 DS4_QWEN_VISION=0 \
+DS4_QWEN4_KV=q8_0 DS4_QWEN4_INDEX_KV=q8_0 \
+DS4_QWEN4_HVQ_EXPERT_MIB=5300 DS4_QWEN4_HVQ_DENSE=1 \
+./ds4 --cuda -m <release-dir> -c 32768 ...
+```
 
 The slot cache is disabled on this variant because its slot size is a Q4_K
 slice. The artifact
@@ -283,8 +312,9 @@ Gates: `cargo test -p ds4-core --test qwen4_hvq` (variant and book map),
    experiment; `auto` starts drafting only after the support flag is
    raised.
 5. hVQ tile measurement. The opt-in tiled GEMM (`DS4_QWEN4_HVQ_MMA=1`) is
-   added but unbuilt and unmeasured. A row-versus-tile comparison at 2K,
-   8K and 16K, with greedy tokens and frontier logits checked, is the gate
-   before the tile can be more than opt-in.
+   built and measured. Exact mode 1 reads 305.93 prefill / 27.07 decode at
+   32K all-host, and 719.55 / 48.18 with the 5,300 MiB expert cache; the
+   row kernels read 43.06 prefill at the same frontier. Mode 2 reads 215.56
+   at 1K but its frontier-logits and NLL gate is still open.
 
 Evidence: [serving on 12 GiB and GB10](../evidence/campaigns/2026-12/qwen4-35b-optimization-2026-12-06.md).
