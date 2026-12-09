@@ -33,6 +33,7 @@ pub enum TensorError {
     Ernie55Vq(String),
     Xing41Vq(String),
     Hy4(String),
+    Qwen4Hvq(&'static str),
 }
 
 impl TensorError {
@@ -59,6 +60,7 @@ impl TensorError {
             TensorError::Xing41Vq(reason) => format!("xing41-vq {reason}"),
             TensorError::Ernie55Vq(reason) => format!("ernie55-vq {reason}"),
             TensorError::K2hVq(reason) => format!("k2h-vq {reason}"),
+            TensorError::Qwen4Hvq(reason) => format!("qwen4-hvq {reason}"),
         }
     }
 }
@@ -350,6 +352,11 @@ fn parse_one(
         crate::beam_vq::validate_part(g, &mut tensors, pos, data_pos)?;
     } else if crate::ling31_vq::requested(g) {
         crate::ling31_vq::validate_part(g, &mut tensors, pos, data_pos)?;
+    } else if crate::qwen4_35b::claims_hvq(g) {
+        /* Qwen4 hVQ stores GVQ1 matrices and GVBC books under its own
+         * container contract; its reader fills the byte spans from the GVQ1
+         * header, which the generic GGUF type table cannot size. */
+        crate::qwen4_35b::container::validate_part(g, &mut tensors, pos, data_pos)?;
     } else {
         crate::glm_vq::validate_part(g, &mut tensors, pos, data_pos)?;
     }
@@ -438,6 +445,11 @@ impl TensorInventory {
             // `open_gemma4_vq` with the MTP feature.
             if crate::gemma4_vq::is_release(path) {
                 return crate::gemma4_vq::open_dir(path, crate::Gemma4VqFeature::Trunk);
+            }
+            // Qwen4 hVQ releases always carry the nextn part; the combined
+            // catalog is the engine's 41-block bind.
+            if crate::qwen4_35b::release::is_release(path) {
+                return crate::qwen4_35b::release::open(path);
             }
             // Inkling-2 releases open their trunk; drafting asks for `open_inkling2`.
             if crate::inkling2_vq::is_release(path) {

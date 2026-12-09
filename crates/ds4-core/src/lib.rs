@@ -1513,6 +1513,19 @@ fn open_input_assets(path: &Path, shape: &Shape) -> Result<(GgufFile, Vocab)> {
             message: format!("metadata failed: {}", e.token()),
         })?;
         (g, Vocab::load_path(path, shape.family))
+    } else if shape.variant == Variant::Qwen4_35B_Hvq && path.is_dir() {
+        // The split release keeps the token table and the nextn block in
+        // their own parts; the trunk's metadata is the model's.
+        let g = qwen4_35b::release::metadata(path).map_err(|e| Error {
+            code: 1,
+            message: format!("metadata failed: {}", e.token()),
+        })?;
+        crate::validate::validate_file(&g, shape).map_err(|e| Error {
+            code: 1,
+            message: format!("validate failed: {}", e.token()),
+        })?;
+        let vocab = Vocab::load(&g, shape.family);
+        (g, vocab)
     } else if shape.variant == Variant::Mimo26FlashVq {
         let g = mimo2_vq::metadata(path).map_err(|e| Error {
             code: 1,

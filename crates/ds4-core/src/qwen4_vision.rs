@@ -30,7 +30,13 @@ fn fail(path: &Path, what: &str) -> Error {
 
 /// `mmproj-F16.gguf` beside the model, then the common aliases.
 pub fn discover(model: &Path) -> Option<PathBuf> {
-    let dir = model.parent()?;
+    // A release directory holds its own mmproj; a single GGUF keeps it
+    // beside the file.
+    let dir = if model.is_dir() {
+        model
+    } else {
+        model.parent()?
+    };
     for name in [
         SIDECAR_FILE,
         "mmproj-F16.gguf",

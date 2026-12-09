@@ -8,6 +8,16 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- The Qwen4-35B-A3B hVQ split release now loads and runs. `release.json`
+  names the 40-block trunk, the nextn block and the token table as separate
+  GGUF parts; the loader combines them into one tensor directory and one
+  page-aligned shard plan, native maps the shards into one reserved virtual
+  range, and a part-local GVQ1/GVBC reader fills the byte spans the generic
+  GGUF type table cannot size. The binder registers the host map before the
+  expert plan resolves its pointers. Measured on the 4070 SUPER at 1024
+  context: 210.87 prefill tok/s with the exact BF16 tile, 43.06 with the row
+  kernels, 5.56 decode in both. [Family contract](docs/models/qwen4-35b.md).
+
 - Added the Qwen4-35B-A3B hVQ contract and routed-expert path. The artifact
   keeps the `qwen4exp` architecture and the published skeleton, identifies
   itself by `qwen4exp.variant = qwen4-35b-a3b-hvq`, and stores the routed
@@ -21,13 +31,16 @@ for exact provenance. Historical entries retain their original scope.
 - The Qwen4-35B hVQ expert path gained an opt-in tiled BF16 tensor-core
   prefill GEMM, `DS4_QWEN4_HVQ_MMA`. Mode 1 groups the layer's assignments by
   expert, stages the 64 KiB E4M3 book in shared memory, decodes each codeword
-  once and reuses it across four 16-token tiles, and accumulates through
-  `mma.sync.m16n8k16` with FP32 accumulation, the class the RTX 4070 SUPER
-  unlock restores to full rate. Mode 2 additionally moves the row gain from
-  every weight to the epilogue, a named deviation that needs the logits gate.
+  once and reuses it across four 16-token tiles in 32-column chunks, and
+  accumulates through `mma.sync.m16n8k16` with FP32 accumulation, the class
+  the RTX 4070 SUPER unlock restores to full rate. Mode 2 additionally moves
+  the row gain from every weight to the epilogue, a named deviation that needs
+  the logits gate.
   The row kernels stay the default; the switch engages from 16 prompt tokens
-  for gate/up and 128 assignments for down, and the tile is not yet measured
-  against them or part of the qualified lane.
+  for gate/up and 128 assignments for down. At 1024 context the exact tile
+  measured 210.87 prefill tok/s against 43.06 for the row kernels (4.9x);
+  decode is unchanged at 5.56 tok/s. The tile is not part of the qualified
+  lane until mode 2 has a frontier-logits and NLL gate.
   [Family contract](docs/models/qwen4-35b.md).
 
 - Fixed the CUDA build. `make cuda`, `make cuda-spark` and `make -B` no

@@ -153,6 +153,12 @@ impl Template {
             let gguf = crate::gemma4_vq::metadata(path).map_err(asset_error)?;
             return Self::load(path, &gguf);
         }
+        // Qwen4's split release has no tokenizer assets beside the parts; the
+        // trunk's tokenizer.chat_template is the template.
+        if path.is_dir() && crate::qwen4_35b::release::is_release(path) {
+            let gguf = crate::qwen4_35b::release::metadata(path).map_err(asset_error)?;
+            return Self::load(path, &gguf);
+        }
         if path.is_dir() {
             let gguf = crate::glm_vq::metadata(path).map_err(asset_error)?;
             return Self::load(path, &gguf);
@@ -173,7 +179,10 @@ impl Template {
         };
         if gguf.get_string("general.architecture") == Some(b"hy_v4_flash") {
             crate::hy4::chat_assets(dir).map_err(asset_error)?;
-        } else if path.is_dir() && !crate::gemma4_vq::is_release(path) {
+        } else if path.is_dir()
+            && !crate::gemma4_vq::is_release(path)
+            && !crate::qwen4_35b::release::is_release(path)
+        {
             let beam = crate::beam_vq::is_release(path);
             let minimax = crate::minimax_vq::is_release(path);
             let axk2 = crate::axk2_vq::is_release(path);

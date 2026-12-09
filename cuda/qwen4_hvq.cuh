@@ -38,7 +38,7 @@ enum {
      * eight warps per CTA, one CTA per expert, the layer's 64 KiB book in
      * shared memory. */
     Q4HVQ_MMA_BM = 16,
-    Q4HVQ_MMA_BK = 16,
+    Q4HVQ_MMA_BK = 32,
     Q4HVQ_MMA_THREADS = 256,
     Q4HVQ_MMA_WARPS = 8,
     Q4HVQ_MMA_TILES = 4,
@@ -278,17 +278,22 @@ __global__ void q4hvq_mma_kernel(float *out0, float *out1, const float *x,
                 __syncthreads();
                 #pragma unroll
                 for (uint32_t t = 0u; t < Q4HVQ_MMA_TILES; t++) {
-                    const uint32_t tt = tid >> 4u, kk = tid & 15u;
-                    float value = 0.0f;
-                    if (tt < valid[t]) {
-                        const uint32_t a =
-                            rows[base + t * Q4HVQ_MMA_BM + tt];
-                        const uint32_t src = DOWN ? a : (a / n_used);
-                        value = x[(uint64_t)src * in_dim +
-                                  kc * Q4HVQ_MMA_BK + kk];
+                    #pragma unroll
+                    for (uint32_t e = tid; e < Q4HVQ_MMA_A_ELEMS;
+                         e += Q4HVQ_MMA_THREADS) {
+                        const uint32_t row = e / Q4HVQ_MMA_BK;
+                        const uint32_t kk = e % Q4HVQ_MMA_BK;
+                        float value = 0.0f;
+                        if (row < valid[t]) {
+                            const uint32_t a =
+                                rows[base + t * Q4HVQ_MMA_BM + row];
+                            const uint32_t src = DOWN ? a : (a / n_used);
+                            value = x[(uint64_t)src * in_dim +
+                                      kc * Q4HVQ_MMA_BK + kk];
+                        }
+                        s_a[t * Q4HVQ_MMA_A_ELEMS + e] =
+                            __float2bfloat16_rn(value);
                     }
-                    s_a[t * Q4HVQ_MMA_A_ELEMS + tid] =
-                        __float2bfloat16_rn(value);
                 }
                 #pragma unroll
                 for (uint32_t p = 0u; p < PN; p++) {
@@ -297,67 +302,80 @@ __global__ void q4hvq_mma_kernel(float *out0, float *out1, const float *x,
                     const uint32_t vectors = m.cols / Q4HVQ_VECTOR;
                     __nv_bfloat16 *dst =
                         s_b + (warp * 2u + p) * Q4HVQ_MMA_B_ELEMS;
-                    /* One lane owns one 8-wide GVQ1 vector: 32 lanes cover
-                     * the 16 rows x 16 columns tile, so the index is decoded
-                     * once per eight weights and reused by every token tile. */
+                    /* Two lanes per weight row: each owns two 8-wide GVQ1
+                     * vectors, four vectors cover the 32-column chunk, and
+                     * the decode is reused by every token tile. */
                     {
                         const uint32_t n = lane >> 1u;
                         const uint32_t half = lane & 1u;
                         const uint32_t out_row = row0 + n;
-                        float w[Q4HVQ_VECTOR];
                         #pragma unroll
-                        for (uint32_t d = 0u; d < Q4HVQ_VECTOR; d++) {
-                            w[d] = 0.0f;
-                        }
-                        if (out_row < out_dim) {
-                            const uint32_t k0 =
-                                kc * Q4HVQ_MMA_BK + half * Q4HVQ_VECTOR;
-                            const uint32_t index = q4hvq_index(m,
-                                (uint64_t)out_row * vectors +
-                                k0 / Q4HVQ_VECTOR);
-                            const uint8_t *word = s_book +
-                                (uint64_t)index * Q4HVQ_VECTOR;
-                            if (EPI) {
-                                #pragma unroll
-                                for (uint32_t d = 0u; d < Q4HVQ_VECTOR; d++) {
-                                    w[d] = q4hvq_bf16(glmvq_e4m3(word[d]));
-                                }
-                            } else {
-                                const float g = __half2float(
-                                    ((const __half *)m.gain)[out_row]);
-                                #pragma unroll
-                                for (uint32_t d = 0u; d < Q4HVQ_VECTOR; d++) {
-                                    w[d] = q4hvq_bf16(glmvq_mul(g,
-                                        glmvq_e4m3(word[d])));
+                        for (uint32_t q = 0u; q < 2u; q++) {
+                            const uint32_t v = half * 2u + q;
+                            float w[Q4HVQ_VECTOR];
+                            #pragma unroll
+                            for (uint32_t d = 0u; d < Q4HVQ_VECTOR; d++) {
+                                w[d] = 0.0f;
+                            }
+                            if (out_row < out_dim) {
+                                const uint32_t k0 =
+                                    kc * Q4HVQ_MMA_BK +
+                                    v * Q4HVQ_VECTOR;
+                                const uint32_t index = q4hvq_index(m,
+                                    (uint64_t)out_row * vectors +
+                                    k0 / Q4HVQ_VECTOR);
+                                const uint8_t *word = s_book +
+                                    (uint64_t)index * Q4HVQ_VECTOR;
+                                if (EPI) {
+                                    #pragma unroll
+                                    for (uint32_t d = 0u;
+                                         d < Q4HVQ_VECTOR; d++) {
+                                        w[d] = q4hvq_bf16(
+                                            glmvq_e4m3(word[d]));
+                                    }
+                                } else {
+                                    const float g = __half2float(
+                                        ((const __half *)m.gain)[out_row]);
+                                    #pragma unroll
+                                    for (uint32_t d = 0u;
+                                         d < Q4HVQ_VECTOR; d++) {
+                                        w[d] = q4hvq_bf16(glmvq_mul(g,
+                                            glmvq_e4m3(word[d])));
+                                    }
                                 }
                             }
-                        }
-                        #pragma unroll
-                        for (uint32_t d = 0u; d < Q4HVQ_VECTOR; d++) {
-                            dst[n * Q4HVQ_MMA_BK + half * Q4HVQ_VECTOR + d] =
-                                __float2bfloat16_rn(w[d]);
+                            #pragma unroll
+                            for (uint32_t d = 0u; d < Q4HVQ_VECTOR; d++) {
+                                dst[n * Q4HVQ_MMA_BK +
+                                    v * Q4HVQ_VECTOR + d] =
+                                    __float2bfloat16_rn(w[d]);
+                            }
                         }
                     }
                 }
                 __syncthreads();
                 if (row0 < out_dim) {
                     #pragma unroll
-                    for (uint32_t t = 0u; t < Q4HVQ_MMA_TILES; t++) {
-                        nvcuda::wmma::fragment<nvcuda::wmma::matrix_a,
-                            16, 16, 16, __nv_bfloat16,
-                            nvcuda::wmma::row_major> a_frag;
-                        nvcuda::wmma::load_matrix_sync(a_frag,
-                            s_a + t * Q4HVQ_MMA_A_ELEMS, Q4HVQ_MMA_BK);
+                    for (uint32_t kk = 0u; kk < Q4HVQ_MMA_BK / 16u; kk++) {
                         #pragma unroll
-                        for (uint32_t p = 0u; p < PN; p++) {
-                            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b,
+                        for (uint32_t t = 0u; t < Q4HVQ_MMA_TILES; t++) {
+                            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a,
                                 16, 16, 16, __nv_bfloat16,
-                                nvcuda::wmma::col_major> b_frag;
-                            nvcuda::wmma::load_matrix_sync(b_frag,
-                                s_b + (warp * 2u + p) * Q4HVQ_MMA_B_ELEMS,
+                                nvcuda::wmma::row_major> a_frag;
+                            nvcuda::wmma::load_matrix_sync(a_frag,
+                                s_a + t * Q4HVQ_MMA_A_ELEMS + kk * 16u,
                                 Q4HVQ_MMA_BK);
-                            nvcuda::wmma::mma_sync(acc[t][p], a_frag, b_frag,
-                                acc[t][p]);
+                            #pragma unroll
+                            for (uint32_t p = 0u; p < PN; p++) {
+                                nvcuda::wmma::fragment<nvcuda::wmma::matrix_b,
+                                    16, 16, 16, __nv_bfloat16,
+                                    nvcuda::wmma::col_major> b_frag;
+                                nvcuda::wmma::load_matrix_sync(b_frag,
+                                    s_b + (warp * 2u + p) * Q4HVQ_MMA_B_ELEMS +
+                                    kk * 16u, Q4HVQ_MMA_BK);
+                                nvcuda::wmma::mma_sync(acc[t][p], a_frag,
+                                    b_frag, acc[t][p]);
+                            }
                         }
                     }
                 }

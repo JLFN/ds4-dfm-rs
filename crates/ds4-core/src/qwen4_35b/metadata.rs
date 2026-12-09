@@ -178,8 +178,17 @@ pub fn validate_metadata(g: &GgufFile, shape: &Shape) -> Result<(), ValidateErro
     )?;
 
     // The rotary sections cover the rotated half (partial_rotary_factor 0.25).
-    let sections = array_nonnegative_u32s(g, "qwen4exp.rope.dimension_sections", 4)?;
-    if sections.iter().sum::<u32>() != shape.n_rot / 2 {
+    // Qwen4's config states three sections ([11, 11, 10]); the older four-way
+    // form is still accepted, so the length is read rather than pinned.
+    let section_len = g
+        .get_array("qwen4exp.rope.dimension_sections")
+        .map(|a| a.len)
+        .ok_or(ValidateError::TokenKey(
+            "missing-array",
+            "qwen4exp.rope.dimension_sections".into(),
+        ))?;
+    let sections = array_nonnegative_u32s(g, "qwen4exp.rope.dimension_sections", section_len)?;
+    if sections.is_empty() || sections.iter().sum::<u32>() != shape.n_rot / 2 {
         return Err(mismatch("qwen4exp.rope.dimension_sections"));
     }
 
@@ -323,7 +332,19 @@ pub fn validate_hvq(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
     let map = value
         .as_object()
         .ok_or(ValidateError::Token("qwen4exp.codebooks object"))?;
-    let expect = 2 * (shape.n_layer as usize + 1);
+    let blocks = g
+        .get_u32("qwen4exp.block_count")
+        .ok_or(ValidateError::Token("qwen4exp.block_count"))?;
+    let layers = if blocks == shape.n_layer {
+        /* Split release: the trunk carries blocks 0..n_layer-1 and the
+         * optional MTP part carries block n_layer with its own two books. */
+        shape.n_layer
+    } else if blocks == shape.n_layer + shape.n_nextn_predict {
+        shape.n_layer + shape.n_nextn_predict
+    } else {
+        return Err(mismatch("qwen4exp.block_count"));
+    };
+    let expect = 2 * layers as usize;
     if map.len() != expect {
         return Err(ValidateError::TokenKey(
             "qwen4exp.codebooks count",
@@ -340,7 +361,7 @@ pub fn validate_hvq(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
             ));
         }
     }
-    for il in 0..=shape.n_layer {
+    for il in 0..layers {
         for stack in ["gate_up_proj", "down_proj"] {
             let name = hvq_book_name(il, stack);
             if !map.values().any(|v| v.as_str() == Some(name.as_str())) {

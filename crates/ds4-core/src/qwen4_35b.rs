@@ -10,8 +10,10 @@ use crate::gguf::GgufFile;
 use crate::shape::{Variant, SHAPE_QWEN38_FLASH_NEXT, SHAPE_QWEN4_35B};
 
 pub mod bind;
+pub mod container;
 pub mod layout;
 pub mod metadata;
+pub mod release;
 
 /// Qwen/Qwen4-35B-A3B config.json: `ngram_size`, `heads_per_ngram`,
 /// `ple_conv_kernel_size`, and `ple_layer_ids` [2] (one-based), which the

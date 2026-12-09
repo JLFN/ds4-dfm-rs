@@ -266,6 +266,9 @@ pub fn identify_gguf(path: &Path) -> Result<Identified, IdentifyError> {
         if crate::gemma4_vq::is_release(path) {
             return crate::gemma4_vq::identify(path);
         }
+        if crate::qwen4_35b::release::is_release(path) {
+            return crate::qwen4_35b::release::identify(path);
+        }
         return crate::glm_vq::identify(path);
     }
     let g = GgufFile::open(path)?;

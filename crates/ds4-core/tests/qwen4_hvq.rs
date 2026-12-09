@@ -52,10 +52,10 @@ fn tmp(name: &str) -> PathBuf {
 }
 
 /// The book map `vq-gguf emit` writes: one id per stack and layer.
-fn book_map() -> String {
+fn book_map(layers: u32) -> String {
     let mut map = serde_json::Map::new();
     let mut id = 0u32;
-    for il in 0..=40u32 {
+    for il in 0..layers {
         for stack in ["gate_up_proj", "down_proj"] {
             map.insert(
                 id.to_string(),
@@ -103,7 +103,7 @@ fn plain_qwen4_is_untouched() {
 
 #[test]
 fn hvq_variant_word_selects_the_hvq_contract() {
-    let map = book_map();
+    let map = book_map(41);
     let path = write_hvq("hvq.gguf", &hvq_keys(&map));
     let id = identify_gguf(&path).unwrap();
     assert_eq!(id.shape.variant, Variant::Qwen4_35B_Hvq);
@@ -119,7 +119,7 @@ fn hvq_variant_word_selects_the_hvq_contract() {
 
 #[test]
 fn hvq_rejects_a_wrong_container_version() {
-    let map = book_map();
+    let map = book_map(41);
     let mut keys = hvq_keys(&map);
     for (key, val) in keys.iter_mut() {
         if *key == "qwen4exp.format_version" {
@@ -134,7 +134,7 @@ fn hvq_rejects_a_wrong_container_version() {
 #[test]
 fn hvq_rejects_a_book_map_missing_a_stack() {
     let mut map: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_str(&book_map()).unwrap();
+        serde_json::from_str(&book_map(41)).unwrap();
     map.remove("0");
     let map = serde_json::Value::Object(map).to_string();
     let path = write_hvq("hvq-short.gguf", &hvq_keys(&map));
@@ -144,7 +144,9 @@ fn hvq_rejects_a_book_map_missing_a_stack() {
 
 #[test]
 fn hvq_accepts_the_separate_mtp_block_count() {
-    let map = book_map();
+    // The split trunk is 40 blocks with 80 books; block 40 and its two
+    // books live in the optional mtp part.
+    let map = book_map(40);
     let mut keys = hvq_keys(&map);
     for (key, val) in keys.iter_mut() {
         if *key == "qwen4exp.block_count" {

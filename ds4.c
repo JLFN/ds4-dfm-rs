@@ -10551,6 +10551,18 @@ static void weights_bind_qwen4_hvq(ds4_weights *w, const ds4_model *m) {
         free(sources);
         ds4_die("Qwen4 hVQ source count");
     }
+    /* The plan holds raw device-visible pointers into the host map: the
+     * experts stay host-resident (9 GiB does not fit the card), so the map
+     * must be registered before the plan resolves a source.  The engine's
+     * whole-map registration runs after weights_bind, too late for this
+     * binder; per-range registration would page-round each tensor over its
+     * neighbour and a matrix straddling the book's registration fails the
+     * cold copy.  Register once here; the later set_model_map_range call
+     * sees the same map and returns without repeating it. */
+    if (!ds4_gpu_set_model_map(m->map, m->size)) {
+        free(sources);
+        ds4_die("Qwen4 hVQ model map registration failed");
+    }
     const int ok = ds4_gpu_qwen4_hvq_plan(
         &w->qwen4_hvq_plan, m->map, m->size, sources, count, layers);
     free(sources);

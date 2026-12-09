@@ -166,26 +166,41 @@ restores a row per output with the container's own arithmetic: `w =
 bf16(gain * codeword)`, `x = bf16(x)`, f32 accumulation
 (`cuda/qwen4_hvq.cuh`). One launch covers gate and up, one covers down.
 
+The published release is split because the nextn block's codebook ids
+restart at 0 and would collide with the trunk's in one file. `release.json`
+names three parts: the 40-block trunk, the token table (`token_embd.weight`,
+a separate part because the checkpoint leaves it untied) and the nextn block
+40 with its two books. `crates/ds4-core/src/qwen4_35b/release.rs` reads the
+descriptor, checks each part's GGUF identity, and builds one combined tensor
+directory with page-aligned part bases; native maps the parts into one
+reserved virtual range, so every tensor still resolves as
+`model->map + abs_offset`. The nextn part is required by the engine's
+41-block bind. `crates/ds4-core/src/qwen4_35b/container.rs` fills the
+GVQ1/GVBC byte spans from the container headers, which the generic GGUF type
+table cannot size, and checks the part is one contiguous payload. A plain
+single-file GGUF keeps the old path.
+
 ### hVQ tiled GEMM (opt-in)
 
 - Switch: `DS4_QWEN4_HVQ_MMA`: `0`/unset keeps the row kernels; `1` is the exact bf16 tile; `2` is the tile with the row gain moved to the epilogue.
 - Source: `cuda/qwen4_hvq.cuh`.
-- `q4hvq_group_kernel` `:179` — 256-expert histogram, serial prefix over the table, atomic scatter; writes `rows[assignments]` and `offsets[257]`.
-- `q4hvq_mma_kernel<false, EPI>` `:222` — gate/up; 1 CTA per expert, 256 threads, `Q4HVQ_MMA_SMEM_BYTES` = 83,968 B dynamic shared.
+- `q4hvq_group_kernel` `:180` — 256-expert histogram, serial prefix over the table, atomic scatter; writes `rows[assignments]` and `offsets[257]`.
+- `q4hvq_mma_kernel<false, EPI>` `:223` — gate/up; 1 CTA per expert, 256 threads, `Q4HVQ_MMA_SMEM_BYTES` = 94,208 B dynamic shared.
 - `q4hvq_mma_kernel<true, EPI>` — down; same geometry, `PN=1`, `base_proj=2`.
-- `q4hvq_mma_mode` `:402` — switch. `q4hvq_mma_scratch` `:415` — grows the grouping scratch to the widest call. `q4hvq_mma_ready<DOWN, EPI>` `:438` — one `cudaFuncSetAttribute` per instantiation.
-- Entries: `ds4_gpu_qwen4_hvq_gate_up_tensor` `:524`, `ds4_gpu_qwen4_hvq_down_tensor` `:587`.
-- Constants `:40`: `Q4HVQ_MMA_BM=16`, `Q4HVQ_MMA_BK=16`, `Q4HVQ_MMA_TILES=4`, `Q4HVQ_MMA_THREADS=256`, `Q4HVQ_MMA_WARPS=8`, `Q4HVQ_MMA_BOOK_BYTES=65536`.
-- Engagement: gate/up `n_tokens >= 16`; down `assignments >= 128`; `in_dim % 16 == 0`; `out_dim % 16 == 0`; scratch allocation succeeds.
-- Tiles: four 16-token tiles per CTA share one weight decode; 16 outputs per warp; BK 16; `mma.sync.m16n8k16` BF16 with FP32 accumulate.
+- `q4hvq_mma_mode` `:420` — switch. `q4hvq_mma_scratch` `:433` — grows the grouping scratch to the widest call. `q4hvq_mma_ready<DOWN, EPI>` `:456` — one `cudaFuncSetAttribute` per instantiation.
+- Entries: `ds4_gpu_qwen4_hvq_gate_up_tensor` `:542`, `ds4_gpu_qwen4_hvq_down_tensor` `:605`.
+- Constants `:40`: `Q4HVQ_MMA_BM=16`, `Q4HVQ_MMA_BK=32`, `Q4HVQ_MMA_TILES=4`, `Q4HVQ_MMA_THREADS=256`, `Q4HVQ_MMA_WARPS=8`, `Q4HVQ_MMA_BOOK_BYTES=65536`.
+- Engagement: gate/up `n_tokens >= 16`; down `assignments >= 128`; `in_dim % 32 == 0`; `out_dim % 16 == 0`; scratch allocation succeeds.
+- Tiles: four 16-token tiles per CTA share one weight decode; 16 outputs per warp; BK 32 (two 16-wide mma groups per round); `mma.sync.m16n8k16` BF16 with FP32 accumulate.
 - Arithmetic, mode 1: `w = bf16(gain * codeword)`, `x = bf16(x)`, f32 sum reassociated versus the row kernels.
 - Arithmetic, mode 2: `w = bf16(codeword)`, gain applied to the f32 sum at the store; a named deviation that needs the frontier-logits and NLL gate.
-- Fallback: `q4hvq_gate_up_kernel` `:118` / `q4hvq_down_kernel` `:149` on any failed condition, attribute, or launch.
+- Fallback: `q4hvq_gate_up_kernel` `:119` / `q4hvq_down_kernel` `:150` on any failed condition, attribute, or launch.
 - Assumes the 8192-word book, router ids 0..255, and `in_dim` equal to the matrix column count.
-- Scratch is process-static: serial lane only, not banks. First-call `cudaMalloc` is not capture-safe. One CTA per SM at 83,968 B.
-- Status: added, unbuilt, unmeasured. Gate: row-versus-tile at 2K/8K/16K with greedy tokens and frontier logits.
+- Scratch is process-static: serial lane only, not banks. First-call `cudaMalloc` is not capture-safe. One CTA per SM at 94,208 B.
+- Status: built and measured on the split release at 1024 context. Exact tile `DS4_QWEN4_HVQ_MMA=1`: 210.87 prefill tok/s against 43.06 for the row kernels (4.9x); mode 2: 215.56; decode 5.56 tok/s in every mode because it is below both tile gates. The unlock is active and doubles the BF16 FMLA rate the tile uses.
+- Gate still open: frontier logits and NLL for mode 2; a 2K/8K/16K row-versus-tile sweep.
 - Tests: `tests/test_qwen4_hvq.cu` covers the row GEMV; no tile test exists.
-- Model estimate, not measured and not including the four-tile reuse: 8-12x prefill at 2K-8K; ~10x expert GEMM; 3-5x if row indexes hit L2; 1.2-2x at 32K+; decode unchanged; HMMA doubling worth a few percent because the kernel is decode-bound.
+- Model estimate, superseded by the measurement above: 8-12x prefill at 2K-8K; ~10x expert GEMM; 3-5x if row indexes hit L2; 1.2-2x at 32K+; decode unchanged; HMMA doubling worth a few percent because the kernel is decode-bound.
 
 The slot cache is disabled on this variant because its slot size is a Q4_K
 slice. The artifact

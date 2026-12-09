@@ -302,11 +302,17 @@ pub(crate) fn resolve(model_path: &Path) -> Result<Sidecar, Error> {
             (dir, manifest)
         }
         None => {
-            let dir = model_path
-                .parent()
-                .filter(|dir| !dir.as_os_str().is_empty())
-                .unwrap_or(Path::new("."))
-                .to_path_buf();
+            // A release directory is its own artifact root; a single GGUF
+            // keeps the sidecar beside it.
+            let dir = if model_path.is_dir() {
+                model_path.to_path_buf()
+            } else {
+                model_path
+                    .parent()
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."))
+                    .to_path_buf()
+            };
             let manifest = dir.join(DEFAULT_MANIFEST);
             (dir, manifest)
         }

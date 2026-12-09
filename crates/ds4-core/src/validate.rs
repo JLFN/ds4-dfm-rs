@@ -2098,6 +2098,21 @@ pub fn validate_gguf(path: &std::path::Path) -> Result<Shape, ValidateError> {
         crate::gemma4_vq::validate_inventory(&inventory, crate::Gemma4VqFeature::Trunk)?;
         return Ok(id.shape);
     }
+    if path.is_dir() && crate::qwen4_35b::release::is_release(path) {
+        let id = crate::qwen4_35b::release::identify(path)?;
+        let inventory = TensorInventory::open(path)
+            .map_err(|e| ValidateError::TokenKey("Qwen4 hVQ inventory", e.token()))?;
+        let plan = crate::BindPlan::resolve(id.shape, &inventory);
+        if let Some(name) = plan.missing_required().first() {
+            return Err(ValidateError::TokenKey(
+                "missing-tensor",
+                (*name).to_string(),
+            ));
+        }
+        crate::validate_layouts(&plan)
+            .map_err(|e| ValidateError::TokenKey("Qwen4 hVQ layout", e.token()))?;
+        return Ok(id.shape);
+    }
     if path.is_dir() {
         let id = crate::glm_vq::identify(path)?;
         let inventory = TensorInventory::open(path)
