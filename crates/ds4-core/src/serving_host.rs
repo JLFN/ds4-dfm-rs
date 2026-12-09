@@ -1763,13 +1763,7 @@ fn inkling2_native_default(ctx: u32) -> u32 {
     }
 }
 
-// "auto" is resolved natively against the memory left beside the pool. The
-// pre-pool quote cannot run that check, so both sides use the measured rule:
-// 1,024 rows past 32K, 2,048 below it.
-fn qwen_quote_chunk(default: u32, ctx: u32) -> u32 {
-    if std::env::var(QWEN_PREFILL_CHUNK_ENV).is_ok_and(|v| v == "auto") {
-        return if ctx > 32768 { 1024 } else { 2048 }.min(ctx.max(1));
-    }
+fn qwen_quote_chunk(default: u32, _ctx: u32) -> u32 {
     env_u32(QWEN_PREFILL_CHUNK_ENV, default, 1, QWEN_NATIVE_MAX)
 }
 

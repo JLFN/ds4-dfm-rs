@@ -2053,12 +2053,7 @@ impl ResolvedPlan {
         // C family allocators read DS4_*_PREFILL_CHUNK, not --native-chunk.
         if let Some(native) = self.effective.native_chunk {
             if let Some(key) = self.native_prefill_env() {
-                // "auto" asks the native allocator to choose from the memory
-                // left beside the pool; this pre-pool quote only prices the
-                // floor, so leave the operator's value in place.
-                if !std::env::var(key).is_ok_and(|v| v == "auto") {
-                    out.push((key.into(), native.to_string()));
-                }
+                out.push((key.into(), native.to_string()));
             }
         }
         out
