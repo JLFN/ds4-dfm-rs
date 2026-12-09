@@ -26,7 +26,9 @@
 #include <mma.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include "glm_vq.cuh"
+#include "glm_vq_decode.cuh"
 
 enum {
     Q4HVQ_EXPERTS = 256,
@@ -34,6 +36,14 @@ enum {
     Q4HVQ_VECTOR = 8,
     Q4HVQ_ROWS = 4,
     Q4HVQ_THREADS = 256,
+    Q4HVQ_WARP_THREADS = 256,
+    Q4HVQ_WARP_ROWS = Q4HVQ_WARP_THREADS / 32,
+    Q4HVQ_DEC_THREADS = 512,
+    Q4HVQ_DEC_WARPS = Q4HVQ_DEC_THREADS / 32,
+    Q4HVQ_DEC_BOOK_BYTES = 65536,
+    Q4HVQ_DEC_X_ASSIGN = 8,
+    Q4HVQ_DEC_SMEM_MAX = Q4HVQ_DEC_BOOK_BYTES +
+        Q4HVQ_DEC_X_ASSIGN * 2048 * (uint32_t)sizeof(__nv_bfloat16),
     /* Tiled path: 16-token by 16-output wmma tiles over a 16-wide K chunk,
      * eight warps per CTA, one CTA per expert, the layer's 64 KiB book in
      * shared memory. */
@@ -101,6 +111,352 @@ __device__ __forceinline__ float q4hvq_row_dot(const q4hvq_mat &m, uint32_t row,
     }
     return acc;
 }
+
+/* Decode row dot: one warp per output row and a shuffle reduction.  The
+ * block-per-four-rows kernel above spends 32 __syncthreads on the same work;
+ * at one token the reduction, not the eight FMAs, is the cost.  Each lane
+ * owns eight vectors, so the book lookups of one lane overlap. */
+__device__ __forceinline__ float q4hvq_warp_sum(float value) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        value += __shfl_down_sync(0xffffffffu, value, offset);
+    }
+    return value;
+}
+
+__device__ __forceinline__ float q4hvq_row_dot_warp(const q4hvq_mat &m,
+        uint32_t row, const float *x, uint32_t lane) {
+    const uint32_t vectors = m.cols / Q4HVQ_VECTOR;
+    const uint64_t base = (uint64_t)row * vectors;
+    const float gain = __half2float(((const __half *)m.gain)[row]);
+    float acc = 0.0f;
+    for (uint32_t v = lane; v < vectors; v += 32u) {
+        const uint32_t index = q4hvq_index(m, base + v);
+        const uint8_t *word = m.book + (uint64_t)index * Q4HVQ_VECTOR;
+        const float *in = x + (uint64_t)v * Q4HVQ_VECTOR;
+        #pragma unroll
+        for (uint32_t d = 0; d < Q4HVQ_VECTOR; d++) {
+            const float w = q4hvq_bf16(glmvq_mul(gain, glmvq_e4m3(word[d])));
+            const float xv = q4hvq_bf16(in[d]);
+            acc = fmaf(w, xv, acc);
+        }
+    }
+    return q4hvq_warp_sum(acc);
+}
+
+__global__ void q4hvq_gate_up_warp_kernel(float *gate, float *up,
+        const float *x, const int32_t *ids, const q4hvq_layer *layers,
+        uint32_t layer, uint32_t out_dim, uint32_t n_used,
+        uint64_t total_rows) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint64_t r = (uint64_t)blockIdx.x * Q4HVQ_WARP_ROWS + warp;
+    if (r >= total_rows) { return; }
+    const uint64_t span = (uint64_t)out_dim * 2u;
+    const uint64_t assignment = r / span;
+    const uint32_t rem = (uint32_t)(r - assignment * span);
+    const uint32_t projection = rem / out_dim;
+    const uint32_t row = rem - projection * out_dim;
+    const int32_t expert = ids[assignment];
+    float acc = 0.0f;
+    if (expert >= 0 && (uint32_t)expert < Q4HVQ_EXPERTS) {
+        const q4hvq_mat m =
+            layers[layer].matrix[(uint32_t)expert * 3u + projection];
+        const float *src =
+            x + (uint64_t)(assignment / n_used) * m.cols;
+        acc = q4hvq_row_dot_warp(m, row, src, lane);
+    }
+    if (lane == 0u) {
+        (projection ? up : gate)[assignment * out_dim + row] = acc;
+    }
+}
+
+__global__ void q4hvq_down_warp_kernel(float *out, const float *x,
+        const int32_t *ids, const q4hvq_layer *layers, uint32_t layer,
+        uint32_t out_dim, uint64_t total_rows) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint64_t r = (uint64_t)blockIdx.x * Q4HVQ_WARP_ROWS + warp;
+    if (r >= total_rows) { return; }
+    const uint64_t assignment = r / out_dim;
+    const uint32_t row = (uint32_t)(r - assignment * out_dim);
+    const int32_t expert = ids[assignment];
+    float acc = 0.0f;
+    if (expert >= 0 && (uint32_t)expert < Q4HVQ_EXPERTS) {
+        const q4hvq_mat m =
+            layers[layer].matrix[(uint32_t)expert * 3u + 2u];
+        acc = q4hvq_row_dot_warp(m, row, x + assignment * m.cols, lane);
+    }
+    if (lane == 0u) {
+        out[assignment * out_dim + row] = acc;
+    }
+}
+
+/* Persistent decode: one CTA per SM stages the layer's 64 KiB book in shared
+ * memory once, then its eight warps walk the row list.  A launch-per-row
+ * block would re-read the book from L2 for every eight rows; the layer has
+ * 8,192 gate/up rows and 16,384 down rows, so the shared copy removes most
+ * of that traffic.  This is the GLM VQ decode shape (glm_vq_decode.cuh). */
+/* Pair decode: two E4M3 codewords per hardware conversion, gain applied and
+ * rounded to bf16, then two f32 fmas on the bf16 x bits.  Same arithmetic as
+ * glmvq_decode_word8 (cuda/glm_vq_decode.cuh), kept local so the hVQ header
+ * does not pull the whole GLM decode translation unit. */
+__device__ __forceinline__ uint32_t q4hvq_scaled_pair(uint32_t bits, float gain) {
+    const __half2_raw half = __nv_cvt_fp8x2_to_halfraw2(
+        (__nv_fp8x2_storage_t)bits, __NV_E4M3);
+    const float2 words = __half22float2(half);
+    const __nv_bfloat162_raw value = __floats2bfloat162_rn(
+        glmvq_mul(gain, words.x), glmvq_mul(gain, words.y));
+    return (uint32_t)value.x | ((uint32_t)value.y << 16);
+}
+
+__device__ __forceinline__ float q4hvq_decode_pair(uint32_t word, uint32_t x,
+        float gain, float sum) {
+    const uint32_t w = q4hvq_scaled_pair(word, gain);
+    sum = fmaf(__uint_as_float(w << 16), __uint_as_float(x << 16), sum);
+    return fmaf(__uint_as_float(w & 0xffff0000u),
+                __uint_as_float(x & 0xffff0000u), sum);
+}
+
+__device__ __forceinline__ float q4hvq_decode_word8(uint2 word,
+        const uint4 &values, float gain, float sum) {
+    sum = q4hvq_decode_pair(word.x, values.x, gain, sum);
+    sum = q4hvq_decode_pair(word.x >> 16, values.y, gain, sum);
+    sum = q4hvq_decode_pair(word.y, values.z, gain, sum);
+    return q4hvq_decode_pair(word.y >> 16, values.w, gain, sum);
+}
+
+/* One row's 12-bit stream as three 32-bit words per lane plus the plane
+ * words, the GLM VQ decode block layout (glm_vq_decode.cuh:35-66).  A
+ * 2048-wide row is 384 bytes of main stream and 32 bytes of plane. */
+struct q4hvq_index_block {
+    uint32_t a, b, c, plane;
+};
+
+__device__ __forceinline__ uint32_t q4hvq_decode_word(
+        const q4hvq_index_block &b, uint32_t which) {
+    return which == 0u ? b.a : which == 1u ? b.b : b.c;
+}
+
+/* This lane's 12-bit index at k-step k, extracted from the block words with
+ * the same shuffle/funnel-shift rule the GLM v1 decode uses. */
+__device__ __forceinline__ uint32_t q4hvq_block_index(
+        const q4hvq_index_block &b, uint32_t k, uint32_t lane,
+        uint32_t offset, uint32_t shift) {
+    const uint32_t first = k * 12u;
+    const uint32_t lr =
+        (first & 31u) > 20u ? (first + 31u - lane) / 32u : first / 32u;
+    const uint32_t hr = ((first + 1u) & 31u) > 20u
+        ? (first + 32u - lane) / 32u
+        : (first + 1u) / 32u;
+    const uint32_t lo = __shfl_sync(0xffffffffu,
+        q4hvq_decode_word(b, lr), first + offset);
+    const uint32_t hi = __shfl_sync(0xffffffffu,
+        q4hvq_decode_word(b, hr), first + offset + 1u);
+    uint32_t index = __funnelshift_r(lo, hi, shift) & 4095u;
+    index |= ((__shfl_sync(0xffffffffu, b.plane, k) >> lane) & 1u) << 12;
+    return index;
+}
+
+__device__ __forceinline__ q4hvq_index_block q4hvq_load_block(
+        const q4hvq_mat &m, uint32_t row, uint32_t vectors, uint32_t lane) {
+    const uint32_t words = vectors * 3u / 2u / 4u;
+    const uint32_t planes = vectors / 32u;
+    const uint32_t *main = (const uint32_t *)(m.main +
+        (uint64_t)row * vectors * 3u / 2u);
+    const uint32_t *plane = m.plane
+        ? (const uint32_t *)(m.plane + (uint64_t)row * vectors / 8u)
+        : NULL;
+    q4hvq_index_block b;
+    b.a = lane < words ? main[lane] : 0u;
+    b.b = lane + 32u < words ? main[lane + 32u] : 0u;
+    b.c = lane + 64u < words ? main[lane + 64u] : 0u;
+    b.plane = plane && lane < planes ? plane[lane] : 0u;
+    return b;
+}
+
+/* Row dot over a bf16 x stage with the block index load. */
+__device__ __forceinline__ float q4hvq_row_dot_warp_block(const q4hvq_mat &m,
+        uint32_t row, const __nv_bfloat16 *x, uint32_t lane,
+        const uint8_t *book) {
+    const uint32_t vectors = m.cols / Q4HVQ_VECTOR;
+    const uint32_t steps = vectors / 32u;
+    const float gain = __half2float(((const __half *)m.gain)[row]);
+    const uint32_t offset = lane * 12u / 32u;
+    const uint32_t shift = lane * 12u % 32u;
+    const q4hvq_index_block block = q4hvq_load_block(m, row, vectors, lane);
+    float acc = 0.0f;
+    for (uint32_t k = 0u; k < steps; k++) {
+        const uint32_t index =
+            q4hvq_block_index(block, k, lane, offset, shift);
+        const uint2 word = ((const uint2 *)book)[index];
+        const uint4 values =
+            *((const uint4 *)(x + (uint64_t)(k * 32u + lane) *
+                              Q4HVQ_VECTOR));
+        acc = q4hvq_decode_word8(word, values, gain, acc);
+    }
+    return q4hvq_warp_sum(acc);
+}
+
+__device__ __forceinline__ float q4hvq_row_dot_warp_book(const q4hvq_mat &m,
+        uint32_t row, const float *x, uint32_t lane, const uint8_t *book) {
+    const uint32_t vectors = m.cols / Q4HVQ_VECTOR;
+    const uint64_t base = (uint64_t)row * vectors;
+    const float gain = __half2float(((const __half *)m.gain)[row]);
+    float acc = 0.0f;
+    for (uint32_t v = lane; v < vectors; v += 32u) {
+        const uint32_t index = q4hvq_index(m, base + v);
+        // One 8-byte book word, two E4M3 values per hardware conversion, and
+        // the same bf16(gain * codeword) / bf16(x) boundary the row kernels
+        // use. The pair path is the GLM VQ decode arithmetic.
+        const uint2 word = ((const uint2 *)book)[index];
+        const float *in = x + (uint64_t)v * Q4HVQ_VECTOR;
+        const __nv_bfloat162_raw x01 = __floats2bfloat162_rn(in[0], in[1]);
+        const __nv_bfloat162_raw x23 = __floats2bfloat162_rn(in[2], in[3]);
+        const __nv_bfloat162_raw x45 = __floats2bfloat162_rn(in[4], in[5]);
+        const __nv_bfloat162_raw x67 = __floats2bfloat162_rn(in[6], in[7]);
+        const uint4 values = make_uint4(
+            (uint32_t)x01.x | ((uint32_t)x01.y << 16),
+            (uint32_t)x23.x | ((uint32_t)x23.y << 16),
+            (uint32_t)x45.x | ((uint32_t)x45.y << 16),
+            (uint32_t)x67.x | ((uint32_t)x67.y << 16));
+        acc = q4hvq_decode_word8(word, values, gain, acc);
+    }
+    return q4hvq_warp_sum(acc);
+}
+
+__global__ void q4hvq_gate_up_persist_kernel(float *gate, float *up,
+        const float *x, const int32_t *ids, const q4hvq_layer *layers,
+        uint32_t layer, uint32_t out_dim, uint32_t n_used, uint32_t in_dim,
+        uint64_t total_rows) {
+    extern __shared__ __align__(16) uint8_t book_stage[];
+    const q4hvq_layer *l = layers + layer;
+    const uint4 *src = (const uint4 *)l->book[0];
+    uint4 *dst = (uint4 *)book_stage;
+    for (uint32_t i = threadIdx.x; i < Q4HVQ_DEC_BOOK_BYTES / 16u;
+         i += blockDim.x) {
+        dst[i] = src[i];
+    }
+    const uint32_t assignments = (uint32_t)(total_rows / (2u * out_dim));
+    const bool staged = assignments <= Q4HVQ_DEC_X_ASSIGN;
+    __nv_bfloat16 *x_stage =
+        (__nv_bfloat16 *)(book_stage + Q4HVQ_DEC_BOOK_BYTES);
+    if (staged) {
+        const uint32_t elems = assignments * in_dim;
+        for (uint32_t i = threadIdx.x; i < elems; i += blockDim.x) {
+            x_stage[i] = __float2bfloat16_rn(x[i]);
+        }
+    }
+    __syncthreads();
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint64_t span = (uint64_t)out_dim * 2u;
+    for (uint64_t r = (uint64_t)blockIdx.x * Q4HVQ_DEC_WARPS + warp;
+         r < total_rows; r += (uint64_t)gridDim.x * Q4HVQ_DEC_WARPS) {
+        const uint64_t assignment = r / span;
+        const uint32_t rem = (uint32_t)(r - assignment * span);
+        const uint32_t projection = rem / out_dim;
+        const uint32_t row = rem - projection * out_dim;
+        const int32_t expert = ids[assignment];
+        float acc = 0.0f;
+        if (expert >= 0 && (uint32_t)expert < Q4HVQ_EXPERTS) {
+            const q4hvq_mat m =
+                l->matrix[(uint32_t)expert * 3u + projection];
+            if (staged) {
+                const __nv_bfloat16 *src_x =
+                    x_stage + (uint64_t)(assignment / n_used) * in_dim;
+                acc = q4hvq_row_dot_warp_block(m, row, src_x, lane,
+                                               book_stage);
+            } else {
+                const float *src_x =
+                    x + (uint64_t)(assignment / n_used) * m.cols;
+                acc = q4hvq_row_dot_warp_book(m, row, src_x, lane,
+                                              book_stage);
+            }
+        }
+        if (lane == 0u) {
+            (projection ? up : gate)[assignment * out_dim + row] = acc;
+        }
+    }
+}
+
+__global__ void q4hvq_down_persist_kernel(float *out, const float *x,
+        const int32_t *ids, const q4hvq_layer *layers, uint32_t layer,
+        uint32_t out_dim, uint32_t in_dim, uint64_t total_rows) {
+    extern __shared__ __align__(16) uint8_t book_stage[];
+    const q4hvq_layer *l = layers + layer;
+    const uint4 *src = (const uint4 *)l->book[1];
+    uint4 *dst = (uint4 *)book_stage;
+    for (uint32_t i = threadIdx.x; i < Q4HVQ_DEC_BOOK_BYTES / 16u;
+         i += blockDim.x) {
+        dst[i] = src[i];
+    }
+    const uint32_t assignments = (uint32_t)(total_rows / out_dim);
+    const bool staged = assignments <= Q4HVQ_DEC_X_ASSIGN;
+    __nv_bfloat16 *x_stage =
+        (__nv_bfloat16 *)(book_stage + Q4HVQ_DEC_BOOK_BYTES);
+    if (staged) {
+        const uint32_t elems = assignments * in_dim;
+        for (uint32_t i = threadIdx.x; i < elems; i += blockDim.x) {
+            x_stage[i] = __float2bfloat16_rn(x[i]);
+        }
+    }
+    __syncthreads();
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    for (uint64_t r = (uint64_t)blockIdx.x * Q4HVQ_DEC_WARPS + warp;
+         r < total_rows; r += (uint64_t)gridDim.x * Q4HVQ_DEC_WARPS) {
+        const uint64_t assignment = r / out_dim;
+        const uint32_t row = (uint32_t)(r - assignment * out_dim);
+        const int32_t expert = ids[assignment];
+        float acc = 0.0f;
+        if (expert >= 0 && (uint32_t)expert < Q4HVQ_EXPERTS) {
+            const q4hvq_mat m =
+                l->matrix[(uint32_t)expert * 3u + 2u];
+            if (staged) {
+                const __nv_bfloat16 *src_x =
+                    x_stage + (uint64_t)assignment * in_dim;
+                acc = q4hvq_row_dot_warp_block(m, row, src_x, lane,
+                                               book_stage);
+            } else {
+                acc = q4hvq_row_dot_warp_book(m, row,
+                    x + assignment * m.cols, lane, book_stage);
+            }
+        }
+        if (lane == 0u) {
+            out[assignment * out_dim + row] = acc;
+        }
+    }
+}
+
+#ifndef Q4HVQ_KERNEL_TEST
+static int q4hvq_persist_ready(void) {
+    static int ready = -1;
+    if (ready < 0) {
+        const int up = cudaFuncSetAttribute(
+            (const void *)q4hvq_gate_up_persist_kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            Q4HVQ_DEC_SMEM_MAX) == cudaSuccess;
+        const int down = cudaFuncSetAttribute(
+            (const void *)q4hvq_down_persist_kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            Q4HVQ_DEC_SMEM_MAX) == cudaSuccess;
+        ready = up && down ? 1 : 0;
+        if (!ready) { (void)cudaGetLastError(); }
+    }
+    return ready;
+}
+
+static uint32_t q4hvq_persist_grid(uint64_t rows) {
+    int dev = 0, sms = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+        (void)cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    }
+    if (sms <= 0) { sms = 1; }
+    const uint64_t blocks = (rows + Q4HVQ_DEC_WARPS - 1u) / Q4HVQ_DEC_WARPS;
+    return (uint32_t)(blocks < (uint64_t)sms ? blocks : (uint64_t)sms);
+}
+#endif
 
 __device__ __forceinline__ float q4hvq_sum(float value, float *smem) {
     smem[threadIdx.x] = value;
@@ -417,6 +773,10 @@ __global__ void q4hvq_mma_kernel(float *out0, float *out1, const float *x,
 
 /* --- Opt-in tiled path, host side -------------------------------------- */
 
+/* Device book pointers per layer, kept on the host so the GLM decode path can
+ * pass the layer's book to its staging kernel without a device readback. */
+static const uint8_t *q4hvq_host_books[64][2];
+
 static int q4hvq_mma_mode(void) {
     const char *v = getenv("DS4_QWEN4_HVQ_MMA");
     if (!v || !*v) { return 0; }
@@ -493,6 +853,10 @@ extern "C" int ds4_gpu_qwen4_hvq_plan(ds4_gpu_tensor **out,
         }
         if (s.kind == 1u || s.kind == 2u) {
             host[s.layer].book[s.kind - 1u] = (const uint8_t *)base;
+            if (s.layer < 64u) {
+                q4hvq_host_books[s.layer][s.kind - 1u] =
+                    (const uint8_t *)base;
+            }
             continue;
         }
         if (s.kind != 0u || s.expert >= Q4HVQ_EXPERTS || s.proj > 2u) {
@@ -626,6 +990,146 @@ extern "C" int ds4_gpu_qwen4_hvq_promote_dense(
 }
 #endif
 
+/* --- GLM VQ decode reuse (single-token decode only) --------------------
+ * The GLM VQ decode kernel is the mature GVQ1 v1 GEMV: one warp per output
+ * row, block-staged book, bf16 x, pair E4M3 conversion.  The hVQ container is
+ * the same 12-bit + 13th-plane + E4M3 + row-gain format, so the same kernel
+ * can serve the 8-expert decode once the plan is packed into its item struct.
+ * Opt-in with DS4_QWEN4_HVQ_DECODE=glm until it is measured against the
+ * persistent kernel. */
+static glmvq_decode_item *q4hvq_glm_items = NULL;
+static __nv_bfloat16 *q4hvq_glm_mid = NULL;
+static __nv_bfloat16 *q4hvq_glm_down_x = NULL;
+
+static int q4hvq_glm_mode(void) {
+    const char *v = getenv("DS4_QWEN4_HVQ_DECODE");
+    return v && strcmp(v, "glm") == 0;
+}
+
+__global__ void q4hvq_build_items(glmvq_decode_item *items, const int32_t *ids,
+        const q4hvq_layer *plan, uint32_t layer, uint32_t n_used) {
+    const uint32_t e = threadIdx.x;
+    if (e >= n_used || e >= GLMVQ_DEC_USED) { return; }
+    const int32_t expert = ids[e];
+    if (expert < 0 || (uint32_t)expert >= Q4HVQ_EXPERTS) { return; }
+    const q4hvq_mat *mats = (plan + layer)->matrix;
+    const q4hvq_mat *g = &mats[(uint32_t)expert * 3u + 0u];
+    const q4hvq_mat *u = &mats[(uint32_t)expert * 3u + 1u];
+    const q4hvq_mat *d = &mats[(uint32_t)expert * 3u + 2u];
+    glmvq_matrix gm;
+    gm.main = g->main;
+    gm.plane = g->plane;
+    gm.book = g->book;
+    gm.gain = (const __half *)g->gain;
+    gm.rows = g->rows;
+    gm.cols = g->cols;
+    gm.precision = GLMVQ_E4M3;
+    gm.res = NULL;
+    gm.res_book = NULL;
+    glmvq_matrix um = gm;
+    um.main = u->main;
+    um.plane = u->plane;
+    um.book = u->book;
+    um.gain = (const __half *)u->gain;
+    um.rows = u->rows;
+    um.cols = u->cols;
+    glmvq_matrix dm = gm;
+    dm.main = d->main;
+    dm.plane = d->plane;
+    dm.book = d->book;
+    dm.gain = (const __half *)d->gain;
+    dm.rows = d->rows;
+    dm.cols = d->cols;
+    items[e].gate = gm;
+    items[e].up = um;
+    items[e].down = dm;
+    items[e].pair = (uint32_t)expert;
+}
+
+__global__ void q4hvq_f32_to_bf16(__nv_bfloat16 *dst, const float *src,
+        uint64_t count) {
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) { dst[i] = __float2bfloat16_rn(src[i]); }
+}
+
+static int q4hvq_glm_ready(void) {
+    static int ready = -1;
+    if (ready < 0) {
+        ready = 0;
+        if (cudaMalloc((void **)&q4hvq_glm_items,
+                GLMVQ_DEC_USED * sizeof(glmvq_decode_item)) != cudaSuccess ||
+            cudaMalloc((void **)&q4hvq_glm_mid,
+                GLMVQ_DEC_USED * 2048 * sizeof(__nv_bfloat16)) != cudaSuccess ||
+            cudaMalloc((void **)&q4hvq_glm_down_x,
+                GLMVQ_DEC_USED * 2048 * sizeof(__nv_bfloat16)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+        const int gu = cudaFuncSetAttribute(
+            (const void *)glmvq_decode_gu<13, 16, GLMVQ_DEC_PROOF,
+                GLMVQ_GAIN_WEIGHT, 512, GLMVQ_CLAMP_GATE, false, 2048,
+                GLMVQ_DEC_FULL>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, 69632) == cudaSuccess;
+        const int dn = cudaFuncSetAttribute(
+            (const void *)glmvq_decode_down<13, 16, GLMVQ_GAIN_WEIGHT, 512,
+                false, 2048, GLMVQ_DEC_USED>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, 73728) == cudaSuccess;
+        ready = gu && dn ? 1 : 0;
+        if (!ready) { (void)cudaGetLastError(); }
+    }
+    return ready;
+}
+
+static uint32_t q4hvq_glm_grid(void) {
+    int dev = 0, sms = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+        (void)cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    }
+    return sms > 0 ? (uint32_t)sms : 1u;
+}
+
+static int q4hvq_glm_gate_up(ds4_gpu_tensor *gate, ds4_gpu_tensor *up,
+        const ds4_gpu_tensor *x, const ds4_gpu_tensor *ids,
+        const ds4_gpu_tensor *plan, uint32_t layer, uint32_t n_used) {
+    if (!q4hvq_glm_ready() || layer >= 64u ||
+        !q4hvq_host_books[layer][0]) {
+        return 0;
+    }
+    q4hvq_build_items<<<1, 32, 0, ds4_current_stream()>>>(
+        q4hvq_glm_items, (const int32_t *)ids->ptr,
+        (const q4hvq_layer *)plan->ptr, layer, n_used);
+    glmvq_decode_gu<13, 16, GLMVQ_DEC_PROOF, GLMVQ_GAIN_WEIGHT, 512,
+        GLMVQ_CLAMP_GATE, false, 2048, GLMVQ_DEC_FULL>
+        <<<q4hvq_glm_grid(), 16 * 32, 69632, ds4_current_stream()>>>(
+        q4hvq_glm_items, (const uint4 *)q4hvq_host_books[layer][0],
+        (const float *)x->ptr, q4hvq_glm_mid, 0.0f,
+        (float *)gate->ptr, (float *)up->ptr, NULL);
+    return cuda_ok(cudaGetLastError(), "qwen4 hvq glm gate/up");
+}
+
+static int q4hvq_glm_down(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *ids, const ds4_gpu_tensor *plan,
+        uint32_t layer, uint32_t in_dim, uint32_t assignments) {
+    if (!q4hvq_glm_ready() || layer >= 64u ||
+        !q4hvq_host_books[layer][1]) {
+        return 0;
+    }
+    const uint64_t elems = (uint64_t)assignments * in_dim;
+    const uint32_t threads = 256;
+    const uint32_t blocks = (uint32_t)((elems + threads - 1u) / threads);
+    q4hvq_f32_to_bf16<<<blocks, threads, 0, ds4_current_stream()>>>(
+        q4hvq_glm_down_x, (const float *)x->ptr, elems);
+    q4hvq_build_items<<<1, 32, 0, ds4_current_stream()>>>(
+        q4hvq_glm_items, (const int32_t *)ids->ptr,
+        (const q4hvq_layer *)plan->ptr, layer, assignments);
+    glmvq_decode_down<13, 16, GLMVQ_GAIN_WEIGHT, 512, false, 2048,
+        GLMVQ_DEC_USED>
+        <<<q4hvq_glm_grid(), 16 * 32, 73728, ds4_current_stream()>>>(
+        q4hvq_glm_items, (const uint4 *)q4hvq_host_books[layer][1],
+        q4hvq_glm_down_x, (float *)out->ptr, NULL);
+    return cuda_ok(cudaGetLastError(), "qwen4 hvq glm down");
+}
+
 extern "C" int ds4_gpu_qwen4_hvq_gate_up_tensor(ds4_gpu_tensor *gate,
         ds4_gpu_tensor *up, const ds4_gpu_tensor *x, const ds4_gpu_tensor *ids,
         const ds4_gpu_tensor *plan, uint32_t layer, uint32_t in_dim,
@@ -645,6 +1149,10 @@ extern "C" int ds4_gpu_qwen4_hvq_gate_up_tensor(ds4_gpu_tensor *gate,
         return 0;
     }
     const int mode = q4hvq_mma_mode();
+    if (q4hvq_glm_mode() && n_tokens == 1u && n_used == GLMVQ_DEC_USED &&
+        q4hvq_glm_gate_up(gate, up, x, ids, plan, layer, n_used)) {
+        return 1;
+    }
     if (mode > 0 && n_tokens >= Q4HVQ_MMA_BM &&
         in_dim % Q4HVQ_MMA_BK == 0u && out_dim % 16u == 0u &&
         q4hvq_mma_scratch(assignments)) {
@@ -680,9 +1188,24 @@ extern "C" int ds4_gpu_qwen4_hvq_gate_up_tensor(ds4_gpu_tensor *gate,
             }
         }
     }
-    const uint64_t blocks = (total_rows + Q4HVQ_ROWS - 1u) / Q4HVQ_ROWS;
-    q4hvq_gate_up_kernel<<<(uint32_t)blocks, Q4HVQ_THREADS, 0,
-                           ds4_current_stream()>>>(
+    if (q4hvq_persist_ready()) {
+        const uint32_t grid = q4hvq_persist_grid(total_rows);
+        const uint32_t assignments = (uint32_t)(total_rows / (2u * out_dim));
+        const uint32_t staged = assignments <= Q4HVQ_DEC_X_ASSIGN;
+        const uint32_t smem = Q4HVQ_DEC_BOOK_BYTES +
+            (staged ? assignments * in_dim * (uint32_t)sizeof(__nv_bfloat16) : 0u);
+        q4hvq_gate_up_persist_kernel<<<grid, Q4HVQ_DEC_THREADS,
+            smem, ds4_current_stream()>>>(
+            (float *)gate->ptr, (float *)up->ptr, (const float *)x->ptr,
+            (const int32_t *)ids->ptr, (const q4hvq_layer *)plan->ptr, layer,
+            out_dim, n_used, in_dim, total_rows);
+        if (cuda_ok(cudaGetLastError(), "qwen4 hvq gate/up persist")) {
+            return 1;
+        }
+    }
+    const uint64_t blocks = (total_rows + Q4HVQ_WARP_ROWS - 1u) / Q4HVQ_WARP_ROWS;
+    q4hvq_gate_up_warp_kernel<<<(uint32_t)blocks, Q4HVQ_WARP_THREADS, 0,
+                                ds4_current_stream()>>>(
         (float *)gate->ptr, (float *)up->ptr, (const float *)x->ptr,
         (const int32_t *)ids->ptr, (const q4hvq_layer *)plan->ptr, layer,
         out_dim, n_used, total_rows);
@@ -706,6 +1229,10 @@ extern "C" int ds4_gpu_qwen4_hvq_down_tensor(ds4_gpu_tensor *out,
         return 0;
     }
     const int mode = q4hvq_mma_mode();
+    if (q4hvq_glm_mode() && assignments == GLMVQ_DEC_USED &&
+        q4hvq_glm_down(out, x, ids, plan, layer, in_dim, assignments)) {
+        return 1;
+    }
     if (mode > 0 && assignments >= Q4HVQ_MMA_WARPS * Q4HVQ_MMA_BM &&
         in_dim % Q4HVQ_MMA_BK == 0u && out_dim % 16u == 0u &&
         q4hvq_mma_scratch(assignments)) {
@@ -741,9 +1268,24 @@ extern "C" int ds4_gpu_qwen4_hvq_down_tensor(ds4_gpu_tensor *out,
             }
         }
     }
-    const uint64_t blocks = (total_rows + Q4HVQ_ROWS - 1u) / Q4HVQ_ROWS;
-    q4hvq_down_kernel<<<(uint32_t)blocks, Q4HVQ_THREADS, 0,
-                        ds4_current_stream()>>>(
+    if (q4hvq_persist_ready()) {
+        const uint32_t grid = q4hvq_persist_grid(total_rows);
+        const uint32_t assignments = (uint32_t)(total_rows / out_dim);
+        const uint32_t staged = assignments <= Q4HVQ_DEC_X_ASSIGN;
+        const uint32_t smem = Q4HVQ_DEC_BOOK_BYTES +
+            (staged ? assignments * in_dim * (uint32_t)sizeof(__nv_bfloat16) : 0u);
+        q4hvq_down_persist_kernel<<<grid, Q4HVQ_DEC_THREADS,
+            smem, ds4_current_stream()>>>(
+            (float *)out->ptr, (const float *)x->ptr,
+            (const int32_t *)ids->ptr, (const q4hvq_layer *)plan->ptr, layer,
+            out_dim, in_dim, total_rows);
+        if (cuda_ok(cudaGetLastError(), "qwen4 hvq down persist")) {
+            return 1;
+        }
+    }
+    const uint64_t blocks = (total_rows + Q4HVQ_WARP_ROWS - 1u) / Q4HVQ_WARP_ROWS;
+    q4hvq_down_warp_kernel<<<(uint32_t)blocks, Q4HVQ_WARP_THREADS, 0,
+                             ds4_current_stream()>>>(
         (float *)out->ptr, (const float *)x->ptr,
         (const int32_t *)ids->ptr, (const q4hvq_layer *)plan->ptr, layer,
         out_dim, total_rows);
