@@ -776,6 +776,7 @@ __global__ void q4hvq_mma_kernel(float *out0, float *out1, const float *x,
 /* Device book pointers per layer, kept on the host so the GLM decode path can
  * pass the layer's book to its staging kernel without a device readback. */
 static const uint8_t *q4hvq_host_books[64][2];
+static int q4hvq_experts_device = 0;
 
 static int q4hvq_mma_mode(void) {
     const char *v = getenv("DS4_QWEN4_HVQ_MMA");
@@ -891,6 +892,77 @@ extern "C" int ds4_gpu_qwen4_hvq_plan(ds4_gpu_tensor **out,
                 host[layer].book[i % 3u == 2u ? 1u : 0u];
         }
     }
+    /* Gemma's hVQ lane is fast because its expert set is device-resident;
+     * the Qwen4 set is 6.3 GiB and fits the 12 GiB card beside a 32K graph.
+     * Copy every GVQ1 blob and book once, then point the plan at the copies.
+     * DS4_QWEN4_HVQ_EXPERTS=0 keeps the host map; a failed allocation falls
+     * back to it. The dense promotion yields to the experts unless forced. */
+    const char *expert_env = getenv("DS4_QWEN4_HVQ_EXPERTS");
+    const int want_device = !(expert_env && expert_env[0] == '0' &&
+                              expert_env[1] == '\0');
+    if (ok && want_device) {
+        uint64_t total = 0u;
+        for (uint32_t i = 0u; i < count; i++) {
+            if (total > UINT64_MAX - sources[i].bytes) {
+                ok = 0;
+                break;
+            }
+            total += sources[i].bytes;
+        }
+        uint64_t budget = total;
+        const char *mib_env = getenv("DS4_QWEN4_HVQ_EXPERT_MIB");
+        if (mib_env && mib_env[0]) {
+            char *end = NULL;
+            const unsigned long long mib = strtoull(mib_env, &end, 10);
+            if (end != mib_env && *end == '\0') {
+                budget = (uint64_t)mib << 20;
+                if (budget > total) { budget = total; }
+            }
+        }
+        void *device = NULL;
+        if (ok && budget && cudaMalloc(&device, (size_t)budget) == cudaSuccess) {
+            uint8_t *at = (uint8_t *)device;
+            uint64_t used = 0u;
+            for (uint32_t i = 0u; i < count && ok; i++) {
+                const ds4_qwen4_hvq_source *s = &sources[i];
+                if (used + s->bytes > budget) { continue; }
+                if (cudaMemcpy(at, (const uint8_t *)model_map + s->offset,
+                               (size_t)s->bytes,
+                               cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                    ok = 0;
+                    break;
+                }
+                if (s->kind == 1u || s->kind == 2u) {
+                    host[s->layer].book[s->kind - 1u] = at;
+                    if (s->layer < 64u) {
+                        q4hvq_host_books[s->layer][s->kind - 1u] = at;
+                    }
+                } else {
+                    q4hvq_mat &m =
+                        host[s->layer].matrix[s->expert * 3u + s->proj];
+                    m.gain = at + s->gain_rel;
+                    m.main = at + s->main_rel;
+                    m.plane = s->plane_rel ? at + s->plane_rel : NULL;
+                }
+                at += s->bytes;
+                used += s->bytes;
+            }
+            if (ok && used) {
+                q4hvq_experts_device = 1;
+                fprintf(stderr,
+                        "ds4: Qwen4 hVQ experts on device: %.2f of %.2f GiB\n",
+                        (double)used / 1073741824.0,
+                        (double)total / 1073741824.0);
+            } else {
+                (void)cudaFree(device);
+                (void)cudaGetLastError();
+            }
+        } else {
+            (void)cudaGetLastError();
+            fprintf(stderr,
+                    "ds4: Qwen4 hVQ experts did not fit; staying host-mapped\n");
+        }
+    }
     const uint64_t bytes = (uint64_t)layers * sizeof(q4hvq_layer);
     ds4_gpu_tensor *plan = ok ? ds4_gpu_tensor_alloc(bytes) : NULL;
     if (plan && !ds4_gpu_tensor_write(plan, 0u, host, bytes)) {
@@ -901,6 +973,10 @@ extern "C" int ds4_gpu_qwen4_hvq_plan(ds4_gpu_tensor **out,
     if (!plan) { return 0; }
     *out = plan;
     return 1;
+}
+
+extern "C" int ds4_gpu_qwen4_hvq_experts_on_device(void) {
+    return q4hvq_experts_device;
 }
 
 #ifndef Q4HVQ_KERNEL_TEST

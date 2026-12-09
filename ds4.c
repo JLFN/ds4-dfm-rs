@@ -10525,18 +10525,44 @@ static bool qwen4_hvq_expert_tensor(const ds4_tensor *t) {
            memcmp(t->name.ptr, prefix, sizeof prefix - 1u) == 0;
 }
 
+/* The nextn block and the token table are not worth VRAM in the 12 GiB lane:
+ * the table is read one row per token and the nextn block only runs under
+ * MTP.  Keeping them host-mapped leaves room for more routed experts. */
+static bool qwen4_hvq_dense_tail(const ds4_tensor *t) {
+    static const char embd[] = "token_embd.weight";
+    static const char mtp_blk[] = "blk.40.";
+    static const char mtp_layer[] = "model.layers.40.";
+    return (t->name.len == sizeof embd - 1u &&
+            memcmp(t->name.ptr, embd, sizeof embd - 1u) == 0) ||
+           (t->name.len >= sizeof mtp_blk - 1u &&
+            memcmp(t->name.ptr, mtp_blk, sizeof mtp_blk - 1u) == 0) ||
+           (t->name.len >= sizeof mtp_layer - 1u &&
+            memcmp(t->name.ptr, mtp_layer, sizeof mtp_layer - 1u) == 0);
+}
+
 /* The dense skeleton is read on every token and the experts are not, so copy
  * the merged dense spans to device memory and leave only the experts on the
  * PCIe side.  The spans are contiguous runs of non-expert tensors; two on the
  * split release (the trunk skeleton, and the mtp skeleton plus token table). */
 static void weights_promote_qwen4_hvq_dense(const ds4_model *m) {
+    const char *dense_env = getenv("DS4_QWEN4_HVQ_DENSE");
+    if (dense_env && dense_env[0] == '0' && dense_env[1] == '\0') { return; }
+    /* The 6.3 GiB expert set is the bigger win and owns the free VRAM; the
+     * dense skeleton stays mapped unless the operator forces both. */
+    if (ds4_gpu_qwen4_hvq_experts_on_device() &&
+        !(dense_env && dense_env[0] == '1' && dense_env[1] == '\0')) {
+        return;
+    }
     if (m->n_tensors == 0 || m->n_tensors > UINT32_MAX) return;
     qwen4_hvq_dense_span *spans =
         xcalloc((size_t)m->n_tensors, sizeof(*spans));
     uint32_t n = 0;
     for (uint64_t i = 0; i < m->n_tensors; i++) {
         const ds4_tensor *t = &m->tensors[i];
-        if (t->bytes == 0 || qwen4_hvq_expert_tensor(t)) continue;
+        if (t->bytes == 0 || qwen4_hvq_expert_tensor(t) ||
+            qwen4_hvq_dense_tail(t)) {
+            continue;
+        }
         spans[n].off = t->abs_offset;
         spans[n].end = t->abs_offset + t->bytes;
         n++;

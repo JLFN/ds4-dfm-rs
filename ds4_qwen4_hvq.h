@@ -30,6 +30,10 @@ int ds4_gpu_qwen4_hvq_plan(ds4_gpu_tensor **out, const void *model_map,
     uint64_t model_size, const ds4_qwen4_hvq_source *sources,
     uint32_t count, uint32_t layers);
 
+/* Whether the plan points at a device-resident copy of the expert blobs and
+ * books (the Gemma hVQ placement), rather than the registered host map. */
+int ds4_gpu_qwen4_hvq_experts_on_device(void);
+
 /* Copy the dense skeleton spans to device memory and publish them over the
  * mapped experts, so decode does not read the every-token weights over PCIe.
  * `offsets`/`sizes` are the merged contiguous dense spans of the model map.
