@@ -5,25 +5,27 @@ RTX 4070 SUPER gpu-unlock path at full rate.
 
 Status 2026-12-09: the split release loads and runs at 128K and 256K
 context. The Gemma hVQ placement lesson is applied: a bounded expert cache
-keeps the routed GVQ1 blobs and books on the card, which lifts 32K to 719.55
-prefill / 48.18 decode and 128K to 583.64 / 41.16. The all-host lane is
-305.93 / 27.07 at 32K and 305.25 / 26.39 at 128K. The unlock is active and is
-what doubles the tile's FMLA16/FMLA32 rate.
+keeps the routed GVQ1 blobs and books on the card. MTP draft 2 on the
+embedded nextn block adds about 22% decode. Measured: 32K 703.33 prefill /
+58.68 decode with MTP 2, 128K 572.21 / 50.11. Without MTP: 719.55 / 48.18
+and 583.64 / 41.16. The all-host lane is 305.93 / 27.07 and 305.25 / 26.39.
+The unlock is active and is what doubles the tile's FMLA16/FMLA32 rate.
 
 Long-context command (budget chosen to fit the session graph):
 
 ```
 DS4_QWEN4_HVQ_MMA=1 DS4_QWEN_VISION=0 \
 DS4_QWEN4_KV=q8_0 DS4_QWEN4_INDEX_KV=q8_0 \
-DS4_QWEN4_HVQ_EXPERT_MIB=5300 DS4_QWEN4_HVQ_DENSE=1 \
-./ds4 --cuda -m /app/qwen4-hvq-artifact/full/release -c 32768 ...
+DS4_QWEN4_HVQ_EXPERT_MIB=4500 DS4_QWEN4_HVQ_DENSE=1 \
+./ds4 --cuda -m /app/qwen4-hvq-artifact/full/release -c 131072 --mtp-draft 2 ...
 ```
 
-Use 5,300 MiB at 32K, 4,500 MiB at 128K, and about 3,000 MiB at 256K. The
-q8_0 KV and index caches are what make 256K fit the 12 GiB card; the default
-F32 estimate is 12.69 GiB at 256K and is refused. `DS4_QWEN_VISION=0` keeps
-the 0.84 GiB mmproj tower out of a text-only run. `DS4_QWEN4_HVQ_EXPERTS=0`
-restores the all-host lane.
+Use 5,300 MiB at 32K and 4,500 MiB at 128K with MTP 2; 256K needs about
+3,000 MiB and has not been re-measured with MTP. The q8_0 KV and index
+caches are what make 256K fit the 12 GiB card; the default F32 estimate is
+12.69 GiB at 256K and is refused. `DS4_QWEN_VISION=0` keeps the 0.84 GiB
+mmproj tower out of a text-only run. `DS4_QWEN4_HVQ_EXPERTS=0` restores the
+all-host lane.
 
 Workspace: `/data/ds4-qwen4-hvq-max`
 Branch: `qwen4-hvq-max`, base `1bb0e113` plus the uncommitted loader and tile
@@ -84,7 +86,9 @@ skeleton on device:
 | ctx | expert cache | prefill tok/s | decode tok/s | first token | KV cache |
 | --- | --- | --- | --- | --- | --- |
 | 32768 | 5,300 MiB | 719.55 | 48.18 | 0.0255 s | 480 MB |
+| 32768 + MTP 2 | 5,300 MiB | 703.33 | 58.68 | 0.0414 s | 480 MB |
 | 131072 | 4,500 MiB | 583.64 | 41.16 | 0.0246 s | 1.60 GiB |
+| 131072 + MTP 2 | 4,500 MiB | 572.21 | 50.11 | 0.0455 s | 1.60 GiB |
 | 262144 | 3,000 MiB | pending | pending | | 3.14 GiB |
 
 All-host reference, same kernels without the expert cache:

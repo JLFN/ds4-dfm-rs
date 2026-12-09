@@ -248,20 +248,24 @@ VRAM.
 | ctx | expert cache | prefill tok/s | decode tok/s | first token |
 | ---: | ---: | ---: | ---: | ---: |
 | 32768 | 5,300 MiB | 719.55 | 48.18 | 0.0255 s |
+| 32768 + MTP 2 | 5,300 MiB | 703.33 | 58.68 | 0.0414 s |
 | 131072 | 4,500 MiB | 583.64 | 41.16 | 0.0246 s |
+| 131072 + MTP 2 | 4,500 MiB | 572.21 | 50.11 | 0.0455 s |
 | 262144 | 3,000 MiB | pending | pending | |
 
 Against the all-host rows above that is 2.35x prefill and 1.78x decode at
-32K, and 1.91x / 1.56x at 128K. The budget is what keeps the session graph
-inside 12 GiB: 32K fits 5,300 MiB, 128K 4,500 MiB, and 256K about 3,000 MiB
-beside its 4.30 GiB graph and 3.14 GiB q8_0 KV. `DS4_QWEN4_HVQ_EXPERTS=0`
-restores the all-host lane.
+32K, and 1.91x / 1.56x at 128K. The embedded nextn block as an MTP drafter
+(`--mtp-draft 2`) adds about 22% decode at both frontiers for a small prefill
+and first-token cost. The budget is what keeps the session graph inside
+12 GiB: 32K fits 5,300 MiB, 128K 4,500 MiB, and 256K about 3,000 MiB beside
+its 4.30 GiB graph and 3.14 GiB q8_0 KV. `DS4_QWEN4_HVQ_EXPERTS=0` restores
+the all-host lane.
 
 ```
 DS4_QWEN4_HVQ_MMA=1 DS4_QWEN_VISION=0 \
 DS4_QWEN4_KV=q8_0 DS4_QWEN4_INDEX_KV=q8_0 \
-DS4_QWEN4_HVQ_EXPERT_MIB=5300 DS4_QWEN4_HVQ_DENSE=1 \
-./ds4 --cuda -m <release-dir> -c 32768 ...
+DS4_QWEN4_HVQ_EXPERT_MIB=4500 DS4_QWEN4_HVQ_DENSE=1 \
+./ds4 --cuda -m <release-dir> -c 131072 --mtp-draft 2 ...
 ```
 
 The slot cache is disabled on this variant because its slot size is a Q4_K
