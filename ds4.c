@@ -25541,6 +25541,48 @@ typedef struct {
     uint64_t bytes;
 } ds4_qwen_hc_ws;
 
+/* DFlash2 tap diagnostic: write one F32 file per (layer, position) holding
+ * the attention mix the draft model must consume. The Qwen4 drafter is
+ * trained on attn_mix (RadixArk config.json target_layer_ids [19,23,27,31,
+ * 35]); llama.cpp captures the same tensor in src/models/qwen4exp.cpp and
+ * feeds it through fc + hidden_norm. Off unless a directory is named. */
+static bool qwen4_draft_tap(const ds4_qwen_hc_ws *ws, const ds4_model *m,
+                            uint32_t il, uint32_t rows, uint32_t pos);
+
+static void qwen4_dflash_tap_dump(const ds4_qwen_hc_ws *ws, uint32_t il,
+                                  uint32_t rows, uint32_t pos) {
+    static const uint32_t taps[] = {19u, 23u, 27u, 31u, 35u};
+    const char *dir = getenv("DS4_QWEN4_DFLASH2_TAPS");
+    if (!dir || !*dir || !ws || !ws->mixed || !ws->hidden_size || !rows)
+        return;
+    bool wanted = false;
+    for (size_t i = 0; i < sizeof taps / sizeof taps[0]; i++) {
+        if (taps[i] == il) {
+            wanted = true;
+            break;
+        }
+    }
+    if (!wanted)
+        return;
+    const uint64_t bytes =
+        (uint64_t)rows * ws->hidden_size * sizeof(float);
+    float *row = malloc(bytes);
+    if (!row)
+        return;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/L%02u-p%08u-r%u.f32", dir, il, pos,
+             rows);
+    FILE *f = fopen(path, "wb");
+    if (f && ds4_gpu_tensor_read(ws->mixed, 0, row, bytes) != 0) {
+        const uint32_t head[4] = {il, pos, rows, ws->hidden_size};
+        fwrite(head, sizeof head, 1, f);
+        fwrite(row, bytes, 1, f);
+    }
+    if (f)
+        fclose(f);
+    free(row);
+}
+
 static void qwen4exp_hc_ws_free(ds4_qwen_hc_ws *ws) {
     if (!ws) return;
     ds4_gpu_tensor **all[] = {
@@ -29444,6 +29486,9 @@ static bool qwen4exp_graph_forward_chunk_impl(
                 &graph->hc, model, &layer->qwen_attn_hc,
                 current, rows, stable_hc))
             QWEN4_STAGE_FAIL("attention-hc");
+        qwen4_dflash_tap_dump(&graph->hc, il, rows, pos0);
+        if (!qwen4_draft_tap(&graph->hc, model, il, rows, pos0))
+            QWEN4_STAGE_FAIL("dflash-tap");
         const bool attention_ok = ds4_qwen4exp_layer_is_full_attention(il)
             ? qwen4exp_qsa_forward(
                 &graph->qsa_ws, &graph->qsa_state[il], model,
@@ -38919,6 +38964,8 @@ struct ds4_engine {
     ds4_host_hy4 hy4;
     ds4_model model;
     ds4_model mtp_model;
+    /* Qwen4 DFlash2 sidecar drafter (qwen4_dflash2 architecture). */
+    struct ds4_q4_draft *qwen_draft;
     ds4_model dspark_model;
 #ifndef DS4_NO_GPU
     ds4_glm53_stream glm53_stream;
@@ -72916,6 +72963,10 @@ static void ds4_ref_row(const ds4_model *m, const ds4_tensor *t, uint64_t row, f
     }
 }
 
+/* Qwen4 DFlash2 drafter; needs ds4_ref_row (codebooks), the plain matmul and
+ * the exaone primitives above. */
+#include "ds4_qwen4_dflash.inc"
+
 typedef struct {
     const ds4_model  *m;
     const ds4_tensor *w;
@@ -75698,6 +75749,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_STEP37 &&
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_MIMO2 &&
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_GEMMA4 &&
+             DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_QWEN4 &&
              DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_BEAM_VQ && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_HY4) ||
             (dspark_path && dspark_path[0] && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_NAIVE)) {
             fprintf(stderr,
@@ -75716,7 +75768,28 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
         if (g_host_mtp_bind_map) ds4_host_bind_map_install(g_host_mtp_bind_map);
         sidecar_model_open(&e->mtp_model, g_host_mtp_dir, opt->mtp_path,
                            graph_backend, true);
-        if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING) {
+        if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4 &&
+            model_find_tensor(&e->mtp_model,
+                              "candidate_selector.hidden_projection.weight")) {
+#ifndef DS4_NO_GPU
+            e->qwen_draft = xcalloc(1, sizeof(*e->qwen_draft));
+            if (!e->qwen_draft ||
+                !qwen4_draft_bind(e->qwen_draft, &e->mtp_model) ||
+                !qwen4_draft_alloc(e->qwen_draft)) {
+                fprintf(stderr,
+                        "ds4: DFlash2 sidecar is not the Qwen4 block drafter\n");
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+            g_qwen_draft = e->qwen_draft;
+#else
+            fprintf(stderr, "ds4: Qwen4 DFlash2 requires CUDA\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+#endif
+        } else if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING) {
             inkling_bind_draft(&e->inkling_mtp, &e->mtp_model);
             if (e->mtp_draft_tokens > INKLING_DRAFT_LAYERS) {
                 e->mtp_draft_tokens = INKLING_DRAFT_LAYERS;
@@ -76992,6 +77065,12 @@ static void v41_vision_cleanup(void);
 
 void ds4_engine_close(ds4_engine *e) {
     if (!e) return;
+    if (e->qwen_draft) {
+        qwen4_draft_free(e->qwen_draft);
+        free(e->qwen_draft);
+        e->qwen_draft = NULL;
+        g_qwen_draft = NULL;
+    }
 #ifndef DS4_NO_GPU
 #ifndef __APPLE__
     qwen4exp_report_ple_stats(e);
@@ -82544,7 +82623,23 @@ static int ds4_session_eval_qwen_mtp(
             s, first_token, accepted, err, errlen);
     const double cycle_t0 = now_sec();
     int draft = 0;
-    if (!qwen4exp_graph_mtp_step(
+    if (e->qwen_draft) {
+        /* DFlash2 sidecar: the block drafter proposes the next token from
+         * the target's attn_mix taps; the embedded nextn head is not used. */
+        int trial[2] = { first_token, DS4_Q4_DF_MASK };
+        const double df_t0 = now_sec();
+        const bool df_ok = qwen4_draft_propose(e->qwen_draft, &e->model,
+                                               &e->weights, 2u, pos, trial);
+        if (getenv("DS4_MTP_TIMING"))
+            fprintf(stderr, "ds4: DFlash2 propose %.3f ms\n",
+                    (now_sec() - df_t0) * 1000.0);
+        if (!df_ok) {
+            fprintf(stderr, "ds4: Qwen4 DFlash2 propose failed at %u\n", pos);
+            return ds4_session_qwen_mtp_plain_step(
+                s, first_token, accepted, err, errlen);
+        }
+        draft = trial[1];
+    } else if (!qwen4exp_graph_mtp_step(
             g, &e->model, &e->weights, g->mtp_pending_hc,
             &first_token, 1u, s->mtp_logits, &draft)) {
         qwen4exp_graph_mtp_disable(g, "draft step failed");
@@ -82587,8 +82682,10 @@ static int ds4_session_eval_qwen_mtp(
             (uint64_t)DS4_N_EMBD * DS4_N_HC * sizeof(float);
         ds4_gpu_tensor *target_first = ds4_gpu_tensor_view(
             g->hidden[0], 0u, hc_row_bytes);
-        const bool mtp_ok = target_first && qwen4exp_graph_mtp_step(
-            g, &e->model, &e->weights, target_first, &draft, 1u, NULL, NULL);
+        const bool mtp_ok = e->qwen_draft ? true :
+            (target_first && qwen4exp_graph_mtp_step(
+                g, &e->model, &e->weights, target_first, &draft, 1u, NULL,
+                NULL));
         ds4_gpu_tensor_free(target_first);
         if (!mtp_ok)
             qwen4exp_graph_mtp_disable(g, "accepted-prefix catch-up failed");
