@@ -197,6 +197,10 @@ tests/naive_banks
 /tests/test_qwen35_rows
 /tests/test_qwen35_session
 /tests/test_qwen35_ref
+/tests/test_qwen4_ple_cuda
+/tests/test_qwen4_ple_row128
+/tests/test_qwen4exp_qsa_pv
+/tools/qwen4_35b/gemm_ceiling
 /tests/test_qwen_vision_attention
 /tests/test_qwen_vision_host
 /tests/test_qwen_vision_rope

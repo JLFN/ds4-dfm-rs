@@ -27,16 +27,35 @@ const SELECTED_MANIFEST: &str = "ple-manifest.json";
 const DEFAULT_MANIFEST: &str = "ple/ple-manifest.json";
 
 const DEFAULT_CACHE_MB: u32 = 2048;
-const CACHE_MB_CHOICES: [u32; 3] = [512, 1024, 2048];
+const MIN_CACHE_MB: u32 = 512;
+/// The store clamps the slot count to the sidecar's own pages, so the ceiling
+/// only bounds the byte count a request can name.
+const MAX_CACHE_MB: u32 = 1048576;
 const DEFAULT_WORKERS: u32 = 32;
 const WORKER_RANGE: RangeInclusive<u32> = 1..=64;
 
 const PAGE: u64 = 4096;
 const MANIFEST_MAX_BYTES: u64 = 16 << 20;
 const PATH_CAP: usize = 256;
+// Qwen3.8-Flash-Next sidecar: 160 values per row.
 const ROW_DIM: u64 = 160;
 const BF16_STRIDE: u32 = 320;
 const FP8_STRIDE: u32 = 160;
+// Qwen4-35B-A3B sidecar: 128 values per row, 128 parts of 1,250,028 rows.
+// Its hash controls come from the checkpoint's I64 tensors, so the manifest
+// carries no implementation sha256 to pin; the controls below are the pin.
+const QWEN4_ROW_DIM: u64 = 128;
+const QWEN4_STRIDE: u32 = 256;
+const QWEN4_ROWS_PER_PART: u64 = 1_250_028;
+const QWEN4_USABLE_ROWS: u64 = 160_003_086;
+const QWEN4_PADDED_ROWS: u64 = 160_003_584;
+const QWEN4_FILE_BYTES: u64 = 40_961_048_576;
+/// The FP8 twin of the same table: one byte per column. Every logical part is
+/// padded to a 4096-byte boundary the way the published packages are, so the
+/// file total is 128 aligned parts, not the raw payload.
+const QWEN4_FP8_STRIDE: u32 = 128;
+const QWEN4_FP8_PART_BYTES: u64 = 160_006_144;
+const QWEN4_FP8_FILE_BYTES: u64 = 128 * QWEN4_FP8_PART_BYTES;
 const NGRAM: u64 = 3;
 const HEADS_PER_NGRAM: u64 = 8;
 const HEADS: usize = 16;
@@ -46,6 +65,7 @@ const USABLE_ROWS: u64 = 320_001_446;
 const PADDED_ROWS: u64 = 320_001_536;
 const BF16_FILE_BYTES: u64 = 102_400_786_432;
 const FP8_FILE_BYTES: u64 = 51_200_393_216;
+// Both artifacts share the Qwen vocabulary and 248,044 as EOS.
 const VOCAB: u32 = 248_320;
 const EOS: u32 = 248_044;
 const HASH_IMPLEMENTATION_SHA256: &str =
@@ -62,7 +82,107 @@ const FP8_HEAD_VOCAB: [u64; HEADS] = [
 ];
 const FP8_ROWS_PER_PART: u64 = 2_500_012;
 const FP8_PARTS_PER_FILE: usize = 32;
-const FP8_SCALE_BITS: u16 = 0x3951;
+
+/// Qwen4-35B-A3B split_ngram_parts=128 over ngram_vocab_size_base=10,000,000:
+/// the checkpoint pads each head to an odd size and the multipliers are the
+/// ones its I64 tensors publish.
+const QWEN4_MULTIPLIERS: [u64; 3] = [23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071];
+const QWEN4_HEAD_VOCAB: [u64; HEADS] = [
+    10_000_019, 10_000_079, 10_000_103, 10_000_121, 10_000_139, 10_000_141, 10_000_169, 10_000_189,
+    10_000_223, 10_000_229, 10_000_247, 10_000_253, 10_000_261, 10_000_271, 10_000_303, 10_000_339,
+];
+
+/// One published sidecar. A self-consistent manifest with different totals
+/// would silently change the rows the model reads, so the release is chosen
+/// by row width and every aggregate is pinned to its measured values.
+#[derive(Clone, Copy, PartialEq)]
+enum Release {
+    Qwen38Bf16,
+    Qwen38Fp8,
+    Qwen4Bf16,
+    Qwen4Fp8,
+}
+
+impl Release {
+    fn select(version: u32, row_dim: u64) -> Result<Self, String> {
+        match (version, row_dim) {
+            (1, ROW_DIM) => Ok(Self::Qwen38Bf16),
+            (2, ROW_DIM) => Ok(Self::Qwen38Fp8),
+            (1, QWEN4_ROW_DIM) => Ok(Self::Qwen4Bf16),
+            (2, QWEN4_ROW_DIM) => Ok(Self::Qwen4Fp8),
+            _ => Err(format!(
+                "embedding_row_dimension must be {ROW_DIM} or {QWEN4_ROW_DIM} for this format"
+            )),
+        }
+    }
+
+    fn variants(self) -> &'static [&'static str] {
+        match self {
+            Self::Qwen38Bf16 => &["MQ-Q5-SSD-PLE-BF16", "MQ-Q6-SSD-PLE-BF16"],
+            Self::Qwen38Fp8 => &["PLE-FP8"],
+            Self::Qwen4Bf16 => &["MQ-Q4K-SSD-PLE-BF16"],
+            Self::Qwen4Fp8 => &["PLE-FP8"],
+        }
+    }
+
+    fn dtype(self) -> &'static str {
+        match self {
+            Self::Qwen38Fp8 | Self::Qwen4Fp8 => "FP8_E4M3FN",
+            _ => "BF16",
+        }
+    }
+
+    fn stride(self) -> u32 {
+        match self {
+            Self::Qwen38Bf16 => BF16_STRIDE,
+            Self::Qwen38Fp8 => FP8_STRIDE,
+            Self::Qwen4Bf16 => QWEN4_STRIDE,
+            Self::Qwen4Fp8 => QWEN4_FP8_STRIDE,
+        }
+    }
+
+    fn usable_rows(self) -> u64 {
+        match self {
+            Self::Qwen4Bf16 | Self::Qwen4Fp8 => QWEN4_USABLE_ROWS,
+            _ => USABLE_ROWS,
+        }
+    }
+
+    fn padded_rows(self) -> u64 {
+        match self {
+            Self::Qwen4Bf16 | Self::Qwen4Fp8 => QWEN4_PADDED_ROWS,
+            _ => PADDED_ROWS,
+        }
+    }
+
+    fn file_bytes(self) -> u64 {
+        match self {
+            Self::Qwen38Bf16 => BF16_FILE_BYTES,
+            Self::Qwen38Fp8 => FP8_FILE_BYTES,
+            Self::Qwen4Bf16 => QWEN4_FILE_BYTES,
+            Self::Qwen4Fp8 => QWEN4_FP8_FILE_BYTES,
+        }
+    }
+
+    /// Multipliers and head vocabularies that fix the hashed rows. The 3.8
+    /// BF16 sidecars are not pinned: their manifest is the published one.
+    fn controls(self) -> Option<([u64; 3], [u64; HEADS])> {
+        match self {
+            Self::Qwen38Fp8 => Some((FP8_MULTIPLIERS, FP8_HEAD_VOCAB)),
+            Self::Qwen4Bf16 | Self::Qwen4Fp8 => Some((QWEN4_MULTIPLIERS, QWEN4_HEAD_VOCAB)),
+            Self::Qwen38Bf16 => None,
+        }
+    }
+
+    /// Row count per logical part when the published layout is fixed.
+    fn rows_per_part(self) -> Option<u64> {
+        match self {
+            Self::Qwen38Fp8 => Some(FP8_ROWS_PER_PART),
+            Self::Qwen4Bf16 | Self::Qwen4Fp8 => Some(QWEN4_ROWS_PER_PART),
+            Self::Qwen38Bf16 => None,
+        }
+    }
+}
 
 /// Borrowed `&str` fields reject escaped strings, as the C parser does;
 /// serde rejects duplicate keys and skips unknown ones.
@@ -123,7 +243,9 @@ struct File<'a> {
 
 #[derive(Deserialize)]
 struct HashReference<'a> {
-    implementation_sha256: &'a str,
+    /// Present on the published 3.8 sidecars; the 35B manifest pins the
+    /// checkpoint's I64 controls instead.
+    implementation_sha256: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -266,16 +388,11 @@ pub(crate) fn resolve(model_path: &Path) -> Result<Sidecar, Error> {
     Ok(Sidecar { root, names, desc })
 }
 
-/// `DS4_QWEN_PLE_CACHE_MB` as C hosts read it: 512, 1024 or 2048 MiB, else
-/// 2048 with the warning to print.
+/// `DS4_QWEN_PLE_CACHE_MB` as C hosts read it: every MiB figure from the
+/// 512 MiB floor up, else 2048 with the warning to print. A value above the
+/// sidecar's size is how a host asks for the whole table.
 pub(crate) fn cache_mb() -> (u32, Option<String>) {
-    let (mb, warning) = env_u32(CACHE_ENV, DEFAULT_CACHE_MB, 512..=DEFAULT_CACHE_MB);
-    if warning.is_some() || CACHE_MB_CHOICES.contains(&mb) {
-        return (mb, warning);
-    }
-    let warning =
-        format!("ds4: ignoring {CACHE_ENV}={mb} (supported: 512, 1024, 2048); using 2048");
-    (DEFAULT_CACHE_MB, Some(warning))
+    env_u32(CACHE_ENV, DEFAULT_CACHE_MB, MIN_CACHE_MB..=MAX_CACHE_MB)
 }
 
 /// `strtoul`-compatible: leading blanks and `+` pass, anything else falls back.
@@ -308,24 +425,27 @@ fn read_manifest(path: &Path) -> Result<Vec<u8>, Error> {
     std::fs::read(path).map_err(|e| fail(format!("{}: {e}", path.display())))
 }
 
-/// V2: the 2-byte scale file must equal the official bits.
+/// V2: the manifest declares the shared BF16 scale and the 2-byte file must
+/// carry exactly those bits. The bits are per artifact (Qwen3.8 uses 0x3951,
+/// Qwen4 0x3ba8), so they are read, never assumed.
 fn read_scale(root: &Path, scale: &Scale) -> Result<u16, Error> {
     let bits = scale
         .bits_hex
         .strip_prefix("0x")
         .filter(|hex| hex.len() == 4)
         .and_then(|hex| u16::from_str_radix(hex, 16).ok());
-    if bits != Some(FP8_SCALE_BITS) || !safe_relative(scale.path) {
-        return Err(fail(
-            "FP8 scale must match official BF16 bits 0x3951 with a relative path",
-        ));
+    let Some(bits) = bits else {
+        return Err(fail("FP8 scale must declare 4 hex digits in bits_hex"));
+    };
+    if !safe_relative(scale.path) {
+        return Err(fail("FP8 scale path must be relative"));
     }
     let path = root.join(scale.path);
     let data = std::fs::read(&path).map_err(|e| fail(format!("{}: {e}", path.display())))?;
-    if data != FP8_SCALE_BITS.to_le_bytes() {
+    if data != bits.to_le_bytes() {
         return Err(fail("FP8 scale file does not match the manifest"));
     }
-    Ok(FP8_SCALE_BITS)
+    Ok(bits)
 }
 
 fn safe_relative(path: &str) -> bool {
@@ -356,13 +476,10 @@ fn check(m: &Manifest) -> Result<(), String> {
         m.format_version == 1 || fp8,
         "format_version must be 1 or 2",
     )?;
+    let release = Release::select(m.format_version, m.embedding_row_dimension)?;
     require(m.byte_order == "little", "byte_order must be little")?;
     require(m.storage == STORAGE, "unsupported storage")?;
     require(m.alignment_bytes == PAGE, "alignment_bytes must be 4096")?;
-    require(
-        m.embedding_row_dimension == ROW_DIM,
-        "embedding_row_dimension must be 160",
-    )?;
     require(
         m.ngram_size == NGRAM
             && m.heads_per_ngram == HEADS_PER_NGRAM
@@ -372,10 +489,19 @@ fn check(m: &Manifest) -> Result<(), String> {
             && m.physical_file_count == FILES as u64,
         "unsupported n-gram topology",
     )?;
-    require(
-        m.hash_reference.implementation_sha256 == HASH_IMPLEMENTATION_SHA256,
-        "hash implementation differs from the reference",
-    )?;
+    match m.hash_reference.implementation_sha256 {
+        Some(sha) => require(
+            sha == HASH_IMPLEMENTATION_SHA256,
+            "hash implementation differs from the reference",
+        )?,
+        // Only the 35B manifests may omit the source hash; their checkpoint
+        // controls are pinned by `check_layout` instead, in either storage
+        // dtype.
+        None => require(
+            matches!(release, Release::Qwen4Bf16 | Release::Qwen4Fp8),
+            "hash implementation differs from the reference",
+        )?,
+    }
     require(
         m.quantization.is_some() == fp8 && m.physical_paths_relative_to.is_some() == fp8,
         "missing required top-level fields",
@@ -386,18 +512,12 @@ fn check(m: &Manifest) -> Result<(), String> {
             "physical_paths_relative_to is unsupported",
         )?;
     }
-    let format_ok = if fp8 {
-        m.artifact_variant == "PLE-FP8"
-            && m.storage_dtype == "FP8_E4M3FN"
-            && m.row_stride_bytes == FP8_STRIDE
-    } else {
-        matches!(
-            m.artifact_variant,
-            "MQ-Q5-SSD-PLE-BF16" | "MQ-Q6-SSD-PLE-BF16"
-        ) && m.storage_dtype == "BF16"
-            && m.row_stride_bytes == BF16_STRIDE
-    };
-    require(format_ok, "variant, dtype and row stride disagree")?;
+    require(
+        release.variants().contains(&m.artifact_variant)
+            && m.storage_dtype == release.dtype()
+            && m.row_stride_bytes == release.stride(),
+        "variant, dtype and row stride disagree",
+    )?;
     if let Some(quant) = &m.quantization {
         let scale = &quant.scale;
         require(
@@ -411,7 +531,7 @@ fn check(m: &Manifest) -> Result<(), String> {
         )?;
     }
     check_hash(m)?;
-    check_layout(m, fp8)
+    check_layout(m, release)
 }
 
 /// ds4_ple_hash_config_validate on the fixed Qwen vocabulary.
@@ -440,14 +560,13 @@ fn check_hash(m: &Manifest) -> Result<(), String> {
     )
 }
 
-fn check_layout(m: &Manifest, fp8: bool) -> Result<(), String> {
+fn check_layout(m: &Manifest, release: Release) -> Result<(), String> {
     let stride = u64::from(m.row_stride_bytes);
-    let file_bytes = if fp8 { FP8_FILE_BYTES } else { BF16_FILE_BYTES };
     require(
-        m.usable_vocabulary_rows == USABLE_ROWS
-            && m.padded_vocabulary_rows == PADDED_ROWS
-            && m.total_payload_bytes == PADDED_ROWS * stride
-            && m.total_file_bytes_including_alignment == file_bytes,
+        m.usable_vocabulary_rows == release.usable_rows()
+            && m.padded_vocabulary_rows == release.padded_rows()
+            && m.total_payload_bytes == release.padded_rows() * stride
+            && m.total_file_bytes_including_alignment == release.file_bytes(),
         "aggregate sizes do not match the storage reference",
     )?;
     require(
@@ -464,7 +583,7 @@ fn check_layout(m: &Manifest, fp8: bool) -> Result<(), String> {
                 && (part.physical_file_index as usize) < FILES
                 && part.file_offset % PAGE == 0
                 && part.row_stride_bytes == m.row_stride_bytes
-                && part.embedding_row_dimension == ROW_DIM
+                && part.embedding_row_dimension == m.embedding_row_dimension
                 && part.rows.checked_mul(stride) == Some(part.payload_bytes),
             &format!("logical part {i} is invalid"),
         )?;
@@ -507,29 +626,29 @@ fn check_layout(m: &Manifest, fp8: bool) -> Result<(), String> {
             &format!("logical part {i} exceeds its physical file"),
         )?;
     }
-    if !fp8 {
-        return Ok(());
-    }
 
+    let (Some(controls), Some(per_part)) = (release.controls(), release.rows_per_part()) else {
+        return Ok(());
+    };
     require(
-        m.layer_multipliers == FP8_MULTIPLIERS && m.per_head_vocabulary_sizes == FP8_HEAD_VOCAB,
-        "FP8 hash controls differ from the official reference",
+        m.layer_multipliers == controls.0 && m.per_head_vocabulary_sizes == controls.1,
+        "hash controls differ from the published reference",
     )?;
-    let part_payload = FP8_ROWS_PER_PART * u64::from(FP8_STRIDE);
+    let part_payload = per_part * stride;
     let aligned = part_payload.next_multiple_of(PAGE);
     for (i, part) in m.logical_parts.iter().enumerate() {
         require(
-            part.rows == FP8_ROWS_PER_PART
+            part.rows == per_part
                 && part.physical_file_index as usize == i / FP8_PARTS_PER_FILE
                 && part.file_offset == (i % FP8_PARTS_PER_FILE) as u64 * aligned,
-            &format!("FP8 part {i} differs from the official layout"),
+            &format!("part {i} differs from the published layout"),
         )?;
     }
     for (i, file) in m.physical_files.iter().enumerate() {
         require(
             file.file_bytes == FP8_PARTS_PER_FILE as u64 * aligned
                 && file.payload_bytes == FP8_PARTS_PER_FILE as u64 * part_payload,
-            &format!("FP8 file {i} differs from the official layout"),
+            &format!("file {i} differs from the published layout"),
         )?;
     }
     Ok(())
@@ -585,6 +704,147 @@ mod tests {
         let text = serde_json::to_vec(value).unwrap();
         let manifest: Manifest = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
         check(&manifest)
+    }
+
+    fn head_offsets(sizes: &[u64; HEADS]) -> Vec<u64> {
+        let mut offsets = Vec::with_capacity(HEADS);
+        let mut next = 0;
+        for size in sizes {
+            offsets.push(next);
+            next += size;
+        }
+        offsets
+    }
+
+    /// 128 parts, 32 per file, each part padded to the page.
+    fn sidecar_layout(
+        rows: u64,
+        stride: u64,
+        dim: u64,
+        name: &dyn Fn(usize) -> String,
+    ) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+        let payload = rows * stride;
+        let aligned = payload.next_multiple_of(PAGE);
+        let parts = (0..PARTS)
+            .map(|i| {
+                serde_json::json!({
+                    "logical_part": i, "physical_file_index": i / FP8_PARTS_PER_FILE,
+                    "physical_file": name(i / FP8_PARTS_PER_FILE),
+                    "global_row_start": i as u64 * rows, "rows": rows,
+                    "file_offset": (i % FP8_PARTS_PER_FILE) as u64 * aligned,
+                    "payload_bytes": payload, "row_stride_bytes": stride,
+                    "embedding_row_dimension": dim, "sha256": "x"
+                })
+            })
+            .collect();
+        let files = (0..FILES)
+            .map(|i| {
+                serde_json::json!({
+                    "index": i, "path": name(i),
+                    "file_bytes": FP8_PARTS_PER_FILE as u64 * aligned,
+                    "payload_bytes": FP8_PARTS_PER_FILE as u64 * payload
+                })
+            })
+            .collect();
+        (parts, files)
+    }
+
+    /// The 35B manifest as the sidecar tool writes it: no implementation
+    /// sha256, checkpoint I64 controls pinned by the validator.
+    fn qwen4_manifest() -> serde_json::Value {
+        let name = |f: usize| format!("ple/ple-bf16-0000{}-of-00004.bin", f + 1);
+        let stride = u64::from(QWEN4_STRIDE);
+        let (parts, files) = sidecar_layout(QWEN4_ROWS_PER_PART, stride, QWEN4_ROW_DIM, &name);
+        serde_json::json!({
+            "format_version": 1, "artifact_variant": "MQ-Q4K-SSD-PLE-BF16",
+            "byte_order": "little", "storage": STORAGE, "storage_dtype": "BF16",
+            "alignment_bytes": 4096, "row_stride_bytes": QWEN4_STRIDE,
+            "embedding_row_dimension": QWEN4_ROW_DIM, "ngram_size": 3,
+            "heads_per_ngram": 8, "number_of_ngram_heads": 16, "number_of_ple_layers": 1,
+            "logical_shard_count": 128, "physical_file_count": 4,
+            "usable_vocabulary_rows": QWEN4_USABLE_ROWS,
+            "padded_vocabulary_rows": QWEN4_PADDED_ROWS,
+            "total_payload_bytes": QWEN4_PADDED_ROWS * stride,
+            "total_file_bytes_including_alignment": QWEN4_FILE_BYTES,
+            "layer_multipliers": QWEN4_MULTIPLIERS,
+            "per_head_vocabulary_sizes": QWEN4_HEAD_VOCAB,
+            "per_head_offsets": head_offsets(&QWEN4_HEAD_VOCAB),
+            "logical_parts": parts, "physical_files": files,
+            "hash_reference": {
+                "implementation": "Qwen4-35B-A3B checkpoint I64 tensors",
+                "semantics": "per-head splits of the ngram embedding"
+            }
+        })
+    }
+
+    /// The 3.8 BF16 manifest: aggregates pinned, controls and part layout
+    /// left to the published file (the FP8 sibling is the pinned one).
+    fn qwen38_bf16_manifest() -> serde_json::Value {
+        let name = |f: usize| format!("ple/ple-bf16-0000{}-of-00004.bin", f + 1);
+        let rows = PADDED_ROWS / PARTS as u64;
+        let stride = u64::from(BF16_STRIDE);
+        let (parts, files) = sidecar_layout(rows, stride, ROW_DIM, &name);
+        let mut sizes = [20_000_090u64; HEADS];
+        sizes[HEADS - 1] = USABLE_ROWS - (HEADS as u64 - 1) * sizes[0];
+        serde_json::json!({
+            "format_version": 1, "artifact_variant": "MQ-Q5-SSD-PLE-BF16",
+            "byte_order": "little", "storage": STORAGE, "storage_dtype": "BF16",
+            "alignment_bytes": 4096, "row_stride_bytes": BF16_STRIDE,
+            "embedding_row_dimension": ROW_DIM, "ngram_size": 3,
+            "heads_per_ngram": 8, "number_of_ngram_heads": 16, "number_of_ple_layers": 1,
+            "logical_shard_count": 128, "physical_file_count": 4,
+            "usable_vocabulary_rows": USABLE_ROWS,
+            "padded_vocabulary_rows": PADDED_ROWS,
+            "total_payload_bytes": PADDED_ROWS * stride,
+            "total_file_bytes_including_alignment": BF16_FILE_BYTES,
+            "layer_multipliers": QWEN4_MULTIPLIERS,
+            "per_head_vocabulary_sizes": sizes,
+            "per_head_offsets": head_offsets(&sizes),
+            "logical_parts": parts, "physical_files": files,
+            "hash_reference": {"implementation_sha256": HASH_IMPLEMENTATION_SHA256}
+        })
+    }
+
+    #[test]
+    fn qwen4_bf16_layout_passes() {
+        checked(&qwen4_manifest()).unwrap();
+    }
+
+    #[test]
+    fn qwen38_bf16_layout_passes() {
+        checked(&qwen38_bf16_manifest()).unwrap();
+    }
+
+    #[test]
+    fn qwen4_mutations_fail() {
+        type Mutate = fn(&mut serde_json::Value);
+        let cases: [(&str, Mutate); 8] = [
+            ("variant", |m| {
+                m["artifact_variant"] = "MQ-Q5-SSD-PLE-BF16".into()
+            }),
+            ("row dim", |m| m["embedding_row_dimension"] = 160.into()),
+            ("fp8 stride", |m| m["row_stride_bytes"] = 128.into()),
+            ("usable rows", |m| {
+                m["usable_vocabulary_rows"] = (QWEN4_USABLE_ROWS - 1).into()
+            }),
+            ("part rows", |m| {
+                m["logical_parts"][3]["rows"] = 1_250_027u64.into()
+            }),
+            ("part offset", |m| {
+                m["logical_parts"][33]["file_offset"] = 4096.into()
+            }),
+            ("multiplier", |m| {
+                m["layer_multipliers"][2] = 8_052_911_324_073u64.into()
+            }),
+            ("head vocab", |m| {
+                m["per_head_vocabulary_sizes"][0] = 10_000_021u64.into()
+            }),
+        ];
+        for (name, mutate) in cases {
+            let mut m = qwen4_manifest();
+            mutate(&mut m);
+            assert!(checked(&m).is_err(), "{name} passed");
+        }
     }
 
     #[test]
@@ -665,5 +925,18 @@ mod tests {
             check(&manifest).unwrap();
         }
         eprintln!("parse+check: {:?} per manifest", start.elapsed() / 50);
+    }
+
+    /// The extracted 35B sidecar on this host, when present.
+    #[test]
+    #[ignore]
+    fn real_qwen4_manifest() {
+        let dir = std::env::var("DS4_TEST_PLE_35B_DIR").expect("DS4_TEST_PLE_35B_DIR");
+        let text = read_manifest(&Path::new(&dir).join(DEFAULT_MANIFEST)).unwrap();
+        let manifest: Manifest = serde_json::from_slice(&text).unwrap();
+        check(&manifest).unwrap();
+        assert_eq!(manifest.embedding_row_dimension, QWEN4_ROW_DIM);
+        assert_eq!(manifest.usable_vocabulary_rows, QWEN4_USABLE_ROWS);
+        assert_eq!(manifest.row_stride_bytes, QWEN4_STRIDE);
     }
 }

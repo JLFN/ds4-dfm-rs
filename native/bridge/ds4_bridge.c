@@ -153,6 +153,7 @@ static int model_open_impl(ds4_bridge_model **out,
     memset(&eopt, 0, sizeof(eopt));
     eopt.model_path = opt->model_path;
     eopt.vision_path = opt->vision_path;
+    eopt.qwen_vision_path = opt->qwen_vision_path;
     eopt.n_threads = opt->n_threads;
     eopt.defer_boot_prewarm = opt->defer_boot_prewarm != 0;
     eopt.host_policy = true; /* ds4-core Model::open owns process policy */

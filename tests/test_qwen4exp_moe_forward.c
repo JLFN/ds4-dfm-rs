@@ -424,7 +424,7 @@ int main(int argc, char **argv) {
             "real MoE input upload");
     REQUIRE(qwen4exp_moe_forward(
                 &ws, &fixture_model, &compact_layer,
-                d_input, d_output, 1u),
+                d_input, d_output, 1u, 0u),
             "complete real Qwen MoE forward");
 
     int32_t gpu_ids[TEST_USED];
@@ -524,10 +524,10 @@ int main(int argc, char **argv) {
             "two-bank routed-main device allocation");
     REQUIRE(qwen4exp_moe_prepare(
                 &ws, &fixture_model, &compact_layer,
-                d_input, d_output, 1u, false, false) &&
+                d_input, d_output, 1u, false, false, false, 0u) &&
             qwen4exp_moe_prepare(
                 &scalar1, &fixture_model, &compact_layer,
-                d_input2, d_output2, 1u, false, false),
+                d_input2, d_output2, 1u, false, false, false, 0u),
             "scalar routed-main reference");
     ds4_qwen_moe_ws *batch_ws[2] = {&batch0, &batch1};
     ds4_gpu_tensor *bank_input[2] = {d_input, d_input2};
@@ -575,10 +575,10 @@ int main(int argc, char **argv) {
     puts("real two-bank F32 router projection/top-k       bit-exact");
     REQUIRE(qwen4exp_moe_prepare(
                 &batch0, &fixture_model, &compact_layer,
-                d_input, d_output, 1u, false, true) &&
+                d_input, d_output, 1u, false, true, false, 0u) &&
             qwen4exp_moe_prepare(
                 &batch1, &fixture_model, &compact_layer,
-                d_input2, d_output2, 1u, false, true) &&
+                d_input2, d_output2, 1u, false, true, false, 0u) &&
             qwen4exp_moe_main_bank2(
                 batch_ws, &fixture_model, &compact_layer, 1u),
             "two-bank routed-main forward");

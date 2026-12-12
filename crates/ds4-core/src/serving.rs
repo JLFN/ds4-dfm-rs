@@ -4,7 +4,7 @@
 //! Forced options that a family cannot run become errors, not silent fallback.
 
 use crate::identify::Identified;
-use crate::shape::{ModelFamily, Shape, Variant, SHAPE_INKLING_SMALL, SHAPE_QWEN38_FLASH_NEXT};
+use crate::shape::{shape_for_variant, ModelFamily, Shape, Variant, SHAPE_INKLING_SMALL};
 use crate::Backend;
 use serde_json::{json, Value};
 use std::ffi::OsStr;
@@ -258,11 +258,19 @@ pub struct EngineFacts {
     /// VRAM the native open allocates before any session exists
     /// (gemma4_stream_alloc). Charged through the quote's expert_cache term.
     pub gemma4_pool_bytes: Option<u64>,
+    /// Qwen4-35B's routing-driven slot pool (DS4_QWEN4_MOE_CACHE_MIB): the
+    /// same shape for the Q4_K routed experts. Charged through expert_cache.
+    pub qwen4_pool_bytes: Option<u64>,
     pub per_bank_bytes: Option<u64>,
     pub mtp_state_bytes: Option<u64>,
     pub scratch_bytes: Option<u64>,
     pub checkpoint_pool_bytes: Option<u64>,
+    /// Host-pinned SSD-PLE row cache. It shares the device budget only on a
+    /// unified device, where host and device memory are one pool; on a
+    /// discrete GPU it is host RAM and must not shrink the VRAM plan.
     pub ple_bytes: Option<u64>,
+    /// `None` when no CUDA device is visible (tests, CPU): charge the PLE.
+    pub device_integrated: Option<bool>,
     pub media_reserve_bytes: Option<u64>,
     /// Lazy media retained by each bank beyond the first; never resident credit.
     pub media_per_extra_bank_bytes: Option<u64>,
@@ -911,9 +919,45 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             spec_lane: SpecLane::Bank,
             spec_draft_min: 2,
             host: HostNeed::Cuda,
-            ctx_max: Some(SHAPE_QWEN38_FLASH_NEXT.rope_orig_ctx as u32 * QWEN_YARN_MAX_FACTOR),
-            qualified_ctx: Some(262144),
+            // 3.8 has served gates at 4x its trained context. The 35B artifact
+            // declares rope_type "default" with no extension qualified, so its
+            // cap stays at the native 1M until a gate exists.
+            ctx_max: Some(match variant {
+                Variant::Qwen38FlashNext => {
+                    shape_for_variant(variant).rope_orig_ctx as u32 * QWEN_YARN_MAX_FACTOR
+                }
+                _ => shape_for_variant(variant).rope_orig_ctx as u32,
+            }),
+            // Only the 3.8 artifact has served gates so far.
+            qualified_ctx: (variant == Variant::Qwen38FlashNext).then_some(262144),
             qualified_banks: Some(2),
+            qualified_prompt: None,
+            media_serial: false,
+        },
+        // Qwen4-35B-A3B is a 2048-wide 40-block hybrid with 256 experts and a
+        // 1M native context; none of its lanes has a served gate yet.
+        ModelFamily::Qwen4 => ServingCaps {
+            family,
+            variant,
+            banks: BankLane::Persistent,
+            bank_support: Support::Present,
+            reuse: ReuseKind::Partial,
+            reuse_support: Support::Present,
+            disk: Support::Present,
+            snapshot: Support::Present,
+            mtp: MtpKind::Embedded,
+            mtp_support: Support::Present,
+            // The verify pair runs in qwen_batch_runtime_decode
+            // (ds4.c:48233 -> qwen4exp_graph_forward_decode_rows), i.e. the
+            // bank driver, not NativeDecode. Declaring Serial refused
+            // --mtp-mode on with "runs only on the serial lane".
+            spec_lane: SpecLane::Bank,
+            spec_draft_min: 2,
+            host: HostNeed::Cuda,
+            // rope_type "default": the 1M trained context stands alone.
+            ctx_max: Some(shape_for_variant(variant).rope_orig_ctx as u32),
+            qualified_ctx: None,
+            qualified_banks: None,
             qualified_prompt: None,
             media_serial: false,
         },
@@ -1822,6 +1866,7 @@ impl ServingCaps {
             Variant::Kexaone236B => "k-exaone",
             Variant::Dots3NotePrev => "dots3-note",
             Variant::Qwen38FlashNext => "qwen4exp",
+            Variant::Qwen4_35B => "qwen4exp-35b",
             Variant::Glm53Flash => "glm5-next",
             Variant::Glm53FlashVq => "GLM-5.3-Flash-VQ",
             Variant::Ling31FlashVq => "ling31_vq",
@@ -2008,8 +2053,7 @@ impl ResolvedPlan {
         // C family allocators read DS4_*_PREFILL_CHUNK, not --native-chunk.
         if let Some(native) = self.effective.native_chunk {
             if let Some(key) = self.native_prefill_env() {
-                let value = native;
-                out.push((key.into(), value.to_string()));
+                out.push((key.into(), native.to_string()));
             }
         }
         out
@@ -2023,7 +2067,7 @@ impl ResolvedPlan {
             return None;
         }
         match self.family {
-            Some(ModelFamily::Qwen4Exp) => Some("DS4_QWEN_PREFILL_CHUNK"),
+            Some(ModelFamily::Qwen4Exp | ModelFamily::Qwen4) => Some("DS4_QWEN_PREFILL_CHUNK"),
             Some(ModelFamily::Step37) => Some("DS4_STEP37_PREFILL_CHUNK"),
             Some(ModelFamily::Ling3Vl) => Some("DS4_LING3VL_PREFILL_CHUNK"),
             Some(ModelFamily::Inkling) => Some("DS4_INKLING_PREFILL_CHUNK"),
@@ -2546,14 +2590,21 @@ fn serving_quote(req: &ServingRequest, facts: &EngineFacts, banks: u32) -> Optio
         expert_cache: facts
             .ssd_cache_bytes
             .unwrap_or(0)
-            .saturating_add(facts.gemma4_pool_bytes.unwrap_or(0)),
+            .saturating_add(facts.gemma4_pool_bytes.unwrap_or(0))
+            .saturating_add(facts.qwen4_pool_bytes.unwrap_or(0)),
         expert_staging: facts.ssd_staging_bytes.unwrap_or(0),
         expert_metadata: facts.ssd_metadata_bytes.unwrap_or(0),
         per_bank: facts.per_bank_bytes.unwrap_or(0),
         mtp_state: facts.mtp_state_bytes.unwrap_or(0),
         scratch: facts.scratch_bytes.unwrap_or(0),
         checkpoint_pool: facts.checkpoint_pool_bytes.unwrap_or(0),
-        ple: facts.ple_bytes.unwrap_or(0),
+        // Unified memory prices the host-pinned PLE with everything else;
+        // a discrete card keeps it out of the VRAM budget.
+        ple: if facts.device_integrated == Some(false) {
+            0
+        } else {
+            facts.ple_bytes.unwrap_or(0)
+        },
         media_reserve: facts.media_reserve_bytes.unwrap_or(0).saturating_add(
             facts
                 .media_per_extra_bank_bytes
@@ -3024,6 +3075,7 @@ fn qualified_note(caps: ServingCaps) -> &'static str {
         Variant::Qwen38FlashNext => {
             "common UX baseline; configured values and verified combinations differ"
         }
+        Variant::Qwen4_35B => "text lane served at 128K with the PLE sidecar; MTP, tools, streaming and multimodal unqualified",
         Variant::IQuestQ1 => "8K/two-bank thinking HTTP passed at chunk 128 with short prompts and MTP off/on (draft 3, margin 0); plan bounds stay unqualified because reasoning and margin are not represented; no-thinking output, other shapes and 512K remain unqualified",
         Variant::Mimo26Flash => {
             "512K serial text and 256K serial media/DFlash are prior gates. With MTP off, 256K two-bank text plus serial media passed bounded checks at chunk 2048 with Q8 repack off, including live partial reuse and restart disk continuation. 1M one-bank text passed a bounded 1,040,506-token prompt; two banks did not fit. 512K two-bank media exceeds Spark memory"

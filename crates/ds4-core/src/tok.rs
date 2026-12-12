@@ -606,7 +606,7 @@ impl Vocab {
                 self.latent_end_id = -1;
                 self.dsml_id = -1;
             }
-            ModelFamily::Qwen4Exp => {
+            ModelFamily::Qwen4Exp | ModelFamily::Qwen4 => {
                 self.bos_id = g
                     .get_token_id("tokenizer.ggml.bos_token_id")
                     .unwrap_or(self.lookup("<|endoftext|>")?);
@@ -958,6 +958,7 @@ impl Vocab {
             ModelFamily::SolarOpen2
                 | ModelFamily::Dots3Note
                 | ModelFamily::Qwen4Exp
+                | ModelFamily::Qwen4
                 | ModelFamily::Qwen35
                 | ModelFamily::Inkling
         ) {
@@ -1001,6 +1002,7 @@ impl Vocab {
                 | ModelFamily::SolarOpen2
                 | ModelFamily::Dots3Note
                 | ModelFamily::Qwen4Exp
+                | ModelFamily::Qwen4
                 | ModelFamily::Qwen35
         ) {
             return;
@@ -1183,7 +1185,7 @@ impl Vocab {
                     self.solar_chat_close_role(tokens);
                 }
             }
-            ModelFamily::Qwen4Exp | ModelFamily::Qwen35 => {
+            ModelFamily::Qwen4Exp | ModelFamily::Qwen4 | ModelFamily::Qwen35 => {
                 if role == "system" || role == "developer" {
                     self.qwen_chat_open_role(tokens, b"system");
                     bpe_tokenize_text(self, content, &mut tokens.tokens);
@@ -1318,7 +1320,7 @@ impl Vocab {
                     tokens.push(self.think_end_id);
                 }
             }
-            ModelFamily::Qwen4Exp | ModelFamily::Qwen35 => {
+            ModelFamily::Qwen4Exp | ModelFamily::Qwen4 | ModelFamily::Qwen35 => {
                 self.qwen_chat_open_role(tokens, b"assistant");
                 tokens.push(self.think_start_id);
                 if thinking {
@@ -1485,6 +1487,7 @@ impl Vocab {
             ModelFamily::Mimo2 => token == self.eot_id || token == self.end_of_turn_id,
             ModelFamily::SolarOpen2
             | ModelFamily::Qwen4Exp
+            | ModelFamily::Qwen4
             | ModelFamily::Qwen35
             | ModelFamily::NaiveN05 => self.eot_id >= 0 && token == self.eot_id,
             // `<|endoftext|>` is the second official end token, and `<role>`
@@ -2781,8 +2784,12 @@ fn bpe_tokenize_text(vocab: &Vocab, text: &[u8], out: &mut Vec<i32>) {
         ModelFamily::SolarOpen2 => bpe_tokenize_text_solar(vocab, text, out),
         ModelFamily::Dots3Note => bpe_tokenize_text_dots3(vocab, text, out),
         ModelFamily::Qwen4Exp if vocab.qwen_input => qwen4exp::encode(vocab, text, out),
-        // Earlier artifacts retain their declared input contract.
-        ModelFamily::Qwen4Exp | ModelFamily::Qwen35 => bpe_tokenize_text_dots3(vocab, text, out),
+        // Earlier artifacts retain their declared input contract. The 35B
+        // converter writes `tokenizer.ggml.pre = qwen4`, which has no source
+        // normalizer yet, so it stays on the pre-4 source splitter.
+        ModelFamily::Qwen4Exp | ModelFamily::Qwen4 | ModelFamily::Qwen35 => {
+            bpe_tokenize_text_dots3(vocab, text, out)
+        }
         ModelFamily::ExaoneMoe if vocab.is_k2_horizon => bpe_tokenize_text_k2(vocab, text, out),
         ModelFamily::ExaoneMoe => bpe_tokenize_text_exaone(vocab, text, out),
         ModelFamily::DeepSeek4 => bpe_tokenize_text_joyai(vocab, text, out),
@@ -2971,7 +2978,7 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
         ),
         (
             b"<|endoftext|>",
-            if vocab.family == ModelFamily::Qwen4Exp {
+            if matches!(vocab.family, ModelFamily::Qwen4Exp | ModelFamily::Qwen4) {
                 vocab.eot_id
             } else {
                 -1
@@ -2979,7 +2986,10 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
         ),
         (
             b"<|im_start|>",
-            if matches!(vocab.family, ModelFamily::Qwen4Exp | ModelFamily::Qwen35) {
+            if matches!(
+                vocab.family,
+                ModelFamily::Qwen4Exp | ModelFamily::Qwen4 | ModelFamily::Qwen35
+            ) {
                 vocab.im_start_id
             } else {
                 -1
@@ -2987,7 +2997,10 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
         ),
         (
             b"<|im_end|>",
-            if matches!(vocab.family, ModelFamily::Qwen4Exp | ModelFamily::Qwen35) {
+            if matches!(
+                vocab.family,
+                ModelFamily::Qwen4Exp | ModelFamily::Qwen4 | ModelFamily::Qwen35
+            ) {
                 vocab.im_end_id
             } else {
                 -1
@@ -2995,7 +3008,7 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
         ),
         (
             b"<|vision_start|>",
-            if vocab.family == ModelFamily::Qwen4Exp {
+            if matches!(vocab.family, ModelFamily::Qwen4Exp | ModelFamily::Qwen4) {
                 248053
             } else {
                 -1
@@ -3003,7 +3016,7 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
         ),
         (
             b"<|vision_end|>",
-            if vocab.family == ModelFamily::Qwen4Exp {
+            if matches!(vocab.family, ModelFamily::Qwen4Exp | ModelFamily::Qwen4) {
                 248054
             } else {
                 -1
@@ -3011,7 +3024,7 @@ fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
         ),
         (
             b"<|image_pad|>",
-            if vocab.family == ModelFamily::Qwen4Exp {
+            if matches!(vocab.family, ModelFamily::Qwen4Exp | ModelFamily::Qwen4) {
                 248056
             } else {
                 -1

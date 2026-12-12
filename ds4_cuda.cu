@@ -285,6 +285,12 @@ static void cuda_mem_note_free(int cls, int dom, uint64_t requested,
  * without an engine); serving boots reconcile it at zero. */
 static ds4_model_source_table g_model_srcs;
 static uint8_t g_model_needs_device_copy[DS4_MSRC_MAX];
+/* The explicit discrete dense lane (ds4_gpu_cache_model_range_explicit)
+ * keeps its own claim base: g_model_range_bytes already holds the whole
+ * host-PINNED map on a discrete boot, which is host memory. Counting it
+ * against the live device answer refused every dense span. */
+static int g_explicit_promote_active;
+static uint64_t g_explicit_promote_bytes;
 static uint64_t g_model_cache_bytes[DS4_MSRC_MAX];
 static ds4_mem_cell
     g_mem_src_census[DS4_MSRC_MAX + 1][DS4_MEMC__COUNT][DS4_MEMD__COUNT];
@@ -1968,8 +1974,11 @@ static const char *cuda_model_range_populate_device_copy(const void *model_map,
     mcl.requester = DS4_GOVC_ENGINE_BOOT;
     mcl.memc = DS4_MEMC_WEIGHT_SPAN;
     mcl.domain = DS4_MEMD_UNIFIED_DEVICE;
-    mcl.proposed_outstanding = g_model_range_bytes + bytes;
-    mcl.operation_transient = g_model_plan_frozen ? bytes : 0;
+    mcl.proposed_outstanding = (g_explicit_promote_active
+                                    ? g_explicit_promote_bytes + bytes
+                                    : g_model_range_bytes + bytes);
+    mcl.operation_transient =
+        (g_model_plan_frozen || g_explicit_promote_active) ? 0 : bytes;
     if (ds4_gov_governed_check("cold_materialize", &mcl, DS4_GOV_ADMIT)
             != DS4_GOV_ADMIT) {
         return cuda_model_direct_fallback_ptr(model_map, offset);
@@ -5398,6 +5407,20 @@ extern "C" int ds4_gpu_tensor_write(ds4_gpu_tensor *tensor, uint64_t offset, con
     return cuda_ok(cudaMemcpy((char *)tensor->ptr + offset, data, (size_t)bytes, cudaMemcpyHostToDevice), "tensor write");
 }
 
+/* Same copy, submitted instead of drained: the driver stages the pageable
+ * source into its own pinned pool and the DMA runs in stream order behind
+ * the kernels already queued, so the next layer's command submission does
+ * not wait for the device to idle (llama-moe-cache.cpp:951 does this for
+ * every expert fill).  Callers must order a read of the destination after
+ * it on the same stream, which the cache route does. */
+extern "C" int ds4_gpu_tensor_write_async(ds4_gpu_tensor *tensor, uint64_t offset, const void *data, uint64_t bytes) {
+    if (!tensor || !data || offset > tensor->bytes || bytes > tensor->bytes - offset) return 0;
+    if (bytes == 0) { return 1; }
+    return cuda_ok(cudaMemcpyAsync((char *)tensor->ptr + offset, data, (size_t)bytes,
+                                   cudaMemcpyHostToDevice, ds4_current_stream()),
+                   "tensor write async");
+}
+
 struct ds4_gpu_upload {
     cudaStream_t stream;
     int device;
@@ -5751,6 +5774,13 @@ extern "C" int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size)
                     "ds4: CUDA unified eager copy: skipping full host registration "
                     "(%.2f GiB mmap staged within the existing cache budget)\n",
                     (double)model_size / 1073741824.0);
+            /* The map stays unpinned and coherent, so a range copy whose
+             * source intersects an earlier registration can fail with
+             * invalid argument (the straddle case documented at
+             * cuda_model_range_ptr). Record the coherent direct map so
+             * the failure degrades to mapped-serve instead of NULL:
+             * GB10 Qwen4-35B prefill hit exactly this at layer 0. */
+            g_model_coherent_direct_map = model_map;
             return 1;
         }
     }
@@ -7561,6 +7591,32 @@ extern "C" int ds4_gpu_materialize_model_plan(const void *model_map,
             (unsigned long long)counts[DS4_RESUNIT_LAZY_DEFERRED],
             (unsigned long long)counts[DS4_RESUNIT_FAILED]);
     return failed ? 0 : 1;
+}
+
+/* Explicit device copy for a discrete card. The automatic tier refuses
+ * there by design (the integrated materializer owns that policy); the Qwen4
+ * dense-resident lane asks for its non-expert spans by name. Same populate
+ * path, same governed budget, and the published range wins every later
+ * cuda_model_range_ptr lookup over the registered mapped pointer. */
+extern "C" int ds4_gpu_cache_model_range_explicit(const void *model_map,
+        uint64_t model_size, uint64_t offset, uint64_t bytes,
+        const char *label) {
+    if (!model_map || bytes == 0) return 2;
+    if (offset > model_size || bytes > model_size - offset) return 0;
+    if (g_model_device_owned) return 2;
+    /* No g_model_range_bytes budget here: on a discrete card that counter
+     * already holds the whole host-PINNED map, which is host memory, not
+     * device residency. The true bound is cudaMalloc below; a failure
+     * degrades to the mapped pointer and reports rc 2. */
+    const char *p = NULL;
+    g_explicit_promote_active = 1;
+    p = cuda_model_range_populate_device_copy(
+        model_map, offset, bytes, label ? label : "dense_tensor");
+    g_explicit_promote_active = 0;
+    if (!p) return 0;
+    if (p == (const char *)model_map + offset) return 2;
+    g_explicit_promote_bytes += bytes;
+    return 1;
 }
 
 /* DFM remainder walk helper.  Unit-table materialize skips EXPERT_COLD
@@ -10512,6 +10568,14 @@ __global__ static void qwen4exp_gdn_gated_rms_norm_kernel(
     out[base + d] = x * scale * weight[d] * sigmoid;
 }
 
+/* One value of a q8_0 cache row: `blocks_per_row` blocks of 32 values. */
+__device__ static inline float qwen4exp_q8_cache_value(
+        const cuda_block_q8_0 *base, uint64_t blocks_per_row,
+        uint64_t row, uint32_t col) {
+    const cuda_block_q8_0 *b = base + row * blocks_per_row + (col >> 5u);
+    return __half2float(__ushort_as_half(b->d)) * (float)b->qs[col & 31u];
+}
+
 /* QSA index projection layout is [four query heads, one raw key]. Store the
  * raw key at its absolute token position and compact the query heads into a
  * standalone tensor for zero-centred RMSNorm and RoPE. */
@@ -10525,7 +10589,7 @@ __global__ static void qwen4exp_qsa_split_index_kernel(
     const uint32_t d = (uint32_t)(i % width);
     const uint32_t row = (uint32_t)(i / width);
     query[i] = qk[(uint64_t)row * (width + head_dim) + d];
-    if (d < head_dim) {
+    if (raw_key_cache && d < head_dim) {
         raw_key_cache[(uint64_t)(pos0 + row) * head_dim + d] =
             qk[(uint64_t)row * (width + head_dim) + width + d];
     }
@@ -10613,7 +10677,8 @@ static bool qwen4exp_rope_freqs_init(qwen4exp_rope_freqs *out,
 __global__ static void qwen4exp_rope_first_kernel(
         float *x, uint32_t rows, uint32_t heads, uint32_t head_dim,
         uint32_t rotary_dim, uint32_t pos0, qwen4exp_rope_freqs freqs,
-        uint64_t pairs) {
+        uint64_t pairs,
+        const struct ds4_decode_scalars * __restrict__ s_override) {
     const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= pairs) return;
     const uint32_t half = rotary_dim / 2u;
@@ -10621,7 +10686,8 @@ __global__ static void qwen4exp_rope_first_kernel(
     const uint64_t head_row = i / half;
     const uint32_t row = (uint32_t)(head_row / heads);
     const uint64_t base = head_row * head_dim;
-    const float theta = (float)(pos0 + row) * freqs.inv_freq[pair];
+    const uint32_t base_pos = s_override ? s_override->pos0 : pos0;
+    const float theta = (float)(base_pos + row) * freqs.inv_freq[pair];
     float c, s;
     qwen4exp_reduced_sincos(theta, &s, &c);
     c *= freqs.attn_factor;
@@ -10668,14 +10734,21 @@ __global__ static void qwen4exp_qsa_pool_blocks_kernel(
         const int32_t *positions,
         uint32_t first_block, uint32_t n_blocks, uint32_t ratio,
         uint32_t head_dim, uint32_t rotary_dim, qwen4exp_rope_freqs freqs,
-        float eps) {
+        float eps, uint32_t index_q8) {
     const uint32_t local_block = blockIdx.x;
     const uint32_t d = threadIdx.x;
     if (local_block >= n_blocks || d >= head_dim) return;
     const uint32_t block = first_block + local_block;
+    const uint32_t blocks_per_row = head_dim >> 5u;
     float mean = 0.0f;
-    for (uint32_t r = 0; r < ratio; r++)
-        mean += raw_key_cache[((uint64_t)block * ratio + r) * head_dim + d];
+    for (uint32_t r = 0; r < ratio; r++) {
+        const float raw = index_q8
+            ? qwen4exp_q8_cache_value(
+                  (const cuda_block_q8_0 *)raw_key_cache, blocks_per_row,
+                  (uint64_t)block * ratio + r, d)
+            : raw_key_cache[((uint64_t)block * ratio + r) * head_dim + d];
+        mean += raw;
+    }
     mean /= (float)ratio;
     extern __shared__ float shared[];
     float *value = shared;
@@ -10704,10 +10777,36 @@ __global__ static void qwen4exp_qsa_pool_blocks_kernel(
         s *= freqs.attn_factor;
         const float x0 = value[d];
         const float x1 = value[d + half];
-        pooled_cache[out_base + d] = x0 * c - x1 * s;
-        pooled_cache[out_base + d + half] = x1 * c + x0 * s;
-    } else if (d >= rotary_dim) {
+        if (index_q8) {
+            value[d] = x0 * c - x1 * s;
+            value[d + half] = x1 * c + x0 * s;
+        } else {
+            pooled_cache[out_base + d] = x0 * c - x1 * s;
+            pooled_cache[out_base + d + half] = x1 * c + x0 * s;
+        }
+    } else if (d >= rotary_dim && !index_q8) {
         pooled_cache[out_base + d] = value[d];
+    }
+    /* q8_0 pooled row: each warp owns one 32-value block, so the amax is a
+     * warp reduction and lane 0 writes the half scale. */
+    if (index_q8) {
+        __syncthreads();
+        const uint32_t sub = d >> 5u;
+        const uint32_t lane = d & 31u;
+        float amax = fabsf(value[d]);
+        for (uint32_t offset = 16u; offset > 0u; offset >>= 1u) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+        }
+        const float scale = amax / 127.0f;
+        const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+        cuda_block_q8_0 *dst =
+            (cuda_block_q8_0 *)pooled_cache +
+            (uint64_t)block * blocks_per_row + sub;
+        if (lane == 0u) {
+            dst->d = __half_as_ushort(__float2half_rn(scale));
+        }
+        dst->qs[lane] = (int8_t)lrintf(
+            fminf(127.0f, fmaxf(-127.0f, value[d] * inv)));
     }
 }
 
@@ -10717,7 +10816,8 @@ __global__ static void qwen4exp_qsa_pool_blocks_kernel(
 __global__ static void qwen4exp_qsa_block_scores_kernel(
         float *scores, const float *query, const float *pooled_cache,
         uint32_t rows, uint32_t pos0, uint32_t max_blocks,
-        uint32_t q_heads, uint32_t head_dim, uint32_t ratio) {
+        uint32_t q_heads, uint32_t head_dim, uint32_t ratio,
+        uint32_t index_q8) {
     const uint32_t block = blockIdx.x;
     const uint32_t row = blockIdx.y;
     const uint32_t d = threadIdx.x;
@@ -10729,7 +10829,11 @@ __global__ static void qwen4exp_qsa_block_scores_kernel(
         return;
     }
     extern __shared__ float partial[];
-    const float key = pooled_cache[(uint64_t)block * head_dim + d];
+    const float key = index_q8
+        ? qwen4exp_q8_cache_value(
+              (const cuda_block_q8_0 *)pooled_cache, head_dim >> 5u,
+              block, d)
+        : pooled_cache[(uint64_t)block * head_dim + d];
     const uint64_t qbase = (uint64_t)row * q_heads * head_dim;
     for (uint32_t h = 0; h < q_heads; h++)
         partial[(uint64_t)h * head_dim + d] =
@@ -10772,7 +10876,7 @@ __global__ __launch_bounds__(TILE_ROWS * 32u)
 static void qwen4exp_qsa_block_scores_tiled_kernel(
         float *scores, const float *query, const float *pooled_cache,
         uint32_t rows, uint32_t pos0, uint32_t max_blocks,
-        uint32_t ratio) {
+        uint32_t ratio, uint32_t index_q8) {
     static_assert(TILE_ROWS * 32u <= 1024u, "QSA tile exceeds CUDA block");
     static_assert(TILE_BLOCKS % QSA_SCORE_BLOCKS_PER_STEP == 0u,
                   "QSA tile must hold whole block steps");
@@ -10789,13 +10893,24 @@ static void qwen4exp_qsa_block_scores_tiled_kernel(
     const uint32_t tile_blocks =
         min(TILE_BLOCKS, max_blocks - first_block);
 
-    const float4 *pooled4 = reinterpret_cast<const float4 *>(
-        pooled_cache + (uint64_t)first_block * 128u);
-    for (uint32_t i = tid; i < tile_blocks * 32u; i += blockDim.x) {
-        const uint32_t b = i >> 5u;
-        const uint32_t c = i & 31u;
-        *reinterpret_cast<float4 *>(
-            key_tile + b * QSA_SCORE_KEY_STRIDE + c * 4u) = pooled4[i];
+    if (index_q8) {
+        const cuda_block_q8_0 *pooled8 =
+            reinterpret_cast<const cuda_block_q8_0 *>(pooled_cache);
+        for (uint32_t i = tid; i < tile_blocks * 128u; i += blockDim.x) {
+            const uint32_t b = i >> 7u;
+            const uint32_t c = i & 127u;
+            key_tile[b * QSA_SCORE_KEY_STRIDE + c] =
+                qwen4exp_q8_cache_value(pooled8, 4u, first_block + b, c);
+        }
+    } else {
+        const float4 *pooled4 = reinterpret_cast<const float4 *>(
+            pooled_cache + (uint64_t)first_block * 128u);
+        for (uint32_t i = tid; i < tile_blocks * 32u; i += blockDim.x) {
+            const uint32_t b = i >> 5u;
+            const uint32_t c = i & 31u;
+            *reinterpret_cast<float4 *>(
+                key_tile + b * QSA_SCORE_KEY_STRIDE + c * 4u) = pooled4[i];
+        }
     }
     float4 q[4][QSA_SCORE_VEC_PER_LANE];
 #pragma unroll
@@ -10954,11 +11069,50 @@ __global__ static void qwen4exp_qsa_store_kv_kernel(
     v_cache[dst] = value[i];
 }
 
+/* q8_0 K/V store: one thread per 32-value block of a row. The block scale
+ * is amax/127 (GGUF Q8_0), so a decode read is two loads and one multiply. */
+__global__ static void qwen4exp_qsa_store_kv_q8_kernel(
+        cuda_block_q8_0 *k_cache, cuda_block_q8_0 *v_cache,
+        const float *key, const float *value,
+        uint32_t pos0, uint32_t kv_dim, uint64_t rows) {
+    const uint32_t blocks = kv_dim >> 5u;
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * blocks) return;
+    const uint32_t row = (uint32_t)(i / blocks);
+    const uint32_t b = (uint32_t)(i % blocks);
+    const uint64_t src = (uint64_t)row * kv_dim + (uint64_t)b * 32u;
+    float kbuf[32], vbuf[32];
+    float kmax = 0.0f, vmax = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < 32u; j++) {
+        kbuf[j] = key[src + j];
+        vbuf[j] = value[src + j];
+        kmax = fmaxf(kmax, fabsf(kbuf[j]));
+        vmax = fmaxf(vmax, fabsf(vbuf[j]));
+    }
+    const float kd = kmax / 127.0f;
+    const float vd = vmax / 127.0f;
+    const float kinv = kd > 0.0f ? 1.0f / kd : 0.0f;
+    const float vinv = vd > 0.0f ? 1.0f / vd : 0.0f;
+    cuda_block_q8_0 kb, vb;
+    kb.d = __half_as_ushort(__float2half_rn(kd));
+    vb.d = __half_as_ushort(__float2half_rn(vd));
+#pragma unroll
+    for (uint32_t j = 0; j < 32u; j++) {
+        kb.qs[j] = (int8_t)lrintf(fminf(127.0f, fmaxf(-127.0f, kbuf[j] * kinv)));
+        vb.qs[j] = (int8_t)lrintf(fminf(127.0f, fmaxf(-127.0f, vbuf[j] * vinv)));
+    }
+    const uint64_t dst = (uint64_t)(pos0 + row) * blocks + b;
+    k_cache[dst] = kb;
+    v_cache[dst] = vb;
+}
+
 __global__ static void qwen4exp_qsa_attention_scores_kernel(
-        float *scores, const float *query, const float *k_cache,
+        float *scores, const float *query, const void *k_cache,
         const int32_t *selected, const uint32_t *counts,
         uint32_t rows, uint32_t heads, uint32_t kv_heads,
-        uint32_t head_dim, uint32_t selected_cap, uint32_t cache_cap) {
+        uint32_t head_dim, uint32_t selected_cap, uint32_t cache_cap,
+        uint32_t kv_q8) {
     const uint32_t slot = blockIdx.x;
     const uint32_t head = blockIdx.y;
     const uint32_t row = blockIdx.z;
@@ -10978,10 +11132,13 @@ __global__ static void qwen4exp_qsa_attention_scores_kernel(
     }
     const uint32_t kv_head = head / (heads / kv_heads);
     const uint32_t kv_dim = kv_heads * head_dim;
+    const uint32_t col = kv_head * head_dim + d;
+    const float kvalue = kv_q8
+        ? qwen4exp_q8_cache_value((const cuda_block_q8_0 *)k_cache,
+                                  kv_dim >> 5u, (uint32_t)token, col)
+        : ((const float *)k_cache)[(uint64_t)(uint32_t)token * kv_dim + col];
     const float product =
-        query[((uint64_t)row * heads + head) * head_dim + d] *
-        k_cache[(uint64_t)(uint32_t)token * kv_dim +
-                (uint64_t)kv_head * head_dim + d];
+        query[((uint64_t)row * heads + head) * head_dim + d] * kvalue;
     extern __shared__ float partial[];
     partial[d] = product;
     __syncthreads();
@@ -11055,11 +11212,86 @@ __global__ static void qwen4exp_qsa_attention_scores_gqa12_kernel(
     }
 }
 
+__global__ static void qwen4exp_qsa_attention_scores_gqa8_kernel(
+        float *scores, const float *query, const void *k_cache,
+        const int32_t *selected, const uint32_t *counts,
+        uint32_t rows, uint32_t selected_cap, uint32_t cache_cap,
+        uint32_t kv_q8) {
+    /* 16 query heads over 2 KV heads: one warp per query head, eight scores
+     * per block instead of one. The generic kernel launches
+     * selected_cap x 16 x rows blocks, each using 256 threads for a single
+     * dot; this was 40% of a 2.8K prefill (nsys, 4070). */
+    const uint32_t slot = blockIdx.x;
+    const uint32_t kv_head = blockIdx.y;
+    const uint32_t row = blockIdx.z;
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    if (row >= rows || kv_head >= 2u || slot >= selected_cap || warp >= 8u) {
+        return;
+    }
+    const uint32_t head = kv_head * 8u + warp;
+    const uint64_t at =
+        ((uint64_t)row * 16u + head) * selected_cap + slot;
+    if (slot >= counts[row]) {
+        if (lane == 0u) scores[at] = -INFINITY;
+        return;
+    }
+    const int32_t token = selected[(uint64_t)row * selected_cap + slot];
+    if (token < 0 || (uint32_t)token >= cache_cap) {
+        if (lane == 0u) scores[at] = -INFINITY;
+        return;
+    }
+    const float *q = query + ((uint64_t)row * 16u + head) * 256u;
+    float sum = 0.0f;
+    if (kv_q8) {
+        const cuda_block_q8_0 *k = (const cuda_block_q8_0 *)k_cache;
+        const uint32_t col_base = kv_head * 256u;
+#pragma unroll
+        for (uint32_t i = 0; i < 8u; i++) {
+            const uint32_t d = lane + 32u * i;
+            sum += q[d] * qwen4exp_q8_cache_value(
+                              k, 16u, (uint32_t)token, col_base + d);
+        }
+    } else {
+        const float *key = (const float *)k_cache +
+            (uint64_t)(uint32_t)token * 512u + (uint64_t)kv_head * 256u;
+#pragma unroll
+        for (uint32_t i = 0; i < 8u; i++) {
+            const uint32_t d = lane + 32u * i;
+            sum += q[d] * key[d];
+        }
+    }
+#pragma unroll
+    for (uint32_t stride = 16u; stride > 0u; stride >>= 1u) {
+        sum += __shfl_down_sync(0xffffffffu, sum, stride);
+    }
+    if (lane == 0u) {
+        scores[at] = sum * 0.0625f;
+    }
+}
+
+static int qwen4exp_qsa_gqa8_enabled(void) {
+    const char *v = getenv("DS4_QWEN4_QSA_GQA8");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+#include "cuda/qwen4_qsa_mma.cuh"
+#include "cuda/qwen4_qsa_pv.cuh"
+
+static int qwen4exp_qsa_mma_enabled(void) {
+    /* Default on: the score tile rounds the operands to f16, which moves the
+     * scores by at most 3.4e-3 on the 8K shape (ds4: QSA MMA diff rows=256
+     * cap=2051) and saved 1,183 -> 1,302 tok/s there (phase5e-qsa-mma.md:89).
+     * DS4_QWEN4_QSA_MMA=0 keeps the scalar gqa8 kernel for an A/B. */
+    const char *v = getenv("DS4_QWEN4_QSA_MMA");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
 __global__ static void qwen4exp_qsa_attention_reduce_kernel(
-        float *out, float *scores, const float *gate, const float *v_cache,
+        float *out, float *scores, const float *gate, const void *v_cache,
         const int32_t *selected, const uint32_t *counts,
         uint32_t heads, uint32_t kv_heads, uint32_t head_dim,
-        uint32_t selected_cap) {
+        uint32_t selected_cap, uint32_t kv_q8) {
     const uint64_t head_row = blockIdx.x;
     const uint32_t head = (uint32_t)(head_row % heads);
     const uint32_t row = (uint32_t)(head_row / heads);
@@ -11096,9 +11328,12 @@ __global__ static void qwen4exp_qsa_attention_reduce_kernel(
     for (uint32_t slot = 0; slot < count; slot++) {
         const uint32_t token =
             (uint32_t)selected[(uint64_t)row * selected_cap + slot];
-        value += scores[score_base + slot] * inv_sum *
-            v_cache[(uint64_t)token * kv_dim +
-                    (uint64_t)kv_head * head_dim + d];
+        const uint32_t col = kv_head * head_dim + d;
+        const float vvalue = kv_q8
+            ? qwen4exp_q8_cache_value((const cuda_block_q8_0 *)v_cache,
+                                      kv_dim >> 5u, token, col)
+            : ((const float *)v_cache)[(uint64_t)token * kv_dim + col];
+        value += scores[score_base + slot] * inv_sum * vvalue;
     }
     const uint64_t at = head_row * head_dim + d;
     const float gate_value = gate[at];
@@ -26438,14 +26673,21 @@ extern "C" int ds4_gpu_matmul_q8_0_pair_tensor(
         out0_dim == 10240u && out1_dim == 2560u;
     const bool qwen_qsa_kv_pair = in_dim == 2560u &&
         out0_dim == 512u && out1_dim == 512u;
+    /* Qwen4's shared-expert gate/up and QSA k/v pairs (2048 -> 512/512) and
+     * its PLE k/v pair (2048 -> 8192/2048) are the same shape of work as
+     * Qwen3.8's pairs: 51 launches per 2.9K prefill pass on the shared
+     * warp-per-row kernel cost 0.487 s (nsys). */
+    const bool qwen4_pair = in_dim == 2048u &&
+        ((out0_dim == 512u && out1_dim == 512u) ||
+         (out0_dim == 8192u && out1_dim == 2048u));
     const bool dots3_pair = in_dim == 5120u && out0_dim == out1_dim &&
         (out0_dim == 1536u || out0_dim == 13824u);
     if ((motif_dense || dots3_pair || qwen_shexp_pair || qwen_ple_pair ||
-         qwen_qsa_kv_pair) && n_tok >= 64u &&
+         qwen_qsa_kv_pair || qwen4_pair) && n_tok >= 64u &&
         getenv("DS4_CUDA_NO_Q8_PAIR_MMQ_SPLIT") == NULL) {
         size_t producer_q8_bytes = 0;
         const bool qwen_shared_quant =
-            qwen_shexp_pair || qwen_qsa_kv_pair;
+            qwen_shexp_pair || qwen_qsa_kv_pair || qwen4_pair;
         if (qwen_shared_quant &&
             getenv("DS4_CUDA_NO_Q8_PAIR_SHARED_QUANT") == NULL &&
             cuda_norm_q8_lookup(
@@ -28535,10 +28777,17 @@ extern "C" int ds4_gpu_qwen4exp_gdn_gated_rms_norm_tensor(
                    "Qwen4Exp Gated DeltaNet gated RMSNorm launch");
 }
 
+__global__ static void qwen4exp_qsa_store_index_k_q8_kernel(
+        cuda_block_q8_0 *raw_key_cache, const float *k, uint32_t rows,
+        uint32_t pos0, uint32_t head_dim, uint32_t src_stride,
+        uint64_t count,
+        const struct ds4_decode_scalars * __restrict__ s_override);
+
 extern "C" int ds4_gpu_qwen4exp_qsa_split_index_tensor(
         ds4_gpu_tensor *query, ds4_gpu_tensor *raw_key_cache,
         const ds4_gpu_tensor *qk, uint32_t rows, uint32_t pos0,
-        uint32_t cache_cap, uint32_t q_heads, uint32_t head_dim) {
+        uint32_t cache_cap, uint32_t q_heads, uint32_t head_dim,
+        uint32_t index_q8) {
     if (!query || !raw_key_cache || !qk || rows == 0u || q_heads == 0u ||
         head_dim == 0u || pos0 > cache_cap || rows > cache_cap - pos0 ||
         query->ptr == qk->ptr || raw_key_cache->ptr == qk->ptr) {
@@ -28547,22 +28796,124 @@ extern "C" int ds4_gpu_qwen4exp_qsa_split_index_tensor(
     const uint64_t q_width = (uint64_t)q_heads * head_dim;
     const uint64_t qk_width = q_width + head_dim;
     const uint64_t count = (uint64_t)rows * q_width;
-    if (q_width > UINT32_MAX || count > UINT64_MAX / sizeof(float) ||
+    const uint64_t index_row = index_q8
+        ? (uint64_t)(head_dim / 32u) * 34u
+        : (uint64_t)head_dim * sizeof(float);
+    if ((index_q8 && (head_dim & 31u) != 0u) || index_row == 0u ||
+        q_width > UINT32_MAX || count > UINT64_MAX / sizeof(float) ||
         (uint64_t)rows * qk_width > UINT64_MAX / sizeof(float) ||
-        (uint64_t)cache_cap * head_dim > UINT64_MAX / sizeof(float) ||
+        (uint64_t)cache_cap > UINT64_MAX / index_row ||
         (count + 255u) / 256u > (uint64_t)INT_MAX ||
         query->bytes < count * sizeof(float) ||
         qk->bytes < (uint64_t)rows * qk_width * sizeof(float) ||
-        raw_key_cache->bytes <
-            (uint64_t)cache_cap * head_dim * sizeof(float)) {
+        raw_key_cache->bytes < (uint64_t)cache_cap * index_row) {
         return 0;
     }
-    qwen4exp_qsa_split_index_kernel<<<
-        (count + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
-        (float *)query->ptr, (float *)raw_key_cache->ptr,
-        (const float *)qk->ptr, rows, pos0, q_heads, head_dim,
-        cache_cap, count);
+    if (index_q8) {
+        /* The query half stays F32; the key half is quantized blockwise. */
+        qwen4exp_qsa_split_index_kernel<<<
+            (count + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
+            (float *)query->ptr, NULL, (const float *)qk->ptr,
+            rows, pos0, q_heads, head_dim, cache_cap, count);
+        const uint64_t blocks = (uint64_t)rows * (head_dim >> 5u);
+        qwen4exp_qsa_store_index_k_q8_kernel<<<
+            (blocks + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
+            (cuda_block_q8_0 *)raw_key_cache->ptr,
+            (const float *)qk->ptr + q_width, rows, pos0, head_dim,
+            (uint32_t)qk_width, blocks, NULL);
+    } else {
+        qwen4exp_qsa_split_index_kernel<<<
+            (count + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
+            (float *)query->ptr, (float *)raw_key_cache->ptr,
+            (const float *)qk->ptr, rows, pos0, q_heads, head_dim,
+            cache_cap, count);
+    }
     return cuda_ok(cudaGetLastError(), "Qwen4Exp QSA index split/store launch");
+}
+
+/* Qwen4-35B keeps the indexer query and key projections separate, so the
+ * key half is stored into the raw-index cache by its own kernel. */
+__global__ static void qwen4exp_qsa_store_index_k_kernel(
+        float *raw_key_cache, const float *k, uint32_t rows, uint32_t pos0,
+        uint32_t head_dim, uint32_t cache_cap, uint64_t count,
+        const struct ds4_decode_scalars * __restrict__ s_override) {
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const uint32_t d = (uint32_t)(i % head_dim);
+    const uint32_t row = (uint32_t)(i / head_dim);
+    const uint32_t base_pos = s_override ? s_override->pos0 : pos0;
+    raw_key_cache[(uint64_t)(base_pos + row) * head_dim + d] = k[i];
+}
+
+/* q8_0 store: one thread per 32-value block of one row. src_stride lets the
+ * fused qk layout hand over a key that starts after the query heads. */
+__global__ static void qwen4exp_qsa_store_index_k_q8_kernel(
+        cuda_block_q8_0 *raw_key_cache, const float *k, uint32_t rows,
+        uint32_t pos0, uint32_t head_dim, uint32_t src_stride,
+        uint64_t count,
+        const struct ds4_decode_scalars * __restrict__ s_override) {
+    const uint32_t blocks = head_dim >> 5u;
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const uint32_t row = (uint32_t)(i / blocks);
+    const uint32_t b = (uint32_t)(i % blocks);
+    const float *src = k + (uint64_t)row * src_stride + (uint64_t)b * 32u;
+    float values[32];
+    float amax = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < 32u; j++) {
+        values[j] = src[j];
+        amax = fmaxf(amax, fabsf(values[j]));
+    }
+    const float scale = amax / 127.0f;
+    const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+    cuda_block_q8_0 block;
+    block.d = __half_as_ushort(__float2half_rn(scale));
+#pragma unroll
+    for (uint32_t j = 0; j < 32u; j++) {
+        block.qs[j] = (int8_t)lrintf(
+            fminf(127.0f, fmaxf(-127.0f, values[j] * inv)));
+    }
+    const uint32_t base_pos = s_override ? s_override->pos0 : pos0;
+    raw_key_cache[(uint64_t)(base_pos + row) * blocks + b] = block;
+}
+
+extern "C" int ds4_gpu_qwen4exp_qsa_store_index_k_tensor(
+        ds4_gpu_tensor *raw_key_cache, const ds4_gpu_tensor *k,
+        uint32_t rows, uint32_t pos0, uint32_t cache_cap,
+        uint32_t head_dim, uint32_t index_q8,
+        const void *decode_scalars) {
+    if (!raw_key_cache || !k || rows == 0u || head_dim == 0u ||
+        pos0 > cache_cap || rows > cache_cap - pos0) {
+        return 0;
+    }
+    const uint64_t count = (uint64_t)rows * head_dim;
+    const uint64_t index_row = index_q8
+        ? (uint64_t)(head_dim / 32u) * 34u
+        : (uint64_t)head_dim * sizeof(float);
+    if ((index_q8 && (head_dim & 31u) != 0u) || index_row == 0u ||
+        count > UINT64_MAX / sizeof(float) ||
+        (count + 255u) / 256u > (uint64_t)INT_MAX ||
+        (uint64_t)cache_cap > UINT64_MAX / index_row ||
+        k->bytes < count * sizeof(float) ||
+        raw_key_cache->bytes < (uint64_t)cache_cap * index_row) {
+        return 0;
+    }
+    const struct ds4_decode_scalars *s_override =
+        (const struct ds4_decode_scalars *)decode_scalars;
+    if (index_q8) {
+        const uint64_t blocks = (uint64_t)rows * (head_dim >> 5u);
+        qwen4exp_qsa_store_index_k_q8_kernel<<<
+            (blocks + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
+            (cuda_block_q8_0 *)raw_key_cache->ptr, (const float *)k->ptr,
+            rows, pos0, head_dim, head_dim, blocks, s_override);
+    } else {
+        qwen4exp_qsa_store_index_k_kernel<<<
+            (count + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
+            (float *)raw_key_cache->ptr, (const float *)k->ptr, rows, pos0,
+            head_dim, cache_cap, count, s_override);
+    }
+    return cuda_ok(cudaGetLastError(), "Qwen4Exp QSA index-k store launch");
 }
 
 extern "C" int ds4_gpu_qwen4exp_qsa_split_q_gate_tensor(
@@ -28593,7 +28944,8 @@ extern "C" int ds4_gpu_qwen4exp_qsa_split_q_gate_tensor(
 extern "C" int ds4_gpu_qwen4exp_rope_tensor(
         ds4_gpu_tensor *x, uint32_t rows, uint32_t heads,
         uint32_t head_dim, uint32_t rotary_dim, uint32_t pos0,
-        float freq_base, float scale_factor, uint32_t n_ctx_orig) {
+        float freq_base, float scale_factor, uint32_t n_ctx_orig,
+        const void *decode_scalars) {
     if (!x || rows == 0u || heads == 0u || head_dim == 0u ||
         rotary_dim == 0u || rotary_dim > head_dim ||
         rotary_dim > QWEN4EXP_QSA_MAX_ROTARY_DIM || (rotary_dim & 1u) ||
@@ -28612,10 +28964,12 @@ extern "C" int ds4_gpu_qwen4exp_rope_tensor(
     qwen4exp_rope_freqs freqs;
     if (!qwen4exp_rope_freqs_init(
             &freqs, rotary_dim, freq_base, scale_factor, n_ctx_orig)) return 0;
+    const struct ds4_decode_scalars *s_override =
+        (const struct ds4_decode_scalars *)decode_scalars;
     qwen4exp_rope_first_kernel<<<
         (pairs + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
         (float *)x->ptr, rows, heads, head_dim, rotary_dim,
-        pos0, freqs, pairs);
+        pos0, freqs, pairs, s_override);
     return cuda_ok(cudaGetLastError(), "Qwen4Exp first-dimension RoPE launch");
 }
 
@@ -28656,12 +29010,14 @@ extern "C" int ds4_gpu_qwen4exp_qsa_pool_blocks_tensor(
         uint64_t norm_weight_offset, uint32_t first_block,
         uint32_t n_blocks, uint32_t block_cap, uint32_t ratio,
         uint32_t head_dim, uint32_t rotary_dim, float freq_base,
-        float scale_factor, uint32_t n_ctx_orig, float eps) {
+        float scale_factor, uint32_t n_ctx_orig, float eps,
+        uint32_t index_q8) {
     if (!pooled_cache || !raw_key_cache || !model_map || n_blocks == 0u ||
         ratio == 0u || head_dim == 0u || head_dim > 1024u ||
         (head_dim & (head_dim - 1u)) != 0u || rotary_dim == 0u ||
         rotary_dim > head_dim ||
         rotary_dim > QWEN4EXP_QSA_MAX_ROTARY_DIM || (rotary_dim & 1u) ||
+        (index_q8 && (head_dim & 31u) != 0u) ||
         first_block > block_cap || n_blocks > block_cap - first_block ||
         !isfinite(freq_base) || freq_base <= 0.0f ||
         !isfinite(scale_factor) || scale_factor < 1.0f || n_ctx_orig == 0u ||
@@ -28669,13 +29025,13 @@ extern "C" int ds4_gpu_qwen4exp_qsa_pool_blocks_tensor(
         return 0;
     }
     const uint64_t weight_bytes = (uint64_t)head_dim * sizeof(float);
-    const uint64_t pooled_values = (uint64_t)block_cap * head_dim;
-    const uint64_t raw_values = (uint64_t)block_cap * ratio * head_dim;
+    const uint64_t index_row = index_q8
+        ? (uint64_t)(head_dim / 32u) * 34u
+        : (uint64_t)head_dim * sizeof(float);
     if (weight_bytes > model_size - norm_weight_offset ||
-        pooled_values > UINT64_MAX / sizeof(float) ||
-        raw_values > UINT64_MAX / sizeof(float) ||
-        pooled_cache->bytes < pooled_values * sizeof(float) ||
-        raw_key_cache->bytes < raw_values * sizeof(float) ||
+        (uint64_t)block_cap > UINT64_MAX / index_row ||
+        pooled_cache->bytes < (uint64_t)block_cap * index_row ||
+        raw_key_cache->bytes < (uint64_t)block_cap * ratio * index_row ||
         (positions && positions->bytes <
             (uint64_t)(first_block + n_blocks) * ratio * 3u * sizeof(int32_t))) {
         return 0;
@@ -28693,7 +29049,7 @@ extern "C" int ds4_gpu_qwen4exp_qsa_pool_blocks_tensor(
         (float *)pooled_cache->ptr, (const float *)raw_key_cache->ptr,
         weight, positions ? (const int32_t *)positions->ptr : NULL,
         first_block, n_blocks, ratio, head_dim, rotary_dim,
-        freqs, eps);
+        freqs, eps, index_q8);
     return cuda_ok(cudaGetLastError(), "Qwen4Exp QSA pooled blocks launch");
 }
 
@@ -28701,22 +29057,25 @@ extern "C" int ds4_gpu_qwen4exp_qsa_block_scores_tensor(
         ds4_gpu_tensor *scores, const ds4_gpu_tensor *query,
         const ds4_gpu_tensor *pooled_cache, uint32_t rows,
         uint32_t pos0, uint32_t max_blocks, uint32_t q_heads,
-        uint32_t head_dim, uint32_t ratio) {
+        uint32_t head_dim, uint32_t ratio, uint32_t index_q8) {
     if (!scores || !query || !pooled_cache || rows == 0u ||
         max_blocks == 0u || q_heads == 0u || head_dim == 0u ||
         head_dim > 1024u || (head_dim & (head_dim - 1u)) != 0u ||
+        (index_q8 && (head_dim & 31u) != 0u) ||
         ratio == 0u || max_blocks > (pos0 + rows) / ratio) {
         return 0;
     }
     const uint64_t score_count = (uint64_t)rows * max_blocks;
     const uint64_t query_count = (uint64_t)rows * q_heads * head_dim;
-    const uint64_t pooled_count = (uint64_t)max_blocks * head_dim;
+    const uint64_t index_row = index_q8
+        ? (uint64_t)(head_dim / 32u) * 34u
+        : (uint64_t)head_dim * sizeof(float);
     if (score_count > UINT64_MAX / sizeof(float) ||
         query_count > UINT64_MAX / sizeof(float) ||
-        pooled_count > UINT64_MAX / sizeof(float) ||
+        (uint64_t)max_blocks > UINT64_MAX / index_row ||
         scores->bytes < score_count * sizeof(float) ||
         query->bytes < query_count * sizeof(float) ||
-        pooled_cache->bytes < pooled_count * sizeof(float)) {
+        pooled_cache->bytes < (uint64_t)max_blocks * index_row) {
         return 0;
     }
     if (rows >= 16u && q_heads == 4u && head_dim == 128u &&
@@ -28729,7 +29088,7 @@ extern "C" int ds4_gpu_qwen4exp_qsa_block_scores_tensor(
             grid, tile_rows * 32u, 0, ds4_current_stream()>>>(
             (float *)scores->ptr, (const float *)query->ptr,
             (const float *)pooled_cache->ptr, rows, pos0, max_blocks,
-            ratio);
+            ratio, index_q8);
     } else {
         dim3 grid(max_blocks, rows, 1u);
         qwen4exp_qsa_block_scores_kernel<<<
@@ -28737,7 +29096,7 @@ extern "C" int ds4_gpu_qwen4exp_qsa_block_scores_tensor(
             ds4_current_stream()>>>(
             (float *)scores->ptr, (const float *)query->ptr,
             (const float *)pooled_cache->ptr, rows, pos0, max_blocks,
-            q_heads, head_dim, ratio);
+            q_heads, head_dim, ratio, index_q8);
     }
     return cuda_ok(cudaGetLastError(), "Qwen4Exp QSA block scores launch");
 }
@@ -28776,23 +29135,36 @@ extern "C" int ds4_gpu_qwen4exp_qsa_store_kv_tensor(
         ds4_gpu_tensor *k_cache, ds4_gpu_tensor *v_cache,
         const ds4_gpu_tensor *key, const ds4_gpu_tensor *value,
         uint32_t rows, uint32_t pos0, uint32_t cache_cap,
-        uint32_t kv_heads, uint32_t head_dim) {
+        uint32_t kv_heads, uint32_t head_dim, uint32_t kv_q8) {
     if (!k_cache || !v_cache || !key || !value || rows == 0u ||
         kv_heads == 0u || head_dim == 0u || pos0 > cache_cap ||
-        rows > cache_cap - pos0 || k_cache->ptr == v_cache->ptr) {
+        rows > cache_cap - pos0 || k_cache->ptr == v_cache->ptr ||
+        (kv_q8 && (head_dim & 31u) != 0u)) {
         return 0;
     }
     const uint64_t kv_dim = (uint64_t)kv_heads * head_dim;
     const uint64_t count = (uint64_t)rows * kv_dim;
     const uint64_t cache_values = (uint64_t)cache_cap * kv_dim;
+    const uint64_t cache_bytes = kv_q8
+        ? (cache_values / 32u) * sizeof(cuda_block_q8_0)
+        : cache_values * sizeof(float);
     if (kv_dim > UINT32_MAX || count > UINT64_MAX / sizeof(float) ||
-        cache_values > UINT64_MAX / sizeof(float) ||
         (count + 255u) / 256u > (uint64_t)INT_MAX ||
         key->bytes < count * sizeof(float) ||
         value->bytes < count * sizeof(float) ||
-        k_cache->bytes < cache_values * sizeof(float) ||
-        v_cache->bytes < cache_values * sizeof(float)) {
+        k_cache->bytes < cache_bytes ||
+        v_cache->bytes < cache_bytes) {
         return 0;
+    }
+    if (kv_q8) {
+        const uint64_t blocks = count / 32u;
+        qwen4exp_qsa_store_kv_q8_kernel<<<
+            (blocks + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
+            (cuda_block_q8_0 *)k_cache->ptr,
+            (cuda_block_q8_0 *)v_cache->ptr,
+            (const float *)key->ptr, (const float *)value->ptr,
+            pos0, (uint32_t)kv_dim, rows);
+        return cuda_ok(cudaGetLastError(), "Qwen4Exp QSA KV q8 store launch");
     }
     qwen4exp_qsa_store_kv_kernel<<<
         (count + 255u) / 256u, 256u, 0, ds4_current_stream()>>>(
@@ -29124,38 +29496,78 @@ qwen4exp_qsa_attention_fused_gqa12_kernel(
     }
 }
 
+/* The value reduction over the selected slots is a scalar f32 loop
+ * (qwen4exp_qsa_attention_reduce_kernel below, value loop) and cost 19.7
+ * percent of a prefilled 8,013-token prompt on the 4070, against 5.5 percent
+ * for the score tile. cuda/qwen4_qsa_pv.cuh runs it as a 16-query/2-KV
+ * m16n8k16 tile instead.
+ *
+ * Prefill widths take the tile; a decode or MTP verify step keeps the scalar
+ * reduce, the split the Gemma-4 attention lanes use (rows >= 16 on the
+ * tensor-core kernel, the verify widths on the scalar one). P and V round to
+ * f16, so this is a tolerance path, and DS4_QWEN4_QSA_PV=0 restores the
+ * scalar reduce everywhere. */
+static const uint32_t QWEN4_QSA_PV_MIN_ROWS = 16u;
+
+static bool qwen4exp_qsa_pv_enabled(uint32_t rows) {
+    if (rows < QWEN4_QSA_PV_MIN_ROWS) { return false; }
+    const char *v = getenv("DS4_QWEN4_QSA_PV");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+/* Qualified on the RTX 4070 SUPER (sm_89) and the DGX Spark (sm_121) only. */
+static bool qwen4exp_qsa_pv_arch(void) {
+    int dev = 0;
+    int major = 0, minor = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                               dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor,
+                               dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return (major == 8 && minor == 9) || (major == 12 && minor == 1);
+}
+
 extern "C" int ds4_gpu_qwen4exp_qsa_attention_tensor(
         ds4_gpu_tensor *out, ds4_gpu_tensor *score_scratch,
         const ds4_gpu_tensor *query, const ds4_gpu_tensor *gate,
         const ds4_gpu_tensor *k_cache, const ds4_gpu_tensor *v_cache,
         const ds4_gpu_tensor *selected, const ds4_gpu_tensor *counts,
         uint32_t rows, uint32_t heads, uint32_t kv_heads,
-        uint32_t head_dim, uint32_t selected_cap, uint32_t cache_cap) {
+        uint32_t head_dim, uint32_t selected_cap, uint32_t cache_cap,
+        uint32_t kv_q8) {
     if (!out || !score_scratch || !query || !gate || !k_cache || !v_cache ||
         !selected || !counts || rows == 0u || heads == 0u || kv_heads == 0u ||
         heads % kv_heads != 0u || head_dim == 0u || head_dim > 1024u ||
         (head_dim & (head_dim - 1u)) != 0u || selected_cap == 0u ||
-        cache_cap == 0u) {
+        cache_cap == 0u || (kv_q8 && (head_dim & 31u) != 0u)) {
         return 0;
     }
     const bool fused = qsa_fused_applies(rows, heads, kv_heads, head_dim);
+    /* The 24-head fused/gqa12 lanes are Qwen3.8's F32 shape; the 35B q8
+     * lane only uses the generic per-(row,head) kernels. */
+    if (kv_q8 && (fused || heads == 24u)) { return 0; }
     const uint64_t values = (uint64_t)rows * heads * head_dim;
     const uint64_t score_count = (uint64_t)rows * heads * selected_cap;
     const uint64_t selected_count = (uint64_t)rows * selected_cap;
     const uint64_t cache_values =
         (uint64_t)cache_cap * kv_heads * head_dim;
+    const uint64_t cache_bytes = kv_q8
+        ? (cache_values / 32u) * sizeof(cuda_block_q8_0)
+        : cache_values * sizeof(float);
     if (values > UINT64_MAX / sizeof(float) ||
         score_count > UINT64_MAX / sizeof(float) ||
         selected_count > UINT64_MAX / sizeof(int32_t) ||
-        cache_values > UINT64_MAX / sizeof(float) ||
         out->bytes < values * sizeof(float) ||
         query->bytes < values * sizeof(float) ||
         gate->bytes < values * sizeof(float) ||
         (!fused && score_scratch->bytes < score_count * sizeof(float)) ||
         selected->bytes < selected_count * sizeof(int32_t) ||
         counts->bytes < (uint64_t)rows * sizeof(uint32_t) ||
-        k_cache->bytes < cache_values * sizeof(float) ||
-        v_cache->bytes < cache_values * sizeof(float)) {
+        k_cache->bytes < cache_bytes ||
+        v_cache->bytes < cache_bytes) {
         return 0;
     }
     if (fused) {
@@ -29178,7 +29590,62 @@ extern "C" int ds4_gpu_qwen4exp_qsa_attention_tensor(
         return cuda_ok(cudaGetLastError(),
                        "Qwen4Exp QSA fused attention launch");
     }
-    if (heads == 24u && kv_heads == 2u && head_dim == 256u) {
+    if (heads == 16u && kv_heads == 2u && head_dim == 256u &&
+        qwen4exp_qsa_mma_enabled()) {
+        /* One block per (row, KV head) loops the row's selection in 64-slot
+         * passes; four warps each run a 16-slot x 8-head m16n8k16 tile. */
+        dim3 score_grid(rows, kv_heads);
+        qwen4exp_qsa_scores_mma_kernel<<<
+            score_grid, Q4_QSA_MMA_WARPS * 32u, 0, ds4_current_stream()>>>(
+            (float *)score_scratch->ptr, (const float *)query->ptr,
+            k_cache->ptr, (const int32_t *)selected->ptr,
+            (const uint32_t *)counts->ptr, rows, selected_cap, cache_cap,
+            kv_q8);
+        const char *menv = getenv("DS4_QWEN4_QSA_MMA");
+        if (menv && menv[0] == '2' && menv[1] == '\0') {
+            /* Same inputs through the scalar kernel, then the largest
+             * disagreement. Diagnostic only; never a serving mode. */
+            static int shown;
+            ds4_gpu_tensor *alt = ds4_gpu_tensor_alloc(
+                score_count * sizeof(float));
+            ds4_gpu_tensor *stats = ds4_gpu_tensor_alloc(2u * sizeof(float));
+            if (alt && stats) {
+                dim3 scalar_grid(selected_cap, kv_heads, rows);
+                qwen4exp_qsa_attention_scores_gqa8_kernel<<<
+                    scalar_grid, 256u, 0, ds4_current_stream()>>>(
+                    (float *)alt->ptr, (const float *)query->ptr,
+                    k_cache->ptr, (const int32_t *)selected->ptr,
+                    (const uint32_t *)counts->ptr, rows, selected_cap,
+                    cache_cap, kv_q8);
+                qwen4exp_qsa_scores_diff_kernel<<<1, 256, 0,
+                    ds4_current_stream()>>>(
+                    (const float *)score_scratch->ptr,
+                    (const float *)alt->ptr, score_count,
+                    (float *)stats->ptr);
+                float got[2] = {0.0f, 0.0f};
+                if (ds4_gpu_tensor_read(stats, 0, got, sizeof(got)) &&
+                    shown < 6) {
+                    shown++;
+                    fprintf(stderr,
+                            "ds4: QSA MMA diff rows=%u cap=%u max=%.4e "
+                            "bad=%llu\n",
+                            rows, selected_cap, got[0],
+                            (unsigned long long)got[1]);
+                }
+            }
+            ds4_gpu_tensor_free(stats);
+            ds4_gpu_tensor_free(alt);
+        }
+    } else if (heads == 16u && kv_heads == 2u && head_dim == 256u &&
+               qwen4exp_qsa_gqa8_enabled()) {
+        dim3 score_grid(selected_cap, kv_heads, rows);
+        qwen4exp_qsa_attention_scores_gqa8_kernel<<<
+            score_grid, 256u, 0, ds4_current_stream()>>>(
+            (float *)score_scratch->ptr, (const float *)query->ptr,
+            k_cache->ptr, (const int32_t *)selected->ptr,
+            (const uint32_t *)counts->ptr, rows, selected_cap, cache_cap,
+            kv_q8);
+    } else if (heads == 24u && kv_heads == 2u && head_dim == 256u) {
         dim3 score_grid(selected_cap, kv_heads, rows);
         qwen4exp_qsa_attention_scores_gqa12_kernel<<<
             score_grid, 64u, 0, ds4_current_stream()>>>(
@@ -29191,9 +29658,9 @@ extern "C" int ds4_gpu_qwen4exp_qsa_attention_tensor(
             score_grid, head_dim, head_dim * sizeof(float),
             ds4_current_stream()>>>(
             (float *)score_scratch->ptr, (const float *)query->ptr,
-            (const float *)k_cache->ptr, (const int32_t *)selected->ptr,
+            k_cache->ptr, (const int32_t *)selected->ptr,
             (const uint32_t *)counts->ptr, rows, heads, kv_heads,
-            head_dim, selected_cap, cache_cap);
+            head_dim, selected_cap, cache_cap, kv_q8);
     }
     if (!cuda_ok(cudaGetLastError(), "Qwen4Exp QSA attention scores launch"))
         return 0;
@@ -29235,15 +29702,24 @@ extern "C" int ds4_gpu_qwen4exp_qsa_attention_tensor(
                 (const int32_t *)selected->ptr,
                 (const uint32_t *)counts->ptr, selected_cap);
         }
+    } else if (heads == 16u && kv_heads == 2u && head_dim == 256u &&
+               qwen4exp_qsa_pv_enabled(rows) && qwen4exp_qsa_pv_arch()) {
+        qwen4exp_qsa_attention_pv_mma_kernel<<<
+            rows, Q4_QSA_PV_THREADS, 0, ds4_current_stream()>>>(
+            (float *)out->ptr, (float *)score_scratch->ptr,
+            (const float *)gate->ptr, v_cache->ptr,
+            (const int32_t *)selected->ptr,
+            (const uint32_t *)counts->ptr, rows, selected_cap, cache_cap,
+            kv_q8);
     } else {
         qwen4exp_qsa_attention_reduce_kernel<<<
             rows * heads, head_dim, head_dim * sizeof(float),
             ds4_current_stream()>>>(
             (float *)out->ptr, (float *)score_scratch->ptr,
-            (const float *)gate->ptr, (const float *)v_cache->ptr,
+            (const float *)gate->ptr, v_cache->ptr,
             (const int32_t *)selected->ptr,
             (const uint32_t *)counts->ptr, heads, kv_heads, head_dim,
-            selected_cap);
+            selected_cap, kv_q8);
     }
     return cuda_ok(cudaGetLastError(), "Qwen4Exp QSA attention reduce launch");
 }
@@ -29589,6 +30065,8 @@ extern "C" int ds4_gpu_qwen4exp_vision_patch_position_tensor(
         (const float *)position_weights->ptr, rows, hidden_dim);
     return cuda_ok(cudaGetLastError(), "Qwen vision patch/position launch");
 }
+
+#include "cuda/qwen4_vision.cuh"
 
 extern "C" int ds4_gpu_qwen4exp_vision_layernorm_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *in,
@@ -34217,7 +34695,8 @@ static int routed_matmul_tensor_impl(
         uint32_t                max_rows_per_expert,
         enum ds4_routed_out     out_policy,
         const ds4_gpu_tensor *up = nullptr,
-        RoutedAct              activation = RoutedAct::Mimo) {
+        RoutedAct              activation = RoutedAct::Mimo,
+        const char            *weights_override = nullptr) {
     if (!out || !x || !ids || !model_map || in_dim == 0u ||
         out_dim == 0u || n_expert == 0u ||
         n_tokens == 0u || n_expert_used == 0u ||
@@ -34282,8 +34761,10 @@ static int routed_matmul_tensor_impl(
      * VMM hole (IMA on Inkling w13 after --repack-iq2-aligned). */
     const bool use_vec = assignments <= DS4_ROUTED_VEC_MAX_ROWS;
     int iq2_soa = 0;
-    const char *weights = NULL;
-    if (weight_type == 16u) {
+    /* A slot table is a device buffer already in the expert layout; the
+     * Qwen4 cache passes it here so the same kernels read it unchanged. */
+    const char *weights = weights_override;
+    if (!weights && weight_type == 16u) {
         const uint64_t al_bytes = ds4_mmq_iq2_xxs_aligned_bytes(
             (int)out_dim, (int)in_dim, (int)n_expert);
         const char *art = al_bytes
@@ -34302,7 +34783,7 @@ static int routed_matmul_tensor_impl(
                 0, art, weight_offset, weight_bytes,
                 out_dim, in_dim, n_expert, ds4_current_stream());
         }
-    } else if (weight_type == 17u) {
+    } else if (!weights && weight_type == 17u) {
         const uint64_t al_bytes = ds4_mmq_iq2_xs_aligned_bytes(
             (int)out_dim, (int)in_dim, (int)n_expert);
         const char *art = al_bytes
@@ -34412,9 +34893,11 @@ static int routed_matmul_tensor_impl(
             : use_bucket_bound
                 ? ds4_mmq_q4_K_moe_bounded(
                       weights, xp, idp, op, M, K, NT, NE, NU,
-                      (int)max_rows_per_expert, stream)
+                      (int)max_rows_per_expert,
+                      out_policy == DS4_ROUTED_OUT_SANITIZE, stream)
                 : ds4_mmq_q4_K_moe(
-                      weights, xp, idp, op, M, K, NT, NE, NU, stream);
+                      weights, xp, idp, op, M, K, NT, NE, NU,
+                      out_policy == DS4_ROUTED_OUT_SANITIZE, stream);
         if (use_bucket_bound) {
             static bool logged_q4_bound = false;
             if (!logged_q4_bound) {
@@ -34547,10 +35030,130 @@ extern "C" int ds4_gpu_routed_matmul_bounded_tensor(
         max_rows_per_expert, DS4_ROUTED_OUT_SANITIZE);
 }
 
+/* Bytes of one expert slice in a slot table. Mirrors the routed-matmul
+ * type table (ds4_cuda.cu:34326) so a slot id and an expert id address
+ * identically sized slices. */
+static uint64_t qwen4_slots_expert_bytes(uint32_t weight_type,
+                                         uint32_t in_dim,
+                                         uint32_t out_dim) {
+    uint32_t block_size = 0u;
+    uint32_t block_width = 256u;
+    switch (weight_type) {
+    case 6u:  block_size = 22u;  block_width = 32u; break; /* Q5_0 */
+    case 8u:  block_size = 34u;  block_width = 32u; break; /* Q8_0 */
+    case 10u: block_size = 84u;  break;                    /* Q2_K */
+    case 11u: block_size = 110u; break;                    /* Q3_K */
+    case 12u: block_size = 144u; break;                    /* Q4_K */
+    case 13u: block_size = 176u; break;                    /* Q5_K */
+    case 14u: block_size = 210u; break;                    /* Q6_K */
+    case 16u: block_size = 66u;  break;                    /* IQ2_XXS */
+    case 17u: block_size = 74u;  break;                    /* IQ2_XS */
+    case 19u: block_size = 50u;  break;                    /* IQ1_S */
+    case 29u: block_size = 56u;  break;                    /* IQ1_M */
+    default: return 0;
+    }
+    if (in_dim % block_width != 0u) { return 0; }
+    return (uint64_t)out_dim * (in_dim / block_width) * block_size;
+}
+
+/* Qwen4-35B bounded expert cache, gate/up half. The slot table is a device
+ * buffer whose per-layer window holds slots_per_layer expert slices; ids
+ * are local slot ids. Q4_K decode takes the paired mmvq, everything else
+ * falls back to the two single projections. */
+extern "C" int ds4_gpu_qwen4_moe_gate_up_slots_tensor(
+        ds4_gpu_tensor       *gate,
+        ds4_gpu_tensor       *up,
+        const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *ids,
+        const ds4_gpu_tensor *gate_table,
+        const ds4_gpu_tensor *up_table,
+        uint32_t                layer,
+        uint32_t                slots_per_layer,
+        uint32_t                weight_type,
+        uint32_t                in_dim,
+        uint32_t                out_dim,
+        uint32_t                n_tokens,
+        uint32_t                n_expert_used) {
+    if (!gate || !up || !x || !ids || !gate_table || !up_table ||
+        n_tokens == 0u || n_expert_used == 0u || slots_per_layer == 0u) {
+        return 0;
+    }
+    const uint64_t expert_bytes =
+        qwen4_slots_expert_bytes(weight_type, in_dim, out_dim);
+    const uint64_t layer_bytes =
+        (uint64_t)layer * slots_per_layer * expert_bytes;
+    const uint64_t window_bytes = (uint64_t)slots_per_layer * expert_bytes;
+    if (!expert_bytes || layer_bytes > gate_table->bytes ||
+        gate_table->bytes - layer_bytes < window_bytes ||
+        layer_bytes > up_table->bytes ||
+        up_table->bytes - layer_bytes < window_bytes ||
+        ids->bytes < (uint64_t)n_tokens * n_expert_used * sizeof(int32_t)) {
+        return 0;
+    }
+    const char *gb = (const char *)gate_table->ptr + layer_bytes;
+    const char *ub = (const char *)up_table->ptr + layer_bytes;
+    if (weight_type == 12u && n_tokens == 1u) {
+        const int rc = ds4_mmq_q4_K_moe_pair_raw_vec(
+            gb, ub, (const float *)x->ptr, (const int32_t *)ids->ptr,
+            (float *)gate->ptr, (float *)up->ptr,
+            (int)out_dim, (int)in_dim, 1, (int)slots_per_layer,
+            (int)n_expert_used, ds4_mmq_stream_for_call());
+        if (rc == 0) {
+            return cuda_ok(cudaGetLastError(), "Qwen4 slot gate/up pair");
+        }
+    }
+    return routed_matmul_tensor_impl(
+               gate, x, ids, gb, gate_table->bytes, 0u, gate_table->bytes,
+               weight_type, in_dim, out_dim, slots_per_layer, n_tokens,
+               n_expert_used, 0u, DS4_ROUTED_OUT_SANITIZE, nullptr,
+               RoutedAct::Mimo, gb) &&
+           routed_matmul_tensor_impl(
+               up, x, ids, ub, up_table->bytes, 0u, up_table->bytes,
+               weight_type, in_dim, out_dim, slots_per_layer, n_tokens,
+               n_expert_used, 0u, DS4_ROUTED_OUT_SANITIZE, nullptr,
+               RoutedAct::Mimo, ub);
+}
+
+/* Qwen4-35B bounded expert cache, expert-down half. Assignment-major like
+ * the resident bounded call: assignments = tokens * n_used, one id each. */
+extern "C" int ds4_gpu_qwen4_moe_down_slots_tensor(
+        ds4_gpu_tensor       *out,
+        const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *ids,
+        const ds4_gpu_tensor *table,
+        uint32_t                layer,
+        uint32_t                slots_per_layer,
+        uint32_t                weight_type,
+        uint32_t                in_dim,
+        uint32_t                out_dim,
+        uint32_t                assignments,
+        uint32_t                max_rows_per_expert) {
+    if (!out || !x || !ids || !table || assignments == 0u ||
+        slots_per_layer == 0u) {
+        return 0;
+    }
+    const uint64_t expert_bytes =
+        qwen4_slots_expert_bytes(weight_type, in_dim, out_dim);
+    const uint64_t layer_bytes =
+        (uint64_t)layer * slots_per_layer * expert_bytes;
+    const uint64_t window_bytes = (uint64_t)slots_per_layer * expert_bytes;
+    if (!expert_bytes || layer_bytes > table->bytes ||
+        table->bytes - layer_bytes < window_bytes ||
+        ids->bytes < (uint64_t)assignments * sizeof(int32_t)) {
+        return 0;
+    }
+    const char *wb = (const char *)table->ptr + layer_bytes;
+    return routed_matmul_tensor_impl(
+        out, x, ids, wb, table->bytes, 0u, table->bytes, weight_type,
+        in_dim, out_dim, slots_per_layer, assignments, 1u,
+        max_rows_per_expert, DS4_ROUTED_OUT_SANITIZE, nullptr,
+        RoutedAct::Mimo, wb);
+}
+
 /* Bounded routed matmul whose consumer skips non-finite values at read
- * (K2 routed down -> moe_sum with guard_nonfinite), so the IQ2_XXS /
- * IQ2_XS prefill schedule drops its standalone sanitize pass.
- * DS4_EXAONE_DOWN_SANITIZE=1 keeps the pass. */
+ * (K2 routed down -> moe_sum with guard_nonfinite; Qwen4 routed down ->
+ * qwen4exp_moe_sum_shared_kernel), so the routed prefill schedule drops its
+ * standalone sanitize pass. DS4_EXAONE_DOWN_SANITIZE=1 keeps the pass. */
 extern "C" int ds4_gpu_routed_matmul_guarded_tensor(
         ds4_gpu_tensor       *out,
         const ds4_gpu_tensor *x,
@@ -39090,6 +39693,7 @@ mmq_moe_path:
                                   (float *)down->ptr,
                                   (int)out_dim, (int)expert_mid_dim,
                                   (int)n_assignments, (int)n_experts_total, /*n_expert_used=*/1,
+                                  /*sanitize_out=*/true,
                                   /*stream=*/ds4_mmq_stream_for_call());
             if (rc != 0) {
                 fprintf(stderr, "ds4: ds4_mmq_q4_K_moe (down) returned %d; falling back\n", rc);
@@ -49693,7 +50297,8 @@ extern "C" int ds4_gpu_exaone_moe_matmul_tensor(
         break;
     case 12u: /* Q4_K */
         rc = vec ? ds4_mmq_q4_K_moe_vec(w, xp, idp, op, M, K, NT, NE, NU, st)
-                 : ds4_mmq_q4_K_moe(w, xp, idp, op, M, K, NT, NE, NU, st);
+                 : ds4_mmq_q4_K_moe(w, xp, idp, op, M, K, NT, NE, NU,
+                                    /*sanitize_out=*/true, st);
         break;
     case 10u: /* Q2_K */
         rc = vec ? ds4_mmq_q2_K_moe_vec(w, xp, idp, op, M, K, NT, NE, NU, st)
@@ -49753,6 +50358,7 @@ static int ds4_gpu_glm53_matmul_bf16(
 #include "ds4_qwen35_gpu.cuh"
 #include "cuda/qwen35_attn_gdn.cuh"
 #include "ds4_ds41_gpu.cuh"
+#include "cuda/qwen4_graph.cuh"   /* Qwen4 decode-graph primitives; needs the v41_pdl_* registry above */
 #include "ds4_minimax_gpu.cuh"
 #include "ds4_axk2_gpu.cuh"
 #include "ds4_ernie55_gpu.cuh"

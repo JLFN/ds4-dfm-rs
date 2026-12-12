@@ -77,9 +77,18 @@ MMQ_INCLUDES := -Icuda/mmq
 CUDA_LDLIBS ?= -lm -Xcompiler -pthread -L$(CUDA_HOME)/targets/sbsa-linux/lib -L$(CUDA_HOME)/lib64 -lcudart -lcublas -lcuda
 MMQ_OBJS := cuda/mmq/ds4_ggml_stubs.o cuda/mmq/ds4_mmq.o cuda/mmq/ds4_mmq_d2r.o cuda/mmq/quantize.o cuda/mmq/mmid.o cuda/mmq/mmvq.o cuda/mmq/ds4_repack.o cuda/mmq/ds4_fattn.o
 QWEN38_PLE_CUDA_OBJ := cuda/qwen38_ple.o
-DS4_CUDA_SUPPORT_OBJS := ds4_ple.o ds4_distributed.o ds4_cuda.o $(MMQ_OBJS) $(QWEN38_PLE_CUDA_OBJ)
+QWEN4_PLE_CUDA_OBJ := cuda/qwen4_ple.o
+DS4_CUDA_SUPPORT_OBJS := ds4_ple.o ds4_distributed.o ds4_cuda.o $(MMQ_OBJS) $(QWEN38_PLE_CUDA_OBJ) $(QWEN4_PLE_CUDA_OBJ)
 DS4_CUDA_CORE_OBJS := ds4.o $(DS4_CUDA_SUPPORT_OBJS)
 CORE_OBJS = $(DS4_CUDA_CORE_OBJS)
+# The compile line carries the recorded -arch, and make cannot see a variable
+# change, so the record file is the stamp: switching cuda-targets recompiles
+# every nvcc output instead of silently mixing sm_89 and sm_121 objects.
+# The cuda-* targets rewrite the record only when its content changes.
+.ds4-cuda-config.mk: ;
+CUDA_ARCH_OUTPUTS := ds4_cuda.o $(MMQ_OBJS) $(QWEN38_PLE_CUDA_OBJ) \
+	$(QWEN4_PLE_CUDA_OBJ) ds4_weight_server
+$(CUDA_ARCH_OUTPUTS): .ds4-cuda-config.mk
 CPU_CORE_OBJS = ds4_cpu.o ds4_ple.o ds4_distributed.o
 METAL_LDLIBS := $(LDLIBS)
 CUDA_EXTRA_BINS := ds4_weight_server
@@ -204,11 +213,13 @@ help:
 # pre-expanded NVCCFLAGS, where the parent's empty NVCC_ARCH_FLAGS would
 # erase it), so spark defines travel via NVCC_EXTRA_FLAGS instead.
 cuda-spark:
-	@printf '%s\n' '# written by make cuda-spark (see the config include note in Makefile)' 'CUDA_ARCH := sm_121' 'NVCC_EXTRA_FLAGS :=' > .ds4-cuda-config.mk
-	$(MAKE) -B ds4-eval ds4 ds4-server ds4-bench $(CUDA_EXTRA_BINS) CUDA_ARCH=sm_121 NVCC_EXTRA_FLAGS=""
+	@f=.ds4-cuda-config.mk; printf '%s\n' '# written by make cuda-spark (see the config include note in Makefile)' 'CUDA_ARCH := sm_121' 'NVCC_EXTRA_FLAGS :=' > $$f.tmp; \
+	cmp -s $$f.tmp $$f && rm -f $$f.tmp || mv $$f.tmp $$f
+	$(MAKE) ds4-eval ds4 ds4-server ds4-bench $(CUDA_EXTRA_BINS) CUDA_ARCH=sm_121 NVCC_EXTRA_FLAGS=""
 
 cuda-generic:
-	@printf '%s\n' '# written by make cuda-generic (see the config include note in Makefile)' 'CUDA_ARCH := native' > .ds4-cuda-config.mk
+	@f=.ds4-cuda-config.mk; printf '%s\n' '# written by make cuda-generic (see the config include note in Makefile)' 'CUDA_ARCH := native' > $$f.tmp; \
+	cmp -s $$f.tmp $$f && rm -f $$f.tmp || mv $$f.tmp $$f
 	$(MAKE) ds4-eval ds4 ds4-server ds4-bench $(CUDA_EXTRA_BINS) CUDA_ARCH=native
 
 cuda:
@@ -217,7 +228,8 @@ cuda:
 		echo "       or use make cuda-spark / make cuda-generic"; \
 		exit 2; \
 	fi
-	@printf '%s\n' '# written by make cuda (see the config include note in Makefile)' 'CUDA_ARCH := $(strip $(CUDA_ARCH))' > .ds4-cuda-config.mk
+	@f=.ds4-cuda-config.mk; printf '%s\n' '# written by make cuda (see the config include note in Makefile)' 'CUDA_ARCH := $(strip $(CUDA_ARCH))' > $$f.tmp; \
+	cmp -s $$f.tmp $$f && rm -f $$f.tmp || mv $$f.tmp $$f
 	$(MAKE) ds4-eval ds4 ds4-server ds4-bench $(CUDA_EXTRA_BINS) CUDA_ARCH="$(CUDA_ARCH)"
 
 ds4-c: ds4_cli.o linenoise.o $(CORE_OBJS)
@@ -321,7 +333,7 @@ proof-rust-cuda-opp-c: ds4 ds4-c
 			--work-dir "$$root/rust" --check-expected "$$expected"
 endif
 
-ds4.o: ds4.c $(GEMMA4_NATIVE_INCS) $(NAIVE_NATIVE_INCS) $(IQUEST_NATIVE_INCS) ds4_mimo2_bind.inc ds4_mimo2_plan.h ds4_mimo2_graph.inc ds4_mimo2_batch.inc ds4_mimo2_session.inc ds4_mimo2_mtp.inc ds4_mimo2_media.inc ds4_mimo2_payload.inc ds4_mimo2_dflash.inc cuda/mimo2_dflash_host.h ds4_dots3_batch.inc ds4_dots3_mtp.inc ds4_step37_graph.inc ds4_step37_vision.inc ds4_ling3vl_graph.inc ds4_ling3vl_vision.inc ds4_ling3vl_rope.h ds4_ling3vl_batch.inc ds4.h ds4_mem_census.h ds4_model_catalog.h ds4_mem_gov.h ds4_distributed.h ds4_gpu.h ds41_forward.h ds41_kvfmt.h ds4_ds41_forward.inc vendor/stb_image.h ds4_ds41_sample.inc ds4_ds41_graph.inc ds4_ds41_draft.inc ds4_ds41_vision.inc
+ds4.o: ds4.c $(GEMMA4_NATIVE_INCS) $(NAIVE_NATIVE_INCS) $(IQUEST_NATIVE_INCS) ds4_mimo2_bind.inc ds4_mimo2_plan.h ds4_mimo2_graph.inc ds4_mimo2_batch.inc ds4_mimo2_session.inc ds4_mimo2_mtp.inc ds4_mimo2_media.inc ds4_mimo2_payload.inc ds4_mimo2_dflash.inc cuda/mimo2_dflash_host.h ds4_dots3_batch.inc ds4_dots3_mtp.inc ds4_step37_graph.inc ds4_step37_vision.inc ds4_ling3vl_graph.inc ds4_ling3vl_vision.inc ds4_ling3vl_rope.h ds4_ling3vl_batch.inc ds4.h ds4_mem_census.h ds4_model_catalog.h ds4_mem_gov.h ds4_distributed.h ds4_gpu.h ds41_forward.h ds41_kvfmt.h ds4_ds41_forward.inc vendor/stb_image.h ds4_qwen4_vision.inc ds4_qwen4_cache.inc ds4_qwen4_graph.inc ds4_ds41_sample.inc ds4_ds41_graph.inc ds4_ds41_draft.inc ds4_ds41_vision.inc
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c -o $@ ds4.c
 
 # Rust FFI seam: wraps ds4.h so crates/ds4-sys never bindgens the engine header.
@@ -339,6 +351,15 @@ DS4_RS_ROOT := $(abspath .)
 DS4_RS_LINK_OBJS := native/bridge/ds4_bridge.o $(CORE_OBJS)
 DS4_RS_SOURCES := Cargo.toml Cargo.lock $(shell find crates -type f -print) \
 	vendor/hf-chat-template/Cargo.toml $(shell find vendor/hf-chat-template/src -type f -print)
+# Prebuilt reference harnesses under crates/*/tests/fixtures are provenance:
+# the gates read the .txt/.f32/.blob they produced, never the binary. Because
+# find lists them as Rust-host prerequisites, a -B run would otherwise let the
+# builtin %: %.c rule rebuild them, and the vq harness does not compile on x86
+# (vq_fmt.h uses __fp16; its real regeneration line is in tests/vq.rs).
+FIXTURE_HARNESS_BINS := crates/ds4-core/tests/fixtures/engram/gen_engram_ref \
+	crates/ds4-core/tests/fixtures/sidecar/gen_fp4_ref \
+	crates/ds4-core/tests/fixtures/vq/gen_v2_ref
+$(FIXTURE_HARNESS_BINS): ;
 # Cargo does not fingerprint external link-object contents; include them in rustc metadata.
 DS4_RS_LINK_FINGERPRINT = $(shell cksum $(DS4_RS_LINK_OBJS) 2>/dev/null | cksum | awk '{print $$1}')
 # Cargo honors an externally supplied CARGO_TARGET_DIR. Copy the binary from
@@ -863,6 +884,7 @@ tests/test_qwen4exp_ple_forward.o: tests/test_qwen4exp_ple_forward.c ds4.c ds4.h
 	$(CC) $(CFLAGS) -Wno-unused-function -I. -I$(CUDA_HOME)/include $(DEPFLAGS) -c -o $@ $<
 
 tests/test_qwen4exp_qsa.o: tests/test_qwen4exp_qsa.c ds4_gpu.h
+tests/test_qwen4exp_qsa_pv.o: tests/test_qwen4exp_qsa_pv.c ds4_gpu.h
 	$(CC) $(CFLAGS) -fno-fast-math -I. -I$(CUDA_HOME)/include $(DEPFLAGS) -c -o $@ $<
 
 tests/test_qwen4exp_qsa_forward.o: tests/test_qwen4exp_qsa_forward.c ds4.c ds4.h ds4_gpu.h
@@ -915,7 +937,7 @@ ds4_metal.o: ds4_metal.m ds4_gpu.h ds4_naive_stub.inc ds4_iquest_stub.inc $(META
 # MB, 20 MB without; identical SASS); loading it costs 143 MiB of host
 # memory against 62. CUDA_LINEINFO=-lineinfo restores it for profiling.
 CUDA_LINEINFO ?=
-ds4_cuda.o ds4_cuda_range_test.o: ds4_cuda.cu ds4_gemma4_gpu.cuh ds4_gemma4_hvq.cuh ds4_gemma4_map.inc ds4_gemma4.h ds4_gemma4_knobs.h ds4_gemma4_vq.h ds4_gemma4_plan.h cuda/gemma4_primitives.cuh cuda/gemma4_head.cuh cuda/gemma4_router.cuh cuda/gemma4_attn.cuh cuda/gemma4_attn_fp8.cuh cuda/gemma4_attn_fast.cuh cuda/gemma4_attn_tile.cuh cuda/gemma4_attn_mma.cuh cuda/gemma4_attn_split.cuh cuda/gemma4_attn_split_mma.cuh cuda/gemma_vq_decode.cuh cuda/gemma_vq_prefill.cuh cuda/gemma4_moe_fused.cuh cuda/gemma4_moe_persist.cuh cuda/gemma4_q4_decode.cuh cuda/gemma4_q8_down.cuh cuda/gemma4_q8_down_kernel.cuh cuda/gemma4_cpu_moe.cuh ds4_gemma4_ref.h ds4_iquest_gpu.cuh ds4_iquest_ref.h cuda/iquest_primitives.cuh cuda/iquest_prefill.cuh cuda/iquest_decode.cuh cuda/iquest_router.cuh ds4_gpu.h ds4_qwen35_gpu.cuh cuda/qwen35_primitives.cuh cuda/qwen35_attn_gdn.cuh ds4_mimo2_gpu.cuh cuda/mimo2_primitives.cuh cuda/mimo2_prefill.cuh cuda/mimo2_media.cuh cuda/mimo2_dflash_attn.cuh cuda/mimo2_dflash_host.h ds4_glm53_vision_gpu.cuh ds4_inkling_gpu.cuh ds4_step37_gpu.cuh cuda/step37_primitives.cuh ds4_step37_vision_gpu.cuh cuda/step37_vision.cuh ds4_ling3vl_gpu.cuh cuda/ling3vl_primitives.cuh ds4_mem_census.h ds4_model_catalog.h ds4_mem_gov.h ds4_iq2_tables_cuda.inc cuda/mmq/ds4_repack.h cuda/mmq/ds4_mmq.h ds4_naive_gpu.cuh cuda/naive_primitives.cuh cuda/naive_sparse_tile.cuh cuda/naive_draft.cuh ds4_naive_plan.h ds4_ds41_gpu.cuh ds41_vq_fmt.h cuda/ds41_primitives.cuh cuda/ds41_vq_row.cuh cuda/ds41_vq_probe.cuh cuda/ds41_vq_decode.cuh cuda/ds41_vq_group.cuh cuda/ds41_vq_persist.cuh cuda/ds41_vq_launch.cuh cuda/ds41_vq_prefill.cuh cuda/ds41_vq_prefill_fused.cuh cuda/ds41_vq_prefill_mma.cuh cuda/ds41_vq_prefill_fp8.cuh cuda/ds41_fp8blk.cuh cuda/ds41_engram.cuh cuda/ds41_q4k.cuh cuda/ds41_dense.cuh cuda/ds41_hc.cuh cuda/ds41_attn.cuh cuda/ds41_attn_mma.cuh cuda/ds41_indexer.cuh cuda/ds41_indexer_mma.cuh cuda/ds41_router.cuh cuda/ds41_draft.cuh cuda/ds41_graph.cuh cuda/ds41_sample.cuh cuda/ds41_vision.cuh ds41_kvfmt.h
+ds4_cuda.o ds4_cuda_range_test.o: ds4_cuda.cu ds4_gemma4_gpu.cuh ds4_gemma4_hvq.cuh ds4_gemma4_map.inc ds4_gemma4.h ds4_gemma4_knobs.h ds4_gemma4_vq.h ds4_gemma4_plan.h cuda/gemma4_primitives.cuh cuda/gemma4_head.cuh cuda/gemma4_router.cuh cuda/gemma4_attn.cuh cuda/gemma4_attn_fp8.cuh cuda/gemma4_attn_fast.cuh cuda/gemma4_attn_tile.cuh cuda/gemma4_attn_mma.cuh cuda/gemma4_attn_split.cuh cuda/gemma4_attn_split_mma.cuh cuda/gemma_vq_decode.cuh cuda/gemma_vq_prefill.cuh cuda/gemma4_moe_fused.cuh cuda/gemma4_moe_persist.cuh cuda/gemma4_q4_decode.cuh cuda/gemma4_q8_down.cuh cuda/gemma4_q8_down_kernel.cuh cuda/gemma4_cpu_moe.cuh ds4_gemma4_ref.h ds4_iquest_gpu.cuh ds4_iquest_ref.h cuda/iquest_primitives.cuh cuda/iquest_prefill.cuh cuda/iquest_decode.cuh cuda/iquest_router.cuh ds4_gpu.h ds4_qwen35_gpu.cuh cuda/qwen4_vision.cuh cuda/qwen35_primitives.cuh cuda/qwen35_attn_gdn.cuh cuda/qwen4_qsa_mma.cuh cuda/qwen4_qsa_pv.cuh cuda/qwen4_graph.cuh ds4_mimo2_gpu.cuh cuda/mimo2_primitives.cuh cuda/mimo2_prefill.cuh cuda/mimo2_media.cuh cuda/mimo2_dflash_attn.cuh cuda/mimo2_dflash_host.h ds4_glm53_vision_gpu.cuh ds4_inkling_gpu.cuh ds4_step37_gpu.cuh cuda/step37_primitives.cuh ds4_step37_vision_gpu.cuh cuda/step37_vision.cuh ds4_ling3vl_gpu.cuh cuda/ling3vl_primitives.cuh ds4_mem_census.h ds4_model_catalog.h ds4_mem_gov.h ds4_iq2_tables_cuda.inc cuda/mmq/ds4_repack.h cuda/mmq/ds4_mmq.h ds4_naive_gpu.cuh cuda/naive_primitives.cuh cuda/naive_sparse_tile.cuh cuda/naive_draft.cuh ds4_naive_plan.h ds4_ds41_gpu.cuh ds41_vq_fmt.h cuda/ds41_primitives.cuh cuda/ds41_vq_row.cuh cuda/ds41_vq_probe.cuh cuda/ds41_vq_decode.cuh cuda/ds41_vq_group.cuh cuda/ds41_vq_persist.cuh cuda/ds41_vq_launch.cuh cuda/ds41_vq_prefill.cuh cuda/ds41_vq_prefill_fused.cuh cuda/ds41_vq_prefill_mma.cuh cuda/ds41_vq_prefill_fp8.cuh cuda/ds41_fp8blk.cuh cuda/ds41_engram.cuh cuda/ds41_q4k.cuh cuda/ds41_dense.cuh cuda/ds41_hc.cuh cuda/ds41_attn.cuh cuda/ds41_attn_mma.cuh cuda/ds41_indexer.cuh cuda/ds41_indexer_mma.cuh cuda/ds41_router.cuh cuda/ds41_draft.cuh cuda/ds41_graph.cuh cuda/ds41_sample.cuh cuda/ds41_vision.cuh ds41_kvfmt.h
 	$(NVCC) $(filter-out -lineinfo,$(NVCCFLAGS)) $(CUDA_LINEINFO) $(if $(filter ds4_cuda_range_test.o,$@),-DDS4_TEST_HOOKS) $(DEPFLAGS) -c -o $@ ds4_cuda.cu
 
 # Vendored mmq pieces. ds4_mmq.cu transitively pulls in mmq.cuh which has
@@ -967,7 +989,7 @@ tests/cuda_long_context_smoke tests/cuda_tokentile_ldmatrix tests/test_solar_kda
     tests/test_inkling_q8_batch tests/test_inkling_media tests/test_qwen4exp_primitives \
     tests/test_qwen_vision_rope tests/test_qwen_vision_norm tests/test_qwen_vision_attention \
     tests/test_qwen4exp_ple_compute tests/test_qwen4exp_moe tests/test_qwen4exp_gdn \
-    tests/test_qwen4exp_qsa tests/test_glm53_mixed tests/test_glm_vq_cache tests/test_glm_vq_q4 \
+    tests/test_qwen4exp_qsa tests/test_qwen4exp_qsa_pv tests/test_glm53_mixed tests/test_glm_vq_cache tests/test_glm_vq_q4 \
     tests/test_glm_vq_kv tests/test_glm_vq_sparse tests/test_glm_vq_owner tests/test_glm53_compact \
     tests/test_glm53_weight tests/test_glm53_dsa tests/test_k2_lifecycle tests/test_glm53_session \
     tests/test_glm53_long tests/test_glm53_mtp_actual tests/test_glm53_mtp_long \
@@ -1079,7 +1101,8 @@ gate-ds41: test-ds41-bridge-lifetime test-ds41-kv-import test-ds41-moe-fork \
 	test-ds41-gr-forward test-ds41-boundary test-ds41-history test-ds41-trace \
 	test-ds41-kv-rows test-ds41-rollback test-ds41-vision-gate
 gate-iquest: test-iquest-model-free
-gate-qwen: test-ple-formats pq2-0-test test-qwen35-ref test-vit-image
+gate-qwen: test-ple-formats pq2-0-test test-qwen35-ref test-vit-image test-qwen4-ple-row128
+gate-qwen-cuda: test-qwen4-ple-cuda test-qwen4exp-qsa-pv
 gate-glm53: test-glm53-fit test-vit-image
 gate-mimo2: test-mimo2-sync-keep
 gate-inkling2: test-inkling2-sync-keep test-inkling2-banks test-inkling2-res test-inkling2-attn test-inkling2-projections
@@ -1749,6 +1772,9 @@ test-qwen4exp-gdn-forward: tests/test_qwen4exp_gdn_forward
 test-qwen4exp-qsa: tests/test_qwen4exp_qsa
 	./tests/test_qwen4exp_qsa
 
+test-qwen4exp-qsa-pv: tests/test_qwen4exp_qsa_pv
+	./tests/test_qwen4exp_qsa_pv
+
 test-qwen4exp-qsa-forward: tests/test_qwen4exp_qsa_forward
 	@test -n "$(DS4_QWEN4EXP_MODEL)" || \
 		{ echo "set DS4_QWEN4EXP_MODEL to the first SSD-PLE GGUF shard" >&2; exit 2; }
@@ -2260,6 +2286,12 @@ test-glm-vq-verify: tests/test_glm_vq_verify
 tools/gb10_peaks: tools/gb10_peaks.cu
 	$(NVCC) $(NVCCFLAGS) -o $@ $<
 
+# Qwen4 expert GEMM ceiling behind
+# docs/evidence/campaigns/2026-12/qwen4-35b-optimization-2026-12-06.md
+# (no model; cuBLASLt tensor-core E4M3 and BF16 at the family's shapes).
+tools/qwen4_35b/gemm_ceiling: tools/qwen4_35b/gemm_ceiling.cu
+	$(NVCC) $(NVCCFLAGS) -std=c++17 -o $@ $< -lcublasLt
+
 # MiniMax warp-specialized prefill experts vs glmvq_mma8_kernel (bit parity + timing, no model).
 tests/test_minimax_mma8w: tests/test_minimax_mma8w.cu cuda/minimax_mma8w.cuh cuda/beam_mma8w.cuh cuda/glm_vq_mma8.cuh cuda/glm_vq_mma.cuh cuda/glm_vq_linear.cuh cuda/glm_vq_ops.cuh cuda/glm_vq.cuh
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< -lcublas
@@ -2726,6 +2758,12 @@ test-qwen4exp-tokenizer: tests/test_qwen4exp_tokenizer
 tests/test_qwen4exp_ple: tests/test_qwen4exp_ple.c ds4_ple.c ds4_ple.h
 	$(CC) $(CFLAGS) -I. -o $@ tests/test_qwen4exp_ple.c ds4_ple.c $(LDLIBS)
 
+tests/test_qwen4_ple_row128: tests/test_qwen4_ple_row128.c ds4_qwen4_ple.h
+	$(CC) $(CFLAGS) -I. -o $@ tests/test_qwen4_ple_row128.c $(LDLIBS)
+
+test-qwen4-ple-row128: tests/test_qwen4_ple_row128
+	./tests/test_qwen4_ple_row128
+
 test-qwen4exp-ple: tests/test_qwen4exp_ple
 	@test -n "$(DS4_QWEN4EXP_ROOT)" || \
 		{ echo "set DS4_QWEN4EXP_ROOT to the SSD-PLE artifact root" >&2; exit 2; }
@@ -2765,6 +2803,18 @@ test-qwen4exp-ple-cuda: tests/test_qwen4exp_ple_cuda
 	@test -n "$(DS4_QWEN4EXP_ROOT)" || \
 		{ echo "set DS4_QWEN4EXP_ROOT to the SSD-PLE artifact root" >&2; exit 2; }
 	./tests/test_qwen4exp_ple_cuda "$(DS4_QWEN4EXP_ROOT)"
+
+cuda/qwen4_ple.o: cuda/qwen4_ple.cu cuda/qwen4_ple.h ds4_qwen4_ple.h ds4_ple.h
+	$(NVCC) $(NVCCFLAGS) -I. $(DEPFLAGS) -c -o $@ $<
+
+tests/test_qwen4_ple_cuda.o: tests/test_qwen4_ple_cuda.cu cuda/qwen4_ple.h ds4_qwen4_ple.h ds4_ple.h
+	$(NVCC) $(NVCCFLAGS) -I. $(DEPFLAGS) -c -o $@ $<
+
+tests/test_qwen4_ple_cuda: tests/test_qwen4_ple_cuda.o cuda/qwen4_ple.o ds4_ple.o
+	$(NVCC) $(NVCCFLAGS) -o $@ $^ $(CUDA_LDLIBS)
+
+test-qwen4-ple-cuda: tests/test_qwen4_ple_cuda
+	./tests/test_qwen4_ple_cuda
 endif
 
 test-motif3-reference: tests/test_motif3_reference
@@ -2824,7 +2874,7 @@ endif
 BUILD_OBJECTS := \
     cuda/mmq/ds4_fattn.o cuda/mmq/ds4_ggml_stubs.o cuda/mmq/ds4_mmq.o cuda/mmq/ds4_mmq_d2r.o \
     cuda/mmq/ds4_repack.o cuda/mmq/mmid.o cuda/mmq/mmvq.o cuda/mmq/quantize.o \
-    cuda/mmq/test/test_inkling_batch.o cuda/mmq/test/test_mmq_parity.o cuda/qwen38_ple.o ds4.o \
+    cuda/mmq/test/test_inkling_batch.o cuda/mmq/test/test_mmq_parity.o cuda/qwen38_ple.o cuda/qwen4_ple.o ds4.o \
     ds4_bench.o ds4_bench_cpu.o ds4_cli.o ds4_cli_cpu.o ds4_cpu.o \
     ds4_cuda.o ds4_cuda_range_test.o ds4_cuda_test_hooks.o ds4_distributed.o ds4_eval.o ds4_eval_cpu.o ds4_kvstore.o ds4_metal.o \
     ds4_ple.o ds4_server.o ds4_server_cpu.o ds4_test.o linenoise.o \

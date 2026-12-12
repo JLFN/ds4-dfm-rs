@@ -273,7 +273,11 @@ fn use_mtp_spec(family: ModelFamily, mtp: Option<&str>, draft: i32) -> bool {
         2
     };
     draft >= min_draft
-        && (mtp.is_some() || matches!(family, ModelFamily::Qwen4Exp | ModelFamily::Mimo2))
+        && (mtp.is_some()
+            || matches!(
+                family,
+                ModelFamily::Qwen4Exp | ModelFamily::Qwen4 | ModelFamily::Mimo2
+            ))
         && std::env::var_os("DS4_MTP_SPEC_DISABLE").is_none()
 }
 

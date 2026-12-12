@@ -418,6 +418,7 @@ pub struct ds4_bridge_model_open_options {
     pub mtp_tensors: *const ds4_host_tensor_dir,
     pub dspark_tensors: *const ds4_host_tensor_dir,
     pub hy4: *const ds4_host_hy4,
+    pub qwen_vision_path: *const c_char,
 }
 
 #[repr(C)]

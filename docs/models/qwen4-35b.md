@@ -1,0 +1,181 @@
+# Qwen4-35B-A3B (qwen4exp)
+
+Status 2026-12-06: the family loads, validates and serves text on both
+reference hosts. The converted artifact `Qwen4-35B-A3B-MQ-Q4K.gguf`
+(22,041,303,840 bytes, sha256 `1de0ab3d...`, 911 tensors) passes
+`--identify`, `--validate`, `--bind-names` (911/911), `--layout`
+(911/911 with zero dim mismatches), the structural verifier and the
+tokenizer check. On one 12 GiB RTX 4070 SUPER the text model serves from
+a bounded device expert pool plus device-resident dense weights: at 4K
+with a 6,144 MiB pool, 255 tokens take 6.94 s against 42.87 s on the
+mapped lane (6.2x, byte-identical text, 93.2% hit). A q8_0 QSA KV
+(`DS4_QWEN4_KV=q8_0`) lets the CLI load 128K with a 4,608 MiB pool at
+9,619 MiB peak. The PLE sidecar is resolved from the shape, installed as
+a validated host descriptor and priced in the server quote: with the
+default 512 MiB cache the server admits 128K with a 3,072 MiB pool. The
+index caches are still F32. The context contract is the artifact's native
+1,048,576 tokens: `--check-config -c 1048576` accepts it and the quote
+prices it. On this
+card 128K is the admission ceiling, set by the q8_0 QSA K/V (about
+10.6 KiB per token, 11.4 GB at 1M) beside the dense weights; it is not a
+serving limit and no code caps context at 128K. The artifact also carries
+the nextn predictor and native binds it; serving keeps MTP off until the
+serial-lane draft gate passes.
+Images are admitted on the batch lane when `--vision` binds the mmproj
+tower (`mmproj-BF16.gguf`, or the official `mmproj-F16.gguf`): the request
+expands the template's single `<|image_pad|>` into the 2x2-merged patch
+count, exactly as Qwen4Exp does. Both towers now read the reference test
+prompts correctly (see the open rows); video and audio remain deferred,
+and this checkpoint has no audio tower.
+
+## Release
+
+| Item | Value |
+| --- | --- |
+| Source | `Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920` (Apache-2.0) |
+| Artifact under test | Unsloth `Qwen4-35B-A3B-UD-IQ4_XS`, 2 shards, 911 tensors, sha256 `3e3c24a5...` |
+| Variant | `Variant::Qwen4_35B = 29`, `ModelFamily::Qwen4 = 25`, oracle `qwen4` |
+| Reference | llama.cpp `b12992`, `src/models/qwen4exp.cpp` |
+
+`qwen4exp` also names Qwen3.8-Flash-Next (48 blocks, 512 experts, hidden
+2560). The GGUF header separates them by `block_count` and `expert_count`;
+Qwen3.8 stays `ModelFamily::Qwen4Exp` and keeps its files byte-clean.
+
+## Geometry
+
+40 trunk blocks plus one embedded nextn block (`blk.40.nextn`, which the
+Unsloth GGUF counts as `block_count` 41), hidden 2048, 248,320 vocabulary,
+16 query / 2 KV heads at 256, 256 experts top-8 at width 512, shared expert
+512, full attention every 4th block (10 trunk + the nextn block), indexer
+4 x 128 top-2048, hyper-connections 4 with low rank 256, linear key/value
+heads 16/32 at 128, convolution 4, qk norm, rms/hc eps 1e-6, rope base 1e7,
+partial rotary 0.25 with sections [11,11,10], native context 1,048,576.
+The source index holds 1,466 tensors: 333 `model.visual.*` in the same
+shards and no separate mmproj (there are zero audio/TTS/talker/speech
+tensors).
+
+## 12 GiB expert cache
+
+`DS4_QWEN4_MOE_CACHE_MIB=N` sizes a per-layer device slot pool; the
+routed experts stay host-cold in the map and the pool fills on a decode
+miss. One slot is the gate, up and down Q4_K slice of one expert
+(1.6875 MiB); 6,144 MiB is 91 slots per trunk layer, 4,096 MiB is 60.
+The same knob makes the non-expert spans device-resident, which is
+mandatory on a discrete card: the automatic eager pass is
+integrated-only. `DS4_QWEN4_NO_RESIDENT_DENSE=1` keeps them mapped.
+Decode only; a prefill width keeps the mapped path. The lane needs
+`DS4_MEM_FLOOR_GB=1` and `DS4_SESSION_GRAPH_HEADROOM_MB=256` to admit
+the 12 GiB shape.
+
+`DS4_QWEN4_KV=q8_0` stores the main QSA K/V rows as GGUF Q8_0 blocks
+(the llama.cpp `-ctk/-ctv` shape); the index caches stay F32. It cuts the
+128K graph from 6.08 GiB to 2.41 GiB, which is what admits 128K. At 128K
+the quote admits a 3,072 MiB pool; 32K admits the 6,144 MiB pool that the
+4K serving row above uses. Numbers, the pool frontier and the numerical
+gate are in
+[the serving record](../../evidence/campaigns/2026-12/qwen4-35b-optimization-2026-12-06.md).
+
+`DS4_QWEN4_INDEX_KV=q8_0` stores the raw and pooled index caches in the
+same 34-byte blocks (128 values = 4 blocks = 136 B, against 512 B F32).
+At 128K with chunk 1024 and MTP on it saves 646 MiB of graph and moves the
+admission ladder from a 2,560 to a 3,072 MiB pool (1,820 expert slots
+against 1,517). The x86 launcher defaults to q8_0 and spends the saving on
+the pool; its vision lane, which drops partial reuse and adds the 0.84 GiB
+tower, moves from its old 2,560 pin to 3,072. A 2K-64K frontier measured
+decode 54.46 against 50.49 tok/s (paired +3.97, 26 of 32 points) with
+prefill unchanged; the `/app` launcher's no-MTP ceiling moves from 3,584 to
+5,120 MiB. Top-1 is unchanged at
+2.7K and 9K tokens, KL is 1.6e-4 at 9K, and a 32K needle answers correctly
+on both lanes; the greedy text can diverge at a near-tie after the answer.
+F32 stays the engine default and is the rollback. Numbers are in
+[the serving record](../../evidence/campaigns/2026-12/qwen4-35b-optimization-2026-12-06.md).
+
+Partial prefix reuse resumes at the prompt's own last token, not one short of
+it: the bank keeps a boundary checkpoint with logits at every request end, so
+an identical resend prefills nothing and a growing turn prefills only its new
+tokens. Other families keep the one-token-back cut their runtime needs for a
+suffix row; the gate is `partial_cut_floor` in
+crates/ds4-server/src/serve_cont.rs.
+
+## Tensor contract
+
+The 911 names are exactly `crates/ds4-core/src/qwen4_35b/bind.rs` and
+`tests/fixtures/qwen4-35b/tensor-names.txt`:
+
+- two hyper-connection mixers per block, with the down and inject halves
+  merged into `hc_{attn,ffn}_down_inject` (reference
+  `qwen4exp.cpp:258-264`);
+- a linear block writes `attn_qkv_gate` (qkv + z gate), `ssm_conv1d`,
+  `ssm_dt`, `ssm_a`, `ssm_beta_alpha`, `ssm_norm`, `ssm_out`
+  (`qwen4exp.cpp:281-289`);
+- a full block writes `attn_q/k/v/output`, `attn_q_norm/k_norm` and
+  `indexer.q_proj/k_proj/q_norm/k_norm` (`qwen4exp.cpp:269-279`);
+- routed experts are one `ffn_gate_exps`, one `ffn_up_exps` and one
+  `ffn_down_exps` (no 3.8-style 128-column down tail; the expert width is
+  exactly 512);
+- PLE tensors live on `blk.1` only (`qwen4exp.cpp:292-298`);
+- the nextn block is `blk.40.nextn.*` (`qwen4exp.cpp:320-334`).
+
+Layout classes in `qwen4_35b/layout.rs`: matrices are IQ4_XS, Q8_0, Q6_K,
+Q5_K, Q4_K or BF16; norms, scales and router biases are F32 or BF16.
+
+## PLE sidecar
+
+The ngram table is external. Row width 128 (2048 PLE values over 16 heads),
+128 parts x 1,250,028 rows, 4 physical files x 32 parts, 4096-byte
+alignment, 256-byte BF16 rows. 160,003,086 usable rows of 160,003,584
+padded (498 padding rows); payload 40,960,917,504 bytes, padded file bytes
+40,961,048,576. The 3.8 sidecar stays at 160/320 and keeps its exact
+aggregate checks. `crates/ds4-core/src/ple.rs` selects the release by
+row width and pins the 35B totals and checkpoint hash controls; the C
+manifest parser accepts the same release. The native 128-row gather is
+`ds4_qwen4_ple.h` and `cuda/qwen4_ple.{h,cu}`. Native applies the table
+at `blk.1` in every forward path (chunked prefill, one-row decode,
+two-row verify and the two-bank decode) through the bounded page cache;
+the forward fails if the sidecar is absent. On the Rust side the shape's
+`ple_row_dim` is the switch: it selects the release in `ple.rs`, installs
+the host descriptor for native, adds the four sidecar files to the
+server cache identity, and prices `DS4_QWEN_PLE_CACHE_MB` in the
+admission quote. A short CLI run gathered 1,088 rows in 24 calls with 936
+4 KiB reads, and a 128K server request answered correctly with a 512 MiB
+cache.
+
+## Rows still open
+
+1. PLE numerical gate: the 35B width (128-value rows, Q8_0 2048->8192 and
+   2048->2048 projections) has no real-artifact forward test yet. The
+   shared kernels are gated by the 3.8 test and the runtime gather is
+   measured, so this is a gate to add, not a known defect. The converted
+   GGUF also omits `qwen4exp.ple.eos_token_id`; the checkpoint's text EOS
+   is 248,044, which is the value both the host descriptor and the C
+   parser use, but the key should be written for reference loaders.
+2. Vision fidelity. The sidecar is converted (`mmproj-BF16.gguf`, 333
+   tensors, probed by `qwen4_vision::probe`), the tower binds and native
+   runs it (`Qwen vision ready: images=1 patches=... features=...`). The
+   earlier misreads (`gray, red, black` on a red/green/blue stripe image,
+   gray on maroon for a red circle on green) came from folding the two
+   temporal patch halves into one 1536-input GEMM: the mmproj keeps
+   `v.patch_embd.weight` and `.1` as two separate 768-input convolutions,
+   and llama.cpp sums their projections over the same frame
+   (mtmd-graph.cpp:371-375), so a single matrix pairs inputs with the
+   wrong filters. Both halves are now projected separately and summed
+   (`ds4_gpu_qwen4exp_vision_patch_project_tensor`), and the merger GELU
+   matches llama.cpp's tanh form. Measured 2026-12-07 on the 12 GiB RTX
+   4070 lane (`VISION=1`, 128K, 3072 MiB pool, q8_0 K/V and index caches):
+   with `mmproj-F16.gguf` and with `mmproj-BF16.gguf`, the stripe image
+   reads `red, green, blue`, the circle reads a red circle on a green
+   background, the letters read `AB`, and the two-band image reads
+   `red, blue`, matching llama.cpp b12992 on the same host. The Spark
+   sm_121a lane has not repeated the prompts yet; the minimum image budget
+   (65536 px here, 8 tokens in the reference) stays as a separate row.
+   Video frames and the audio-absent gate stay deferred.
+3. Serving API qualification: tools, streaming, reasoning efforts (the
+   template accepts `off`/`xhigh`, not the server's `none`/`max`) and
+   long-prompt prefill.
+4. MTP draft qualification: the nextn weights are bound and serving
+   declares embedded MTP on the serial lane, but drafting stays off until
+   a token-level gate on the artifact passes. `--mtp-mode on` is the
+   experiment; `auto` starts drafting only after the support flag is
+   raised.
+
+Evidence: [serving on 12 GiB and GB10](../evidence/campaigns/2026-12/qwen4-35b-optimization-2026-12-06.md).

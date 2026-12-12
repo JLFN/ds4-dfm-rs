@@ -78,6 +78,13 @@ const void *ds4_gpu_tensor_ptr(const ds4_gpu_tensor *tensor);
 void *ds4_gpu_tensor_contents(ds4_gpu_tensor *tensor);
 int ds4_gpu_tensor_fill_f32(ds4_gpu_tensor *tensor, float value, uint64_t count);
 int ds4_gpu_tensor_write(ds4_gpu_tensor *tensor, uint64_t offset, const void *data, uint64_t bytes);
+/* Non-blocking twin of ds4_gpu_tensor_write: the copy is submitted on the
+ * current stream and ordered against the kernels queued around it, so the
+ * host does not drain the device per slice.  A blocking cudaMemcpy instead
+ * idles the whole stream first; the MoE cache fill hit that 3 times per
+ * miss, 40 layers deep (llama.cpp uses the async form: llama-moe-cache.cpp
+ * set_async at the fill, and syncs only to read the routing ids). */
+int ds4_gpu_tensor_write_async(ds4_gpu_tensor *tensor, uint64_t offset, const void *data, uint64_t bytes);
 /* Bounded SSD uploads use an independent stream. A completed write releases
  * its host buffer without waiting for unrelated inference commands. */
 typedef struct ds4_gpu_upload ds4_gpu_upload;
@@ -640,6 +647,10 @@ void ds4_gpu_unregister_model_map(const void *base);
  * spans when the replace set is complete.  Unit-table materialize
  * leaves those EXPERT_COLD.  0 = failure, 1 = populated, 2 = skipped. */
 int ds4_gpu_cache_model_range(const void *model_map, uint64_t model_size, uint64_t offset, uint64_t bytes, const char *label);
+/* The explicit discrete-card counterpart, requested by name: same populate
+ * path and budget, no integrated-only gate.  0 = failure, 1 = populated,
+ * 2 = skipped. */
+int ds4_gpu_cache_model_range_explicit(const void *model_map, uint64_t model_size, uint64_t offset, uint64_t bytes, const char *label);
 /* memgov D1b-1: the EAGER residency pass — materialize the map's funded
  * plan (its bound canonical-unit table) before serve.  Replaces the old
  * per-span walk (ds4_gpu_cache_model_range): the table IS the
@@ -1695,8 +1706,7 @@ int ds4_gpu_qwen4exp_gdn_gated_rms_norm_tensor(
 /* Qwen Sparse Attention (QSA) text path. These entries preserve the
  * reference's four-token index blocks, score-sorted selection converted back
  * to ascending token order, first-dimension half-split RoPE, GQA KV mapping,
- * and sigmoid output gate. Caches and activations are F32 in this
- * correctness-first implementation; packed storage is a later optimization. */
+ * and sigmoid output gate. Caches are F32, or Q8_0 when index_q8 is set. */
 int ds4_gpu_qwen4exp_qsa_split_index_tensor(
         ds4_gpu_tensor       *query,
         ds4_gpu_tensor       *raw_key_cache,
@@ -1705,7 +1715,21 @@ int ds4_gpu_qwen4exp_qsa_split_index_tensor(
         uint32_t                pos0,
         uint32_t                cache_cap,
         uint32_t                q_heads,
-        uint32_t                head_dim);
+        uint32_t                head_dim,
+        uint32_t                index_q8);
+
+/* Qwen4-35B has separate indexer q/k projections: store the k rows. */
+int ds4_gpu_qwen4exp_qsa_store_index_k_tensor(
+        ds4_gpu_tensor       *raw_key_cache,
+        const ds4_gpu_tensor *k,
+        uint32_t                rows,
+        uint32_t                pos0,
+        uint32_t                cache_cap,
+        uint32_t                head_dim,
+        uint32_t                index_q8,
+        /* Opaque ds4_gpu_decode_scalars_device_ptr(), or NULL to take pos0 by
+         * value.  The host bounds check above still uses the by-value pos0. */
+        const void             *decode_scalars);
 
 int ds4_gpu_qwen4exp_qsa_split_q_gate_tensor(
         ds4_gpu_tensor       *query,
@@ -1724,7 +1748,11 @@ int ds4_gpu_qwen4exp_rope_tensor(
         uint32_t          pos0,
         float             freq_base,
         float             scale_factor,
-        uint32_t          n_ctx_orig);
+        uint32_t          n_ctx_orig,
+        /* Opaque ds4_gpu_decode_scalars_device_ptr(), or NULL to take pos0 by
+         * value (prefill, multi-row).  Non-NULL reads the live position at
+         * execute time so a captured step replays at any position. */
+        const void       *decode_scalars);
 
 int ds4_gpu_qwen4exp_mrope_tensor(
         ds4_gpu_tensor       *x,
@@ -1754,7 +1782,8 @@ int ds4_gpu_qwen4exp_qsa_pool_blocks_tensor(
         float                   freq_base,
         float                   scale_factor,
         uint32_t                n_ctx_orig,
-        float                   eps);
+        float                   eps,
+        uint32_t                index_q8);
 
 int ds4_gpu_qwen4exp_qsa_block_scores_tensor(
         ds4_gpu_tensor       *scores,
@@ -1765,7 +1794,8 @@ int ds4_gpu_qwen4exp_qsa_block_scores_tensor(
         uint32_t                max_blocks,
         uint32_t                q_heads,
         uint32_t                head_dim,
-        uint32_t                ratio);
+        uint32_t                ratio,
+        uint32_t                index_q8);
 
 int ds4_gpu_qwen4exp_qsa_expand_selection_tensor(
         ds4_gpu_tensor       *tokens,
@@ -1787,7 +1817,8 @@ int ds4_gpu_qwen4exp_qsa_store_kv_tensor(
         uint32_t                pos0,
         uint32_t                cache_cap,
         uint32_t                kv_heads,
-        uint32_t                head_dim);
+        uint32_t                head_dim,
+        uint32_t                kv_q8);
 
 int ds4_gpu_qwen4exp_qsa_attention_tensor(
         ds4_gpu_tensor       *out,
@@ -1803,7 +1834,8 @@ int ds4_gpu_qwen4exp_qsa_attention_tensor(
         uint32_t                kv_heads,
         uint32_t                head_dim,
         uint32_t                selected_cap,
-        uint32_t                cache_cap);
+        uint32_t                cache_cap,
+        uint32_t                kv_q8);
 
 /* Qwen4Exp embedded vision tower.  The public runtime keeps image decoding on
  * the host; these small entries cover only operations not already expressible
@@ -1818,6 +1850,31 @@ int ds4_gpu_qwen4exp_vision_patch_position_tensor(
         const ds4_gpu_tensor *position_weights,
         uint32_t              rows,
         uint32_t              hidden_dim);
+/* mmproj sidecar twin: the learned position table is F32 there. */
+int ds4_gpu_qwen4exp_vision_patch_position_f32_tensor(
+        ds4_gpu_tensor       *hidden,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              patch_bias_offset,
+        uint64_t              position_weight_offset,
+        const ds4_gpu_tensor *position_indices,
+        const ds4_gpu_tensor *position_weights,
+        uint32_t              rows,
+        uint32_t              hidden_dim);
+/* mmproj sidecar patch projection: the two temporal halves are separate
+ * 768-input convolutions summed in the reference (mtmd-graph.cpp:371-375),
+ * so this splits the packed row into both frames and adds the two GEMMs. */
+int ds4_gpu_qwen4exp_vision_patch_project_tensor(
+        ds4_gpu_tensor       *out,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              weight0_offset,
+        uint64_t              weight1_offset,
+        const ds4_gpu_tensor *patches,
+        uint32_t              rows,
+        uint32_t              in_dim,
+        uint32_t              out_dim,
+        int                   bf16);
 int ds4_gpu_qwen4exp_vision_layernorm_tensor(
         ds4_gpu_tensor       *out,
         const ds4_gpu_tensor *in,
@@ -3101,8 +3158,9 @@ int ds4_gpu_routed_matmul_bounded_tensor(
         uint32_t                max_rows_per_expert);
 
 /* Same as the bounded entry for a caller whose consumer skips non-finite
- * values at read (moe_sum with guard_nonfinite): the routed IQ2 prefill
- * schedule then omits its standalone sanitize pass. */
+ * values at read (moe_sum with guard_nonfinite, or Qwen4's
+ * qwen4exp_moe_sum_shared_kernel): the routed prefill schedule then omits
+ * its standalone sanitize pass. */
 int ds4_gpu_routed_matmul_guarded_tensor(
         ds4_gpu_tensor       *out,
         const ds4_gpu_tensor *x,
@@ -3139,6 +3197,38 @@ int ds4_gpu_routed_gate_up_tensor(
         uint32_t                n_expert,
         uint32_t                n_tokens,
         uint32_t                n_expert_used);
+
+/* Qwen4-35B bounded expert cache: the same routed matmuls over a device
+ * slot table instead of the host map.  One slot is one expert slice in the
+ * tenant layout, and a layer's table starts at layer * slots_per_layer
+ * slices.  The id array holds local slot ids. */
+int ds4_gpu_qwen4_moe_gate_up_slots_tensor(
+        ds4_gpu_tensor       *gate,
+        ds4_gpu_tensor       *up,
+        const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *ids,
+        const ds4_gpu_tensor *gate_table,
+        const ds4_gpu_tensor *up_table,
+        uint32_t                layer,
+        uint32_t                slots_per_layer,
+        uint32_t                weight_type,
+        uint32_t                in_dim,
+        uint32_t                out_dim,
+        uint32_t                n_tokens,
+        uint32_t                n_expert_used);
+
+int ds4_gpu_qwen4_moe_down_slots_tensor(
+        ds4_gpu_tensor       *out,
+        const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *ids,
+        const ds4_gpu_tensor *table,
+        uint32_t                layer,
+        uint32_t                slots_per_layer,
+        uint32_t                weight_type,
+        uint32_t                in_dim,
+        uint32_t                out_dim,
+        uint32_t                assignments,
+        uint32_t                max_rows_per_expert);
 
 /* n=1 Q4_K: one fused mmvq writes silu(gate)*up.  Returns 0 if the shape
  * misses (caller must run gate/up + SwiGLU).  DS4_LING3VL_NO_MOE_FUSE=1
@@ -5356,6 +5446,12 @@ int ds4_gpu_decode_graph_capture_begin(void);
 void *ds4_gpu_decode_graph_capture_end(void);
 int ds4_gpu_decode_graph_launch(void *exec);
 void ds4_gpu_decode_graph_free(void *exec);
+/* Qwen4's own copy of the same primitives (cuda/qwen4_graph.cuh), so the ds41
+ * files stay untouched.  Same contract as the ds41 pair above. */
+int ds4_gpu_qwen4_graph_capture_begin(void);
+void *ds4_gpu_qwen4_graph_capture_end(void);
+int ds4_gpu_qwen4_graph_launch(void *exec);
+void ds4_gpu_qwen4_graph_free(void *exec);
 /* The ds41 grow-only scratch generation (cuda/ds41_primitives.cuh): bumps
  * whenever a grow moves a pointer, so a captured graph can detect stale
  * addresses (the engine's ds4_gpu_v41_scratch_generation). */

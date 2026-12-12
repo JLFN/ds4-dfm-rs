@@ -440,6 +440,18 @@ fn use_mtp_spec(mtp: Option<&str>, draft: i32) -> bool {
     mtp.is_some() && draft > 1 && std::env::var_os("DS4_MTP_SPEC_DISABLE").is_none()
 }
 
+/// Qwen4-35B binds its nextn drafter in the artifact, so the CLI speculates
+/// with no --mtp file (bench and the server's continuous lane already accept
+/// the same embedded head). Sampled requests verify with the caller's draws
+/// (ds4_session_eval_qwen_mtp, antirez/ds4 434ac1de).
+fn use_qwen4_spec(family: ds4_core::ModelFamily, mtp: Option<&str>, draft: i32) -> bool {
+    family == ds4_core::ModelFamily::Qwen4
+        && mtp.is_none()
+        && draft > 1
+        && ds4_core::check_mtp_draft(family, draft).is_ok()
+        && std::env::var_os("DS4_MTP_SPEC_DISABLE").is_none()
+}
+
 fn use_iquest_spec(family: ds4_core::ModelFamily, draft: i32) -> bool {
     family == ds4_core::ModelFamily::IQuestQ1
         && (2..=ds4_core::IQuestPlan::MAX_MTP_DRAFT as i32).contains(&draft)
@@ -515,6 +527,13 @@ fn mtp_open_options(
                     | ds4_core::ModelFamily::Ling31Vq
                     | ds4_core::ModelFamily::Inkling2Vq
                     | ds4_core::ModelFamily::Ernie55Vq
+                    // Qwen4 binds its nextn head in the base artifact, so the
+                    // draft count is the only thing that arms it: without it
+                    // ds4_engine_has_mtp keeps draft=1 and never drafts
+                    // (ds4.c:56250). The other embedded heads here still need
+                    // their own --mtp part.
+                    | ds4_core::ModelFamily::Qwen4
+                    | ds4_core::ModelFamily::Qwen4Exp
             )
         ) && args.mtp_draft > 1)
     {
@@ -651,6 +670,7 @@ fn run_chat_turn(
     let mut out = stdout.lock();
     let mut printer = TokenPrinter::new(model.family(), chat.thinking_enabled());
     let use_mtp = use_mtp_spec(args.mtp.as_deref(), args.mtp_draft)
+        || use_qwen4_spec(model.family(), args.mtp.as_deref(), args.mtp_draft)
         || use_iquest_spec(model.family(), args.mtp_draft)
         || use_glm_spec(model.family(), args.mtp_draft)
         || (matches!(
@@ -991,6 +1011,7 @@ fn run_one_shot(model: &ds4_core::Model, args: &ShadowArgs, text: &str) -> Resul
     let mut printer = TokenPrinter::new(model.family(), !args.nothink);
     let mut decode_error = None;
     let use_mtp = use_mtp_spec(args.mtp.as_deref(), args.mtp_draft)
+        || use_qwen4_spec(model.family(), args.mtp.as_deref(), args.mtp_draft)
         || use_iquest_spec(model.family(), args.mtp_draft)
         || use_glm_spec(model.family(), args.mtp_draft)
         || (matches!(
@@ -2358,6 +2379,46 @@ mod tests {
         assert!(!use_mtp_spec(None, 2));
         assert!(!use_mtp_spec(Some("mtp.gguf"), 1));
         assert!(use_mtp_spec(Some("mtp.gguf"), 2));
+    }
+
+    /// Qwen4-35B binds its nextn head in the artifact, so the CLI reaches the
+    /// embedded drafter with no --mtp file; every other family still needs it.
+    #[test]
+    fn qwen4_embedded_mtp_enters_speculative_decode() {
+        let previous = std::env::var_os("DS4_MTP_SPEC_DISABLE");
+        std::env::remove_var("DS4_MTP_SPEC_DISABLE");
+
+        assert!(use_qwen4_spec(ds4_core::ModelFamily::Qwen4, None, 2));
+        assert!(use_qwen4_spec(ds4_core::ModelFamily::Qwen4, None, 4));
+        assert!(!use_qwen4_spec(ds4_core::ModelFamily::Qwen4, None, 1));
+        assert!(!use_qwen4_spec(
+            ds4_core::ModelFamily::Qwen4,
+            Some("mtp.gguf"),
+            2
+        ));
+        assert!(!use_qwen4_spec(ds4_core::ModelFamily::Qwen4Exp, None, 2));
+        assert!(!use_qwen4_spec(ds4_core::ModelFamily::DeepSeek4, None, 2));
+
+        std::env::set_var("DS4_MTP_SPEC_DISABLE", "1");
+        assert!(!use_qwen4_spec(ds4_core::ModelFamily::Qwen4, None, 2));
+
+        match previous {
+            Some(value) => std::env::set_var("DS4_MTP_SPEC_DISABLE", value),
+            None => std::env::remove_var("DS4_MTP_SPEC_DISABLE"),
+        }
+    }
+
+    /// The draft count must reach the engine, or ds4_engine_has_mtp stays
+    /// false for an embedded head (ds4.c:56250) and no draft is proposed.
+    #[test]
+    fn qwen4_draft_count_reaches_the_engine() {
+        let parsed = parse_args(args(&["--mtp-draft", "2", "-p", "hello"])).unwrap();
+        let options = mtp_open_options(&parsed, Some(ds4_core::ModelFamily::Qwen4)).unwrap();
+        assert!(options.contains(&ModelOpenOption::MtpDraftTokens(2)));
+        let one = parse_args(args(&["-p", "hello"])).unwrap();
+        assert!(mtp_open_options(&one, Some(ds4_core::ModelFamily::Qwen4))
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
