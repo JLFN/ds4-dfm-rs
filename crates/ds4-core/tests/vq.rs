@@ -239,7 +239,8 @@ fn blob_ok_rejects_bad_headers() {
     bad_magic[0] = b'X';
     assert!(!blob_ok(&bad_magic));
 
-    let bad_version = blob_header(4, 1, &[40, 0, 0]);
+    // v2..=v4 are accepted; 5 is a future layout and must stop the load.
+    let bad_version = blob_header(5, 1, &[40, 0, 0]);
     assert!(!blob_ok(&bad_version));
 
     let bad_nexp = blob_header(3, 0, &[]);
@@ -264,4 +265,96 @@ fn open_rejects_shape_and_dim_mismatch() {
         VqMatrix::open(&wrong_dim, 0, 0, 2, 16),
         Err(VqError::BadDim(4))
     ));
+}
+
+const MAT4_MAGIC: u32 = 0x3456_5144; // 'DQV4' v4 payload (vq_fmt.h:21)
+
+/// A complete v4 blob: `[DQVL][4][L][nexp][slots]`, then one payload with its
+/// own codebook at `cb_off` and one `u16 gain + brow` record per row
+/// (gguf-tools/quantize/qwen4_to_gguf_vq4.inc.c:1-56).
+fn v4_blob(nc: u16, nbit: u32, rows: u32, cols: u32, picks: &[[u32; 2]], gains: &[f32]) -> Vec<u8> {
+    let mut b = blob_header(4, 1, &[40, 0, 0]);
+    assert_eq!(b.len(), 40);
+    let pay_at = b.len();
+    push_u32(&mut b, MAT4_MAGIC);
+    push_u16(&mut b, 4); // dim = 4
+    push_u16(&mut b, nc);
+    push_u32(&mut b, rows);
+    push_u32(&mut b, cols);
+    push_u32(&mut b, 0); // flags
+    push_u32(&mut b, nbit);
+    let cb_slot = b.len();
+    push_u64(&mut b, 0); // cb_off, patched below
+    // Every row gain first, then every row's index bytes: the writer copies
+    // the gain array and then the index array (qwen4_to_gguf_vq4.inc.c:119-121).
+    let nidx = (cols / 4) as usize;
+    let brow = (nidx * nbit as usize + 7) / 8;
+    for gain in gains.iter().take(rows as usize) {
+        push_u16(&mut b, f16(*gain));
+    }
+    for r in 0..rows as usize {
+        let mut row = vec![0u8; brow];
+        for (i, idx) in picks[r].iter().enumerate() {
+            let mut v = u64::from(*idx);
+            let mut bit = i * nbit as usize;
+            while v != 0 {
+                let byte = bit >> 3;
+                let shift = bit & 7;
+                row[byte] |= ((v & 0xFF) as u8) << shift;
+                if shift != 0 {
+                    row[byte + 1] |= ((v >> (8 - shift)) & 0xFF) as u8;
+                }
+                v >>= 8;
+                bit += 8;
+            }
+        }
+        b.extend_from_slice(&row);
+    }
+    // The writer zeroes eight trailing bytes per payload.
+    b.extend_from_slice(&[0u8; 8]);
+    let cb_off = b.len() as u64;
+    b[cb_slot..cb_slot + 8].copy_from_slice(&cb_off.to_le_bytes());
+    // Codebook: entry [idx][d] = idx + d + 1, exact in half and never zero.
+    for idx in 0..u32::from(nc) {
+        for d in 0..4u32 {
+            push_u16(&mut b, f16((idx + d + 1) as f32));
+        }
+    }
+    b
+}
+
+#[test]
+fn v4_9bit_decode_matches_the_format() {
+    // dim 4, nc 512 (9-bit indices), rows 2, cols 8 -> two indices per row.
+    let blob = v4_blob(512, 9, 2, 8, &[[1, 2], [500, 0]], &[0.5, 2.0]);
+    assert!(blob_ok(&blob));
+    let m = VqMatrix::open(&blob, 0, 0, 2, 8).expect("open");
+    assert_eq!((m.dim, m.nbit, m.rows, m.cols), (4, 9, 2, 8));
+
+    let got = m.dequant_f32(None);
+    let picks = [[1u32, 2u32], [500u32, 0u32]];
+    let gains = [0.5f32, 2.0f32];
+    for r in 0..2usize {
+        for i in 0..2usize {
+            for d in 0..4usize {
+                let want = (picks[r][i] + d as u32 + 1) as f32 * gains[r];
+                assert_eq!(got[r * 8 + i * 4 + d], want, "row {r} group {i} dim {d}");
+            }
+        }
+    }
+}
+
+#[test]
+fn v4_10bit_decode_matches_the_format() {
+    // nc 1024 -> 10-bit indices; cols 8 -> two indices per row.
+    let blob = v4_blob(1024, 10, 1, 8, &[[1000, 3]], &[1.0]);
+    assert!(blob_ok(&blob));
+    let m = VqMatrix::open(&blob, 0, 0, 1, 8).expect("open");
+    assert_eq!(m.nbit, 10);
+    let got = m.dequant_f32(None);
+    for (i, idx) in [1000u32, 3u32].iter().enumerate() {
+        for d in 0..4usize {
+            assert_eq!(got[i * 4 + d], (*idx + d as u32 + 1) as f32, "group {i} dim {d}");
+        }
+    }
 }

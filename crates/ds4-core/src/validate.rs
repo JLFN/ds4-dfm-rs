@@ -2011,6 +2011,9 @@ pub fn validate_file(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
             "K2-Horizon VQ requires a complete release directory",
         )),
         ModelFamily::Qwen4Exp => validate_qwen4exp(g, shape),
+        ModelFamily::Qwen4 if shape.variant == Variant::Qwen4_35B_1bit => {
+            crate::qwen4_35b_1bit::metadata::validate(g, shape)
+        }
         ModelFamily::Qwen4 => crate::qwen4_35b::metadata::validate_metadata(g, shape),
         ModelFamily::Qwen35 => validate_qwen35(g, shape),
         ModelFamily::DeepSeek4 => validate_deepseek(g, shape),
@@ -2133,7 +2136,9 @@ pub fn dump_validate(path: &std::path::Path) -> String {
         Ok(g) => {
             let arch = g.get_string("general.architecture");
             match route_architecture_gguf(&g) {
-                ArchRoute::Qwen4ExpSelect => unreachable!("resolved by route_architecture_gguf"),
+                ArchRoute::Qwen4ExpSelect | ArchRoute::Qwen4Select => {
+                    unreachable!("resolved by route_architecture_gguf")
+                }
                 ArchRoute::Unsupported => {
                     let a = arch.unwrap_or(b"");
                     return format!("unsupported-arch {}\n", String::from_utf8_lossy(a));
@@ -2155,6 +2160,7 @@ pub fn dump_validate(path: &std::path::Path) -> String {
                         Variant::Qwen38FlashNext => SHAPE_QWEN38_FLASH_NEXT,
                         Variant::Qwen4_35B => SHAPE_QWEN4_35B,
                         Variant::Qwen4_35B_Hvq => crate::shape::SHAPE_QWEN4_35B_HVQ,
+                        Variant::Qwen4_35B_1bit => crate::shape::SHAPE_QWEN4_35B_1BIT,
                         Variant::Qwen35_27B => SHAPE_QWEN35,
                         Variant::Glm53Flash => SHAPE_GLM53_FLASH,
                         Variant::Glm53FlashVq => crate::shape::SHAPE_GLM53_VQ,

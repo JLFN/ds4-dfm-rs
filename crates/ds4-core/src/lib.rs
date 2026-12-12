@@ -56,6 +56,7 @@ mod ple;
 mod progress;
 mod qwen35;
 mod qwen4_35b;
+mod qwen4_35b_1bit;
 mod qwen4_vision;
 mod sample;
 mod serving;
@@ -2318,7 +2319,15 @@ impl Model {
         // it on graph backends only. The shape's row width is the switch, so
         // a sidecar-bearing artifact declares it and nothing here names one.
         let mut ple = (identified.shape.ple_row_dim != 0 && backend != Backend::Cpu)
-            .then(|| ple::resolve(Path::new(path)))
+            .then(|| {
+                if identified.shape.variant == Variant::Qwen4_35B_1bit {
+                    // The YoungAi artifact ships one self-describing DSE4 v3
+                    // file instead of a manifest directory.
+                    ple::resolve_dse4(Path::new(path))
+                } else {
+                    ple::resolve(Path::new(path))
+                }
+            })
             .transpose()?;
         let mem_policy = mem_policy::resolve(
             identified.shape.family,

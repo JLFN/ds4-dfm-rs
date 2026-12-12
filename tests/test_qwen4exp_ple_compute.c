@@ -254,7 +254,8 @@ static void run_conv_chunks(ds4_gpu_tensor *output, ds4_gpu_tensor *state,
         REQUIRE(input_view && output_view, "PLE convolution chunk views");
         REQUIRE(ds4_gpu_qwen4exp_ple_conv_tensor(
                     output_view, state, input_view, model_map, model_size,
-                    weight_offset, rows, PLE_WIDTH, PLE_KERNEL, PLE_DILATION),
+                    weight_offset, rows, PLE_WIDTH, PLE_KERNEL, PLE_DILATION,
+                    DS4_GPU_WEIGHT_BF16),
                 "PLE convolution chunk launch");
         ds4_gpu_tensor_free(output_view);
         ds4_gpu_tensor_free(input_view);
@@ -300,7 +301,7 @@ static void test_ple_convolution(void *model_map, uint64_t model_size,
             "PLE convolution full state reset");
     REQUIRE(ds4_gpu_qwen4exp_ple_conv_tensor(
                 doutput, dstate, dinput, model_map, model_size, weight_offset,
-                PLE_ROWS, PLE_WIDTH, PLE_KERNEL, PLE_DILATION),
+                PLE_ROWS, PLE_WIDTH, PLE_KERNEL, PLE_DILATION, DS4_GPU_WEIGHT_BF16),
             "PLE convolution full-prefill launch");
     download_f32(doutput, got, count, "PLE convolution full-prefill download");
     compare_f32("PLE dilated convolution full prefill", got, want, count,
@@ -340,11 +341,11 @@ static void test_ple_convolution(void *model_map, uint64_t model_size,
 
     REQUIRE(!ds4_gpu_qwen4exp_ple_conv_tensor(
                 dinput, dstate, dinput, model_map, model_size, weight_offset,
-                PLE_ROWS, PLE_WIDTH, PLE_KERNEL, PLE_DILATION),
+                PLE_ROWS, PLE_WIDTH, PLE_KERNEL, PLE_DILATION, DS4_GPU_WEIGHT_BF16),
             "PLE convolution rejects input/output alias");
     REQUIRE(!ds4_gpu_qwen4exp_ple_conv_tensor(
                 doutput, dstate, dinput, model_map, model_size, weight_offset,
-                PLE_ROWS, PLE_WIDTH, PLE_KERNEL, 0),
+                PLE_ROWS, PLE_WIDTH, PLE_KERNEL, 0, DS4_GPU_WEIGHT_BF16),
             "PLE convolution rejects zero dilation");
 
     ds4_gpu_tensor_free(dstate);

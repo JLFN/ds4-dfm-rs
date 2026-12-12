@@ -3835,6 +3835,9 @@ pub fn expected_layouts(shape: &Shape) -> Vec<LayoutSpec> {
         ModelFamily::Gemma4Vq => crate::gemma4_vq::layouts(),
         ModelFamily::Qwen35 => expected_qwen35(shape),
         ModelFamily::Qwen4Exp => expected_qwen4exp(shape),
+        ModelFamily::Qwen4 if shape.variant == Variant::Qwen4_35B_1bit => {
+            crate::qwen4_35b_1bit::layout::layouts(shape)
+        }
         ModelFamily::Qwen4 => crate::qwen4_35b::layout::layouts(shape),
         ModelFamily::Motif3 => expected_motif3(shape),
         ModelFamily::Dots3Note => expected_dots3(shape),

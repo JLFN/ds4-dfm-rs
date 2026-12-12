@@ -37,6 +37,7 @@
 #include "ds4_weight_identity.h" /* rider #48: manifest content fingerprint */
 #include "ds4_mem_gov.h"      /* memgov D0b: epoch protocol primitives */
 #include "ds41_vq_fmt.h"      /* DQVL blob header/slot helpers for the vq-align copy */
+#include "ds4_tensor_ids.h"   /* GGUF ids the conv weight_type argument carries */
 #include "ds4_qwen4_hvq.h"    /* Qwen4-35B hVQ plan sources (shared with ds4.c) */
 #include "cuda/q4_k.cuh"
 
@@ -10164,9 +10165,15 @@ __global__ static void qwen4exp_ple_gate_kernel(
         gated_value[lane_base + d] = gate_weight * value[value_base + d];
 }
 
+__device__ static __forceinline__ float qwen4exp_gdn_conv_weight(
+        const __nv_bfloat16 &w) { return __bfloat162float(w); }
+__device__ static __forceinline__ float qwen4exp_gdn_conv_weight(
+        const float &w) { return w; }
+
+template <typename W>
 __global__ static void qwen4exp_ple_conv_kernel(
         float *out, const float *state, const float *input,
-        const __nv_bfloat16 *weight, uint32_t rows, uint32_t width,
+        const W *weight, uint32_t rows, uint32_t width,
         uint32_t kernel_size, uint32_t dilation, uint32_t state_len,
         uint64_t count) {
     const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -10182,7 +10189,8 @@ __global__ static void qwen4exp_ple_conv_kernel(
             : state[(uint64_t)channel * state_len +
                     (uint32_t)((int64_t)state_len + source_token)];
         sum += source *
-               __bfloat162float(weight[(uint64_t)channel * kernel_size + tap]);
+               qwen4exp_gdn_conv_weight(
+                   weight[(uint64_t)channel * kernel_size + tap]);
     }
     out[i] = sum / (1.0f + expf(-sum));
 }
@@ -10225,9 +10233,10 @@ __global__ static void qwen4exp_ple_conv_state_update_kernel(
  * that apparently redundant oldest slot is intentional: cache crop/rollback
  * and chunked continuation must expose the same state representation as the
  * reference implementation. */
+template <typename W>
 __global__ static void qwen4exp_gdn_conv_kernel(
         float *out, const float *state, const float *input,
-        const __nv_bfloat16 *weight, uint32_t rows, uint32_t width,
+        const W *weight, uint32_t rows, uint32_t width,
         uint32_t kernel_size, uint64_t count) {
     const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
@@ -10242,7 +10251,8 @@ __global__ static void qwen4exp_gdn_conv_kernel(
             : state[(uint64_t)channel * kernel_size +
                     (uint32_t)((int64_t)kernel_size + source_token)];
         sum += source *
-               __bfloat162float(weight[(uint64_t)channel * kernel_size + tap]);
+               qwen4exp_gdn_conv_weight(
+                   weight[(uint64_t)channel * kernel_size + tap]);
     }
     out[i] = sum / (1.0f + expf(-sum));
 }
@@ -28397,7 +28407,8 @@ static int qwen4exp_ple_conv_launch(
         ds4_gpu_tensor *checkpoint, uint32_t checkpoint_rows,
         const ds4_gpu_tensor *input, const void *model_map,
         uint64_t model_size, uint64_t weight_offset, uint32_t rows,
-        uint32_t width, uint32_t kernel_size, uint32_t dilation) {
+        uint32_t width, uint32_t kernel_size, uint32_t dilation,
+        uint32_t weight_type) {
     if (!out || !state || !input || !model_map || rows == 0 || width == 0 ||
         kernel_size == 0 || dilation == 0 || kernel_size > 8u ||
         weight_offset > model_size || out->ptr == input->ptr ||
@@ -28409,9 +28420,17 @@ static int qwen4exp_ple_conv_launch(
         width > UINT64_MAX / kernel_size) {
         return 0;
     }
+    /* The 3.8/35B artifacts store the depthwise table in BF16; the YoungAi
+     * `qwen4` artifact stores it in F32. 0 = F32, 30 = BF16 in the GGUF
+     * type ids the caller passes. */
+    const uint32_t weight_size = weight_type == DS4_GPU_WEIGHT_F32 ? 4u : 2u;
+    if (weight_type != DS4_GPU_WEIGHT_F32 &&
+        weight_type != DS4_GPU_WEIGHT_BF16) {
+        return 0;
+    }
     const uint64_t weight_values = (uint64_t)width * kernel_size;
-    if (weight_values > UINT64_MAX / sizeof(uint16_t)) return 0;
-    const uint64_t weight_bytes = weight_values * sizeof(uint16_t);
+    if (weight_values > UINT64_MAX / weight_size) return 0;
+    const uint64_t weight_bytes = weight_values * weight_size;
     if (weight_bytes > model_size - weight_offset) return 0;
     const uint64_t count = (uint64_t)rows * width;
     const uint64_t state_values = (uint64_t)width * state_len64;
@@ -28435,12 +28454,21 @@ static int qwen4exp_ple_conv_launch(
             "Qwen4Exp PLE dilated depthwise convolution");
     if (!wptr) return 0;
     const uint32_t state_len = (uint32_t)state_len64;
-    qwen4exp_ple_conv_kernel<<<(count + 255u) / 256u, 256, 0,
-            ds4_current_stream()>>>(
-            (float *)out->ptr, (const float *)state->ptr,
-            (const float *)input->ptr,
-            (const __nv_bfloat16 *)wptr, rows, width, kernel_size,
-            dilation, state_len, count);
+    if (weight_type == DS4_GPU_WEIGHT_F32) {
+        qwen4exp_ple_conv_kernel<float><<<(count + 255u) / 256u, 256, 0,
+                ds4_current_stream()>>>(
+                (float *)out->ptr, (const float *)state->ptr,
+                (const float *)input->ptr,
+                (const float *)wptr, rows, width, kernel_size,
+                dilation, state_len, count);
+    } else {
+        qwen4exp_ple_conv_kernel<__nv_bfloat16><<<(count + 255u) / 256u, 256, 0,
+                ds4_current_stream()>>>(
+                (float *)out->ptr, (const float *)state->ptr,
+                (const float *)input->ptr,
+                (const __nv_bfloat16 *)wptr, rows, width, kernel_size,
+                dilation, state_len, count);
+    }
     if (!cuda_ok(cudaGetLastError(), "Qwen4Exp PLE convolution launch"))
         return 0;
     qwen4exp_ple_conv_state_update_kernel<<<(width + 255u) / 256u, 256, 0,
@@ -28456,10 +28484,11 @@ extern "C" int ds4_gpu_qwen4exp_ple_conv_tensor(
         ds4_gpu_tensor *out, ds4_gpu_tensor *state,
         const ds4_gpu_tensor *input, const void *model_map,
         uint64_t model_size, uint64_t weight_offset, uint32_t rows,
-        uint32_t width, uint32_t kernel_size, uint32_t dilation) {
+        uint32_t width, uint32_t kernel_size, uint32_t dilation,
+        uint32_t weight_type) {
     return qwen4exp_ple_conv_launch(
         out, state, nullptr, 0u, input, model_map, model_size,
-        weight_offset, rows, width, kernel_size, dilation);
+        weight_offset, rows, width, kernel_size, dilation, weight_type);
 }
 
 extern "C" int ds4_gpu_qwen4exp_ple_conv_checkpoint_tensor(
@@ -28467,11 +28496,13 @@ extern "C" int ds4_gpu_qwen4exp_ple_conv_checkpoint_tensor(
         ds4_gpu_tensor *checkpoint, uint32_t checkpoint_rows,
         const ds4_gpu_tensor *input, const void *model_map,
         uint64_t model_size, uint64_t weight_offset, uint32_t rows,
-        uint32_t width, uint32_t kernel_size, uint32_t dilation) {
+        uint32_t width, uint32_t kernel_size, uint32_t dilation,
+        uint32_t weight_type) {
     if (!checkpoint) return 0;
     return qwen4exp_ple_conv_launch(
         out, state, checkpoint, checkpoint_rows, input, model_map,
-        model_size, weight_offset, rows, width, kernel_size, dilation);
+        model_size, weight_offset, rows, width, kernel_size, dilation,
+        weight_type);
 }
 
 static int qwen4exp_gdn_conv_launch(
@@ -28479,7 +28510,7 @@ static int qwen4exp_gdn_conv_launch(
         ds4_gpu_tensor *checkpoint, uint32_t checkpoint_rows,
         const ds4_gpu_tensor *input, const void *model_map,
         uint64_t model_size, uint64_t weight_offset, uint32_t rows,
-        uint32_t width, uint32_t kernel_size) {
+        uint32_t width, uint32_t kernel_size, uint32_t weight_type) {
     if (!out || !state || !input || !model_map || rows == 0u || width == 0u ||
         kernel_size < 2u || kernel_size > 16u ||
         weight_offset > model_size || out->ptr == input->ptr ||
@@ -28487,9 +28518,17 @@ static int qwen4exp_gdn_conv_launch(
         width > UINT64_MAX / kernel_size) {
         return 0;
     }
+    /* The 3.8/35B artifacts store the depthwise table in BF16; the YoungAi
+     * `qwen4` artifact stores it in F32. 0 = F32, 30 = BF16 in the GGUF
+     * type ids the caller passes. */
+    const uint32_t weight_size = weight_type == DS4_GPU_WEIGHT_F32 ? 4u : 2u;
+    if (weight_type != DS4_GPU_WEIGHT_F32 &&
+        weight_type != DS4_GPU_WEIGHT_BF16) {
+        return 0;
+    }
     const uint64_t weight_values = (uint64_t)width * kernel_size;
-    if (weight_values > UINT64_MAX / sizeof(uint16_t)) return 0;
-    const uint64_t weight_bytes = weight_values * sizeof(uint16_t);
+    if (weight_values > UINT64_MAX / weight_size) return 0;
+    const uint64_t weight_bytes = weight_values * weight_size;
     if (weight_bytes > model_size - weight_offset ||
         rows > UINT64_MAX / width) {
         return 0;
@@ -28515,11 +28554,19 @@ static int qwen4exp_gdn_conv_launch(
             model_map, weight_offset, weight_bytes,
             "Qwen4Exp Gated DeltaNet depthwise convolution");
     if (!wptr) return 0;
-    qwen4exp_gdn_conv_kernel<<<(count + 255u) / 256u, 256u, 0,
-            ds4_current_stream()>>>(
-            (float *)out->ptr, (const float *)state->ptr,
-            (const float *)input->ptr, (const __nv_bfloat16 *)wptr,
-            rows, width, kernel_size, count);
+    if (weight_type == DS4_GPU_WEIGHT_F32) {
+        qwen4exp_gdn_conv_kernel<float><<<(count + 255u) / 256u, 256u, 0,
+                ds4_current_stream()>>>(
+                (float *)out->ptr, (const float *)state->ptr,
+                (const float *)input->ptr, (const float *)wptr,
+                rows, width, kernel_size, count);
+    } else {
+        qwen4exp_gdn_conv_kernel<__nv_bfloat16><<<(count + 255u) / 256u, 256u, 0,
+                ds4_current_stream()>>>(
+                (float *)out->ptr, (const float *)state->ptr,
+                (const float *)input->ptr, (const __nv_bfloat16 *)wptr,
+                rows, width, kernel_size, count);
+    }
     if (!cuda_ok(cudaGetLastError(),
                  "Qwen4Exp Gated DeltaNet convolution launch")) {
         return 0;
@@ -28538,10 +28585,10 @@ extern "C" int ds4_gpu_qwen4exp_gdn_conv_tensor(
         ds4_gpu_tensor *out, ds4_gpu_tensor *state,
         const ds4_gpu_tensor *input, const void *model_map,
         uint64_t model_size, uint64_t weight_offset, uint32_t rows,
-        uint32_t width, uint32_t kernel_size) {
+        uint32_t width, uint32_t kernel_size, uint32_t weight_type) {
     return qwen4exp_gdn_conv_launch(
         out, state, nullptr, 0u, input, model_map, model_size,
-        weight_offset, rows, width, kernel_size);
+        weight_offset, rows, width, kernel_size, weight_type);
 }
 
 extern "C" int ds4_gpu_qwen4exp_gdn_conv_checkpoint_tensor(
@@ -28549,11 +28596,11 @@ extern "C" int ds4_gpu_qwen4exp_gdn_conv_checkpoint_tensor(
         ds4_gpu_tensor *checkpoint, uint32_t checkpoint_rows,
         const ds4_gpu_tensor *input, const void *model_map,
         uint64_t model_size, uint64_t weight_offset, uint32_t rows,
-        uint32_t width, uint32_t kernel_size) {
+        uint32_t width, uint32_t kernel_size, uint32_t weight_type) {
     if (!checkpoint) return 0;
     return qwen4exp_gdn_conv_launch(
         out, state, checkpoint, checkpoint_rows, input, model_map,
-        model_size, weight_offset, rows, width, kernel_size);
+        model_size, weight_offset, rows, width, kernel_size, weight_type);
 }
 
 extern "C" int ds4_gpu_qwen4exp_gdn_controls_tensor(

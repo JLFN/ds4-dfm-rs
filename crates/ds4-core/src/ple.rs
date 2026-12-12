@@ -388,6 +388,142 @@ pub(crate) fn resolve(model_path: &Path) -> Result<Sidecar, Error> {
     Ok(Sidecar { root, names, desc })
 }
 
+/// The published DSE4 v3 table: one IQ4_NL block of 128 values plus an f16
+/// scale, 66 bytes per row, 32-byte header
+/// (`/data/YoungAi-qianwen/src/common/ds4_engram4.h:21-40,166-170`).
+const DSE4_HEADER: u64 = 32;
+const DSE4_ROW_BYTES: u32 = 66;
+const DSE4_HEAD_DIM: u32 = 128;
+const DSE4_ROWS: u64 = 160_003_584;
+const DSE4_FILE_BYTES: u64 = DSE4_HEADER + DSE4_ROWS * DSE4_ROW_BYTES as u64;
+const DSE4_VERSION: u32 = 3;
+const DSE4_SUFFIX: &str = "-ple-iq4nl128.engram4";
+
+/// The YoungAi single-file PLE sidecar: validated from its own 32-byte header
+/// instead of a manifest (`ds4_engram4_hdr`), and pinned to the published
+/// totals. The hash controls are the artifact's I64 tensors, checked here
+/// against the same values the BF16/FP8 releases pin.
+pub(crate) fn resolve_dse4(model_path: &Path) -> Result<Sidecar, Error> {
+    let (cache_mb, cache_warning) = cache_mb();
+    let (workers, workers_warning) = env_u32(WORKERS_ENV, DEFAULT_WORKERS, WORKER_RANGE);
+    for warning in [cache_warning, workers_warning].into_iter().flatten() {
+        eprintln!("{warning}");
+    }
+
+    let root = match std::env::var_os(DIR_ENV).filter(|dir| !dir.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => model_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .to_path_buf(),
+    };
+    let table = find_dse4(&root, model_path)?;
+    let data = std::fs::read(&table).map_err(|e| fail(format!("{}: {e}", table.display())))?;
+    if data.len() < DSE4_HEADER as usize || &data[..4] != b"DSE4" {
+        return Err(fail(format!("{} is not a DSE4 table", table.display())));
+    }
+    let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
+    let rows = u64::from_le_bytes(data[8..16].try_into().unwrap());
+    let head_dim = u32::from_le_bytes(data[16..20].try_into().unwrap());
+    if version != DSE4_VERSION
+        || rows != DSE4_ROWS
+        || head_dim != DSE4_HEAD_DIM
+        || data.len() as u64 != DSE4_FILE_BYTES
+    {
+        return Err(fail(format!(
+            "{} is not the published DSE4 v3 table (v{version}, {rows} rows, dim {head_dim})",
+            table.display()
+        )));
+    }
+
+    let name = table
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| fail("DSE4 table has no file name"))?;
+
+    let mut desc = ds4_host_ple {
+        root: std::ptr::null(),
+        version: DSE4_VERSION,
+        row_stride: DSE4_ROW_BYTES,
+        usable_rows: DSE4_ROWS,
+        padded_rows: DSE4_ROWS,
+        vocab: VOCAB,
+        eos: EOS,
+        multipliers: QWEN4_MULTIPLIERS,
+        head_vocab: QWEN4_HEAD_VOCAB,
+        head_offset: DSE4_HEAD_OFFSETS,
+        scale_bits: 0,
+        workers,
+        cache_bytes: u64::from(cache_mb) << 20,
+        parts: [ds4_host_ple_part::default(); PARTS],
+        files: [ds4_host_ple_file {
+            name: std::ptr::null(),
+            bytes: 0,
+        }; FILES],
+    };
+    // One logical part: the rows are one contiguous table behind the header.
+    desc.parts[0] = ds4_host_ple_part {
+        row_start: 0,
+        rows: DSE4_ROWS,
+        offset: DSE4_HEADER,
+        file: 0,
+        reserved: 0,
+    };
+    desc.files[0].bytes = DSE4_FILE_BYTES;
+    let root = CString::new(root.as_os_str().as_encoded_bytes()).map_err(fail)?;
+    Ok(Sidecar {
+        root,
+        names: vec![CString::new(name).map_err(fail)?],
+        desc,
+    })
+}
+
+/// The table beside the model (or the only `*.engram4` in `DS4_QWEN_PLE_DIR`).
+fn find_dse4(root: &Path, model_path: &Path) -> Result<PathBuf, Error> {
+    let name = model_path
+        .file_stem()
+        .map(|stem| format!("{}{}", stem.to_string_lossy(), DSE4_SUFFIX))
+        .unwrap_or_default();
+    let direct = root.join(&name);
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    let mut found = Vec::new();
+    let entries = std::fs::read_dir(root)
+        .map_err(|e| fail(format!("{}: {e}", root.display())))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("engram4") {
+            found.push(path);
+        }
+    }
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => Err(fail(format!(
+            "no *{} table beside the model (looked in {})",
+            DSE4_SUFFIX,
+            root.display()
+        ))),
+        _ => Err(fail(format!(
+            "several .engram4 tables in {}; name the one beside the model",
+            root.display()
+        ))),
+    }
+}
+
+/// The published per-head offsets: contiguous cumulative sums of
+/// [`QWEN4_HEAD_VOCAB`] (`ple.ngram_heads_offsets` in the artifact).
+const DSE4_HEAD_OFFSETS: [u64; HEADS] = {
+    let mut offsets = [0u64; HEADS];
+    let mut i = 1;
+    while i < HEADS {
+        offsets[i] = offsets[i - 1] + QWEN4_HEAD_VOCAB[i - 1];
+        i += 1;
+    }
+    offsets
+};
+
 /// `DS4_QWEN_PLE_CACHE_MB` as C hosts read it: every MiB figure from the
 /// 512 MiB floor up, else 2048 with the warning to print. A value above the
 /// sidecar's size is how a host asks for the whole table.

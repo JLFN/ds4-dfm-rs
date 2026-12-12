@@ -153,6 +153,13 @@ pub enum Variant {
     /// separate VQ8 release; hVQ is the only refit this family ships.
     #[allow(non_camel_case_types)]
     Qwen4_35B_Hvq = 30,
+    /// The same graph as `Qwen4_35B` with the YoungAi `qwen4` artifact
+    /// contract: one DQVL v4 expert blob per block, quantized MTP under
+    /// `mtp.*`, and the `qwen4.*` metadata key set. The architecture string
+    /// and tensor names differ from the llama.cpp artifact, so the variant
+    /// is also a different route (`ArchRoute::Qwen4Select`).
+    #[allow(non_camel_case_types)]
+    Qwen4_35B_1bit = 31,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -396,6 +403,9 @@ pub enum ArchRoute {
     /// `qwen4exp` names two artifacts with one architecture string;
     /// `select_qwen4exp_variant` reads block_count/expert_count and picks.
     Qwen4ExpSelect,
+    /// The YoungAi `qwen4` artifact: one DQVL v4 blob per block. The route
+    /// reads `qwen4.block_count`/`qwen4.expert_count` and the recipe word.
+    Qwen4Select,
     Fixed(Variant),
     Unsupported,
 }
@@ -410,6 +420,7 @@ pub fn route_architecture(arch: Option<&[u8]>) -> ArchRoute {
         Some(b"motif3") => ArchRoute::Fixed(Variant::Motif3),
         Some(b"dots3note") | Some(b"dots3-note") => ArchRoute::Fixed(Variant::Dots3NotePrev),
         Some(b"qwen4exp") => ArchRoute::Qwen4ExpSelect,
+        Some(b"qwen4") => ArchRoute::Qwen4Select,
         Some(b"glm5-next") => ArchRoute::Fixed(Variant::Glm53Flash),
         Some(b"glm5_next") => ArchRoute::Fixed(Variant::Glm53FlashVq),
         Some(b"k2-horizon") => ArchRoute::Fixed(Variant::K2Horizon375B),
@@ -446,6 +457,7 @@ pub fn shape_for_variant(v: Variant) -> Shape {
         Variant::Qwen38FlashNext => SHAPE_QWEN38_FLASH_NEXT,
         Variant::Qwen4_35B => SHAPE_QWEN4_35B,
         Variant::Qwen4_35B_Hvq => SHAPE_QWEN4_35B_HVQ,
+        Variant::Qwen4_35B_1bit => SHAPE_QWEN4_35B_1BIT,
         Variant::Glm53Flash => SHAPE_GLM53_FLASH,
         Variant::Glm53FlashVq => SHAPE_GLM53_VQ,
         Variant::K2Horizon375B => SHAPE_K2_HORIZON_375B,
@@ -475,6 +487,7 @@ fn arch_dump_name(route: ArchRoute) -> &'static str {
     match route {
         ArchRoute::DeepSeekSelect => "deepseek-select",
         ArchRoute::Qwen4ExpSelect => "qwen4exp-select",
+        ArchRoute::Qwen4Select => "qwen4-select",
         ArchRoute::Fixed(v) => shape_for_variant(v).name,
         ArchRoute::Unsupported => "unsupported",
     }
@@ -1210,6 +1223,15 @@ pub const SHAPE_QWEN4_35B: Shape = Shape {
 pub const SHAPE_QWEN4_35B_HVQ: Shape = Shape {
     name: "Qwen4-35B-A3B-hVQ",
     variant: Variant::Qwen4_35B_Hvq,
+    ..SHAPE_QWEN4_35B
+};
+
+/// Qwen4-35B-A3B 1-bit VQ (YoungAi `qianwen`): the same geometry and graph,
+/// with the routed experts in one DQVL v4 blob per block, an IQ4_NL PLE
+/// table and a quantized `mtp.0` block. Only the artifact contract differs.
+pub const SHAPE_QWEN4_35B_1BIT: Shape = Shape {
+    name: "Qwen4-35B-A3B-1bit",
+    variant: Variant::Qwen4_35B_1bit,
     ..SHAPE_QWEN4_35B
 };
 

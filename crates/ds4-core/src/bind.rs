@@ -1016,6 +1016,9 @@ pub fn bind_names(shape: &Shape) -> Vec<BindName> {
                 bind_glm53_layer(&mut out, shape, il);
             }
         }
+        ModelFamily::Qwen4 if shape.variant == Variant::Qwen4_35B_1bit => {
+            return crate::qwen4_35b_1bit::bind::bind_names(shape)
+        }
         ModelFamily::Qwen4 => return crate::qwen4_35b::bind::bind_names(shape),
         ModelFamily::Qwen4Exp => {
             req(&mut out, "token_embd.weight");

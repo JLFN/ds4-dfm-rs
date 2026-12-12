@@ -1868,6 +1868,7 @@ impl ServingCaps {
             Variant::Qwen38FlashNext => "qwen4exp",
             Variant::Qwen4_35B => "qwen4exp-35b",
             Variant::Qwen4_35B_Hvq => "qwen4exp-35b-hvq",
+            Variant::Qwen4_35B_1bit => "qwen4-35b-1bit",
             Variant::Glm53Flash => "glm5-next",
             Variant::Glm53FlashVq => "GLM-5.3-Flash-VQ",
             Variant::Ling31FlashVq => "ling31_vq",

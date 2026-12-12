@@ -1591,13 +1591,18 @@ int ds4_gpu_qwen4exp_ple_conv_tensor(
         uint32_t                rows,
         uint32_t                width,
         uint32_t                kernel_size,
-        uint32_t                dilation);
+        uint32_t                dilation,
+        uint32_t                weight_type);
 
 /* Qwen3.8 Gated DeltaNet stages. The convolution cache is channel-major
  * [conv_dim, kernel_size] (four slots in the production model), matching the
  * official cache representation. The recurrent state is F32
  * [value_heads, head_dim, head_dim] and is updated in place in token order.
  * Control conversion accepts beta==b and g==a for scratch reuse. */
+/* GGUF tensor ids the Qwen4 depthwise convolution accepts for its weight
+ * table: the 3.8/35B artifacts store BF16, the YoungAi `qwen4` artifact F32. */
+#include "ds4_tensor_ids.h"
+
 int ds4_gpu_qwen4exp_gdn_conv_tensor(
         ds4_gpu_tensor       *out,
         ds4_gpu_tensor       *state,
@@ -1607,7 +1612,8 @@ int ds4_gpu_qwen4exp_gdn_conv_tensor(
         uint64_t                weight_offset,
         uint32_t                rows,
         uint32_t                width,
-        uint32_t                kernel_size);
+        uint32_t                kernel_size,
+        uint32_t                weight_type);
 
 int ds4_gpu_qwen4exp_gdn_controls_tensor(
         ds4_gpu_tensor       *beta,
@@ -1659,7 +1665,8 @@ int ds4_gpu_qwen4exp_gdn_conv_checkpoint_tensor(
         uint64_t                weight_offset,
         uint32_t                rows,
         uint32_t                width,
-        uint32_t                kernel_size);
+        uint32_t                kernel_size,
+        uint32_t                weight_type);
 
 int ds4_gpu_qwen4exp_ple_conv_checkpoint_tensor(
         ds4_gpu_tensor       *out,
@@ -1673,7 +1680,8 @@ int ds4_gpu_qwen4exp_ple_conv_checkpoint_tensor(
         uint32_t                rows,
         uint32_t                width,
         uint32_t                kernel_size,
-        uint32_t                dilation);
+        uint32_t                dilation,
+        uint32_t                weight_type);
 
 int ds4_gpu_qwen4exp_gdn_recurrent_bank2_tensor(
         ds4_gpu_tensor       *out0,

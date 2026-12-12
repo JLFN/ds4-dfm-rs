@@ -189,6 +189,24 @@ pub fn route_architecture_gguf(g: &GgufFile) -> ArchRoute {
                 _ => ArchRoute::Unsupported,
             }
         }
+        ArchRoute::Qwen4Select => {
+            // The YoungAi artifact publishes `qwen4.*` keys and says which
+            // expert encoding it carries in `qwen4.recipe`
+            // (core_validate_qwen4.c:46-88). Only the DQVL v4 route exists.
+            let recipe = g.get_string("qwen4.recipe").unwrap_or_default();
+            let recipe = std::str::from_utf8(recipe).unwrap_or_default();
+            let routed_vq4 = recipe
+                .split_whitespace()
+                .any(|w| w.starts_with("routed=vq4"));
+            match (
+                g.get_u32("qwen4.block_count"),
+                g.get_u32("qwen4.expert_count"),
+                routed_vq4,
+            ) {
+                (Some(40), Some(256), true) => ArchRoute::Fixed(Variant::Qwen4_35B_1bit),
+                _ => ArchRoute::Unsupported,
+            }
+        }
         other => other,
     }
 }
@@ -197,6 +215,7 @@ pub fn identify_file(g: &GgufFile) -> Result<Identified, IdentifyError> {
     let architecture = g.get_string("general.architecture").map(|s| s.to_vec());
     let shape = match route_architecture_gguf(g) {
         ArchRoute::Qwen4ExpSelect => unreachable!("resolved by route_architecture_gguf"),
+        ArchRoute::Qwen4Select => unreachable!("resolved by route_architecture_gguf"),
         ArchRoute::DeepSeekSelect => {
             let dims = deepseek_dims(g)?;
             select_shape_from_metadata(&dims).ok_or(IdentifyError::UnsupportedShape)?
@@ -210,6 +229,10 @@ pub fn identify_file(g: &GgufFile) -> Result<Identified, IdentifyError> {
     };
     if shape.family == crate::ModelFamily::Qwen4 && shape.variant == Variant::Qwen4_35B_Hvq {
         crate::qwen4_35b::metadata::validate_hvq(g, &shape)
+            .map_err(|e| IdentifyError::Artifact(e.token()))?;
+    }
+    if shape.family == crate::ModelFamily::Qwen4 && shape.variant == Variant::Qwen4_35B_1bit {
+        crate::qwen4_35b_1bit::metadata::validate(g, &shape)
             .map_err(|e| IdentifyError::Artifact(e.token()))?;
     }
     if shape.family == crate::ModelFamily::Hy4 {

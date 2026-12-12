@@ -1239,6 +1239,7 @@ mod tests {
             Variant::K2HorizonVq,
             Variant::Qwen4_35B,
             Variant::Qwen4_35B_Hvq,
+            Variant::Qwen4_35B_1bit,
         ];
         // Gemma-4 VQ has no forward in this tree yet and declares no serving
         // lane; it joins this sweep when the engine lands.
@@ -1274,7 +1275,8 @@ mod tests {
                 | Variant::Ernie55FlashPreviewVq
                 | Variant::K2HorizonVq
                 | Variant::Qwen4_35B
-                | Variant::Qwen4_35B_Hvq => {}
+                | Variant::Qwen4_35B_Hvq
+                | Variant::Qwen4_35B_1bit => {}
             }
         }
         all

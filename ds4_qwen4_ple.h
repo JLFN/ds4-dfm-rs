@@ -29,6 +29,11 @@ static inline bool ds4_qwen4_ple_layout_row_dim(
     uint32_t dim = 0;
     if (layout->format_version == 2u) {
         dim = layout->row_stride_bytes;
+    } else if (layout->format_version == 3u &&
+               layout->row_stride_bytes % 66u == 0u) {
+        /* YoungAi DSE4 v3: one 66-byte IQ4_NL block per 128 values
+         * (`src/common/ds4_engram4.h:40,166-170`). */
+        dim = (layout->row_stride_bytes / 66u) * 128u;
     } else if (layout->format_version == 1u &&
                (layout->row_stride_bytes & 1u) == 0u) {
         dim = layout->row_stride_bytes / 2u;

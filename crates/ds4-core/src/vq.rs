@@ -1,5 +1,5 @@
-//! DeepSeek V4.1 VQ expert-blob decode: `DQVL` container, `DQVQ` v2 and
-//! `DQV3` v3 payloads.
+//! DeepSeek V4.1 VQ expert-blob decode: `DQVL` container, `DQVQ` v2,
+//! `DQV3` v3 and `DQV4` v4 payloads.
 //!
 //! Source of truth is the C engine at `/data/YoungAi` (commit 3946dbc), and
 //! every field below cites it:
@@ -27,9 +27,12 @@ pub const BLOB_MAGIC: u32 = 0x4C56_5144;
 pub const MAT_MAGIC: u32 = 0x5156_5144;
 /// `DS4VQ_MAT3_MAGIC` 'DQV3', the v3 payload (`vq_fmt.h:19`).
 pub const MAT3_MAGIC: u32 = 0x3356_5144;
+/// `DS4VQ_MAT4_MAGIC` 'DQV4', the v4 payload: `dim=4` per-expert f16
+/// codebook plus a per-row LE bitstream (`vq_fmt.h:21`).
+pub const MAT4_MAGIC: u32 = 0x3456_5144;
 /// Accepted container versions, inclusive (`vq_fmt.h:19-20`).
 pub const BLOB_VER_MIN: u32 = 2;
-pub const BLOB_VER_MAX: u32 = 3;
+pub const BLOB_VER_MAX: u32 = 4;
 /// The v3 main stream is always 12 bits; the 13th lives in the plane
 /// (`cuda_vq_row.inc.cu:34`).
 pub const V3_MAIN_BITS: u32 = 12;
@@ -38,8 +41,9 @@ pub const V3_MAIN_BITS: u32 = 12;
 pub const V3_FLAG_E4M3: u32 = 1;
 pub const V3_FLAG_PLANE: u32 = 2;
 /// The V4.1 recipe is vq8; the device open rejects any other dim
-/// (`cuda_vq_row.inc.cu:31`).
+/// (`cuda_vq_row.inc.cu:31`). Qwen4 v4 is vq4 (`qwen4_to_gguf_vq4.inc.c:35`).
 pub const VQ_DIM: u16 = 8;
+pub const VQ4_DIM: u16 = 4;
 /// Payload header bytes: magic, dim, nc, rows, cols (`vq_fmt.h:57`).
 const V2_HEADER: usize = 16;
 /// v3 payload header bytes: the v2 header plus flags, mnb and cb_off
@@ -201,6 +205,12 @@ pub struct VqMatrix<'a> {
     /// The 13th-bit plane, when the layer carries one.
     plane: Option<&'a [u8]>,
     v3: bool,
+    /// v4 keeps its codebook per expert and its stream per row
+    /// (`qwen4_to_gguf_vq4.inc.c:1-56`); `dim` is 4 there, 8 in v2/v3.
+    v4: bool,
+    /// v4 index bytes per row.
+    row_stride: usize,
+    pub dim: u32,
     pub nc: u32,
     pub nbit: u32,
     pub rows: u32,
@@ -231,9 +241,10 @@ impl<'a> VqMatrix<'a> {
         }
         let pay = &blob[off..];
         let magic = u32_le(pay, 0);
-        let v3 = match magic {
-            MAT_MAGIC => false,
-            MAT3_MAGIC => true,
+        let (v3, v4) = match magic {
+            MAT_MAGIC => (false, false),
+            MAT3_MAGIC => (true, false),
+            MAT4_MAGIC => (false, true),
             _ => return Err(VqError::BadPayloadMagic),
         };
         let dim = u16_le(pay, 4);
@@ -243,11 +254,60 @@ impl<'a> VqMatrix<'a> {
         if p_rows != rows || p_cols != cols {
             return Err(VqError::BadShape);
         }
-        if dim != VQ_DIM {
+        let expected_dim = if v4 { VQ4_DIM } else { VQ_DIM };
+        if dim != expected_dim {
             return Err(VqError::BadDim(dim));
         }
-        // Index width from the codebook word count, the same rule as the
-        // quantizer's `vq_nbits()` (`vq_fmt.h:71`).
+        let dim32 = u32::from(dim);
+        let mut out = VqMatrix {
+            codebook: &[],
+            gains: &[],
+            stream: &[],
+            plane: None,
+            v3,
+            v4,
+            dim: dim32,
+            nc,
+            nbit: 0,
+            rows,
+            cols,
+            row_stride: 0,
+        };
+        if v4 {
+            // DQV4 (`qwen4_to_gguf_vq4.inc.c:1-56`): 32-byte header, then a
+            // codebook at `cb_off`, then one `u16 gain + brow bytes` record
+            // per row. The index width comes from the payload, not from
+            // `nc`: the quantizer writes 9 or 10 bits for 512/1024 words.
+            let flags = u32_le(pay, 16);
+            let nbit = u32_le(pay, 20);
+            let cb_off = u64_le(pay, 24) as usize;
+            if flags != 0 || !(8..=12).contains(&nbit) || (1u32 << nbit) < nc {
+                return Err(VqError::BadFlags);
+            }
+            let cb_len = nc as usize * usize::from(dim) * 2;
+            if cb_off + cb_len > blob.len() {
+                return Err(VqError::Truncated);
+            }
+            let nidx_row = cols / dim32;
+            let brow = ((nidx_row * nbit + 7) / 8) as usize;
+            // The payload body is all row gains first, then all index rows
+            // (`qwen4_to_gguf_vq4.inc.c:119-121`), not interleaved.
+            let gains_len = rows as usize * 2;
+            let stream_len = rows as usize * brow;
+            let tail = &pay[V3_HEADER..];
+            if tail.len() < gains_len + stream_len + 4 {
+                return Err(VqError::Truncated);
+            }
+            out.codebook = &blob[cb_off..cb_off + cb_len];
+            out.nbit = nbit;
+            out.row_stride = brow;
+            out.gains = &tail[..gains_len];
+            out.stream = &tail[gains_len..gains_len + stream_len + 4];
+            return Ok(out);
+        }
+        // v2 and v3 number indices across the row with `ceil(log2(nc))`
+        // (`vq_fmt.h:71`) or a fixed 12-bit field plus a plane
+        // (`cuda_vq_row.inc.cu:199-203`).
         let mut nbit = 0u32;
         while (1u32 << nbit) < nc {
             nbit += 1;
@@ -255,18 +315,8 @@ impl<'a> VqMatrix<'a> {
         if nbit < 1 {
             nbit = 1;
         }
-        let nidx_row = cols / u32::from(VQ_DIM);
-        let mut out = VqMatrix {
-            codebook: &[],
-            gains: &[],
-            stream: &[],
-            plane: None,
-            v3,
-            nc,
-            nbit,
-            rows,
-            cols,
-        };
+        out.nbit = nbit;
+        let nidx_row = cols / dim32;
         if v3 {
             let flags = u32_le(pay, 16);
             let mnb = u32_le(pay, 20);
@@ -332,22 +382,31 @@ impl<'a> VqMatrix<'a> {
     }
 
     /// Gain for a row: the payload's f16, as the C decode uses it
-    /// (`vq_fmt.h:77`).
+    /// (`vq_fmt.h:77`). v4 stores it at the head of the row record.
     pub fn gain(&self, row: usize) -> f32 {
         f16_to_f32(u16_le(self.gains, row * 2))
     }
 
-    /// Index of the `i`th group of 8 columns in `row`.
+    /// Index of the `i`th group of columns in `row`.
     ///
     /// v2 reads `ceil(log2(nc))` bits little-endian out of a 3-byte window
     /// (`vq_fmt.h:71-80`); its bit positions are numbered across the whole
     /// matrix, not per row. v3 reads a fixed 12-bit main field from the row's
     /// own span and takes the 13th bit from the plane
-    /// (`cuda_vq_row.inc.cu:199-203`).
+    /// (`cuda_vq_row.inc.cu:199-203`). v4 reads `nbit` bits per index from
+    /// the row record, after its `u16` gain.
     pub fn index(&self, row: usize, i: usize) -> u32 {
-        let nidx_row = (self.cols / u32::from(VQ_DIM)) as usize;
+        let nidx_row = (self.cols / self.dim) as usize;
+        let nbit = self.nbit as usize;
+        if self.v4 {
+            let row_stream = &self.stream[row * self.row_stride..];
+            let bit = i * nbit;
+            let w = u32::from(row_stream[bit >> 3])
+                | u32::from(row_stream[(bit >> 3) + 1]) << 8
+                | u32::from(row_stream[(bit >> 3) + 2]) << 16;
+            return (w >> (bit & 7)) & ((1u32 << nbit) - 1);
+        }
         if !self.v3 {
-            let nbit = self.nbit as usize;
             let gi = row * nidx_row + i;
             if nbit == 8 {
                 return u32::from(self.stream[gi]);
@@ -378,7 +437,8 @@ impl<'a> VqMatrix<'a> {
         v
     }
 
-    /// The `nc * 8` codebook entries as f32: f16 words in v2, E4M3 bytes in v3.
+    /// The codebook entries as f32: f16 words in v2/v4, E4M3 bytes in v3.
+    /// Only the first `dim` lanes are meaningful.
     pub fn codebook_word(&self, idx: usize) -> [f32; 8] {
         let mut c = [0f32; 8];
         if self.v3 {
@@ -386,8 +446,9 @@ impl<'a> VqMatrix<'a> {
                 *slot = e4m3fn_to_f32(self.codebook[idx * 8 + d]);
             }
         } else {
-            for (d, slot) in c.iter_mut().enumerate() {
-                *slot = f16_to_f32(u16_le(self.codebook, idx * 16 + d * 2));
+            let dim = self.dim as usize;
+            for (d, slot) in c.iter_mut().take(dim).enumerate() {
+                *slot = f16_to_f32(u16_le(self.codebook, idx * dim * 2 + d * 2));
             }
         }
         c
@@ -398,8 +459,8 @@ impl<'a> VqMatrix<'a> {
     /// `gov` (a per-row f32 gain from `gr_Lnn.bin`), which replaces the
     /// payload's f16 gain when present (`cuda_vq_row.inc.cu:19,248`).
     pub fn dequant_f32(&self, gain_override: Option<&[f32]>) -> Vec<f32> {
-        let dim = usize::from(VQ_DIM);
-        let nidx_row = (self.cols / u32::from(VQ_DIM)) as usize;
+        let dim = self.dim as usize;
+        let nidx_row = (self.cols / self.dim) as usize;
         let cols = self.cols as usize;
         let mut out = vec![0f32; self.rows as usize * cols];
         for r in 0..self.rows as usize {

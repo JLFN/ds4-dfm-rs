@@ -1284,7 +1284,7 @@ static void store_build_decode_table(ds4_ple_store *store) {
 static bool store_open_files(ds4_ple_store *store, const char *root,
                              bool prefer_direct, char *error,
                              size_t error_size) {
-    for (uint32_t i = 0; i < DS4_PLE_N_PHYSICAL_FILES; i++) {
+    for (uint32_t i = 0; i < store->layout.physical_file_count; i++) {
         ds4_ple_physical_file *file = &store->physical[i];
         char *path = path_join(root, file->path);
         if (!path)
@@ -1529,6 +1529,14 @@ static void *cache_worker(void *opaque) {
             got = pread(store->physical[file_index].fd, data,
                         DS4_PLE_PAGE_BYTES, (off_t)page_offset);
         } while (got < 0 && errno == EINTR);
+        /* A DSE4 file ends on a partial page; the rest of the slot is
+         * defined as zero beyond EOF so the row view stays bounded. */
+        if (got >= 0 && (uint64_t)got < DS4_PLE_PAGE_BYTES &&
+            page_offset + (uint64_t)got ==
+                store->physical[file_index].file_bytes) {
+            memset(data + got, 0, DS4_PLE_PAGE_BYTES - (size_t)got);
+            got = (ssize_t)DS4_PLE_PAGE_BYTES;
+        }
         const uint64_t read_finished =
             store->latency_stats ? ple_now_ns() : 0;
         const uint64_t read_elapsed =
@@ -1587,7 +1595,7 @@ static bool resolve_row(ds4_ple_store *store, uint64_t global_row,
                          " is outside the usable vocabulary",
                          global_row);
     uint32_t low = 0;
-    uint32_t high = DS4_PLE_N_LOGICAL_PARTS;
+    uint32_t high = store->layout.logical_part_count;
     while (low + 1u < high) {
         const uint32_t mid = low + (high - low) / 2u;
         if (store->logical[mid].global_row_start <= global_row)
@@ -1869,10 +1877,19 @@ ds4_ple_store *ds4_ple_store_open_host(
         ple_error(error, error_size, "PLE host descriptor has no root");
         return NULL;
     }
-    const bool fp8 = host->version == 2u;
+    /* v1 stores BF16 rows, v2 FP8 bytes, v3 the YoungAi DSE4 v3 table: one
+     * IQ4_NL block of 128 values plus an f16 scale, 66 bytes
+     * (`src/common/ds4_engram4.h:21-40,166-170`). */
     uint32_t row_dim = 0;
-    if (fp8) {
+    if (host->version == 2u) {
         row_dim = host->row_stride;
+    } else if (host->version == 3u) {
+        if (host->row_stride % 66u != 0u) {
+            ple_error(error, error_size,
+                      "PLE DSE4 stride is not 66 bytes per 128 values");
+            return NULL;
+        }
+        row_dim = (host->row_stride / 66u) * 128u;
     } else if (host->version == 1u && (host->row_stride & 1u) == 0u) {
         row_dim = host->row_stride / 2u;
     }
@@ -1905,12 +1922,17 @@ ds4_ple_store *ds4_ple_store_open_host(
         return NULL;
     }
 
+    uint32_t nfiles = 0;
     for (uint32_t i = 0; i < DS4_PLE_N_PHYSICAL_FILES; i++) {
         const ds4_host_ple_file *src = &host->files[i];
+        /* Trailing slots stay empty for a single-file sidecar (DSE4). */
+        if (!src->name || !src->name[0]) break;
         ds4_ple_physical_file *file = &store->physical[i];
+        /* The DSE4 table ends on a partial page (32 + rows*66 bytes); its
+         * last read is short and zero-filled by the worker. */
         if (!path_is_safe_relative(src->name) ||
             strlen(src->name) >= DS4_PLE_PATH_CAP || src->bytes == 0 ||
-            src->bytes % DS4_PLE_PAGE_BYTES != 0) {
+            (host->version != 3u && src->bytes % DS4_PLE_PAGE_BYTES != 0)) {
             ple_error(error, error_size, "PLE host file %u is invalid", i);
             store_destroy(store);
             return NULL;
@@ -1919,17 +1941,29 @@ ds4_ple_store *ds4_ple_store_open_host(
         file->file_bytes = src->bytes;
         strcpy(file->path, src->name);
         layout->total_file_bytes += src->bytes;
+        nfiles = i + 1u;
     }
+    if (nfiles == 0u) {
+        ple_error(error, error_size, "PLE host descriptor has no files");
+        store_destroy(store);
+        return NULL;
+    }
+    layout->physical_file_count = nfiles;
 
-    /* Rows run contiguously from 0; each part lies inside its file. */
+    /* Rows run contiguously from 0; each part lies inside its file. A
+     * single-file sidecar carries one part and leaves the rest empty. */
     uint64_t cursor = 0;
+    uint32_t nparts = 0;
     for (uint32_t i = 0; i < DS4_PLE_N_LOGICAL_PARTS; i++) {
         const ds4_host_ple_part *src = &host->parts[i];
         ds4_ple_logical_part *part = &store->logical[i];
-        const bool inside = src->file < DS4_PLE_N_PHYSICAL_FILES && src->rows > 0 &&
+        if (src->rows == 0) break;
+        const bool aligned = host->version == 3u ||
+            src->offset % DS4_PLE_PAGE_BYTES == 0;
+        const bool inside = src->file < nfiles && src->rows > 0 &&
             src->rows <= UINT64_MAX - cursor &&
             src->rows <= UINT64_MAX / host->row_stride &&
-            src->offset % DS4_PLE_PAGE_BYTES == 0 &&
+            aligned &&
             src->offset <= host->files[src->file].bytes &&
             src->rows * host->row_stride <= host->files[src->file].bytes - src->offset;
         if (src->row_start != cursor || !inside) {
@@ -1947,7 +1981,9 @@ ds4_ple_store *ds4_ple_store_open_host(
         part->payload_bytes = src->rows * host->row_stride;
         strcpy(part->physical_file, host->files[src->file].name);
         cursor += src->rows;
+        nparts = i + 1u;
     }
+    layout->logical_part_count = nparts;
     if (cursor != host->padded_rows || host->usable_rows > cursor ||
         cursor > UINT64_MAX / host->row_stride) {
         ple_error(error, error_size, "PLE host rows do not cover the vocabulary");
@@ -1956,7 +1992,7 @@ ds4_ple_store *ds4_ple_store_open_host(
     }
     layout->total_payload_bytes = cursor * host->row_stride;
 
-    if (fp8) {
+    if (host->version == 2u) {
         store->scale_bits = (uint16_t)host->scale_bits;
         store_build_decode_table(store);
     }

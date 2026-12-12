@@ -3,6 +3,8 @@
 #include "../ds4_qwen4_ple.h"
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
 
 #include <errno.h>
 #include <inttypes.h>
@@ -44,6 +46,7 @@ struct ds4_qwen4_ple_cuda {
     size_t cache_bytes;
     uint32_t row_stride_bytes;
     uint32_t row_dim;
+    uint32_t format; /* layout->format_version: 1 BF16, 2 FP8, 3 DSE4 IQ4_NL */
     uint16_t *decode_table;
     bool registered;
     ds4_qwen4_ple_cuda_stats stats;
@@ -126,6 +129,48 @@ __global__ static void qwen4_ple_fp8_gather_kernel(
     }
 }
 
+
+/* YoungAi DSE4 v3: one 128-value IQ4_NL block per row, 66 bytes
+ * (`src/common/ds4_engram4.h:40,166-170`). Values are the 16-entry signed
+ * table scaled by the row's f16 factor; the gather emits BF16 like the
+ * BF16 and FP8 paths, and the apply promotes to f32 unchanged. */
+__device__ static const int8_t qwen4_ple_iq4nl_kv[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+__global__ static void qwen4_ple_iq4nl_gather_kernel(
+        const ds4_ple_cuda_row *rows,
+        uint16_t *output,
+        size_t row_count,
+        uint32_t row_dim) {
+    const size_t row = (size_t)blockIdx.x;
+    if (row >= row_count || row_dim != 128u) {
+        return;
+    }
+    const ds4_ple_cuda_row descriptor = rows[row];
+    uint8_t buf[66];
+    for (uint32_t i = 0; i < 66u; i++) {
+        buf[i] = i < descriptor.first_bytes
+            ? descriptor.first[i]
+            : descriptor.second[i - descriptor.first_bytes];
+    }
+    const uint16_t d16 = (uint16_t)buf[0] | ((uint16_t)buf[1] << 8);
+    const __half h = __ushort_as_half(d16);
+    const float scale = __half2float(h);
+    const bool finite = (d16 & 0x8000u) == 0u && (d16 & 0x7FFFu) != 0u &&
+                        (d16 & 0x7C00u) != 0x7C00u;
+    for (uint32_t column = threadIdx.x; column < row_dim; column += blockDim.x) {
+        uint16_t out = 0;
+        if (finite) {
+            const uint8_t v = buf[2u + (column >> 1)];
+            const uint8_t nib = (column & 1u) ? (uint8_t)(v >> 4) : (uint8_t)(v & 0x0Fu);
+            const float value = (float)qwen4_ple_iq4nl_kv[nib] * scale;
+            const __nv_bfloat16 bf = __float2bfloat16_rn(value);
+            memcpy(&out, &bf, sizeof out);
+        }
+        output[row * row_dim + column] = out;
+    }
+}
 static size_t ple_tile_rows(void) {
     static size_t rows = 0;
     if (rows == 0) {
@@ -185,13 +230,16 @@ static bool describe_row(
         ds4_ple_cuda_row *descriptor,
         char *error,
         size_t error_size) {
+    /* BF16/FP8 rows are even-byte; DSE4 v3 rows are 66 bytes but the page
+     * split can land on any byte. */
+    const bool even_rows = context->format != 3u;
     if (view->segment_count < 1u ||
         view->segment_count > 2u ||
         view->segment_bytes[0] == 0u ||
-        (view->segment_bytes[0] & 1u) != 0u ||
+        (even_rows && (view->segment_bytes[0] & 1u) != 0u) ||
         (view->segment_count == 2u &&
          (view->segment_bytes[1] == 0u ||
-          (view->segment_bytes[1] & 1u) != 0u)) ||
+          (even_rows && (view->segment_bytes[1] & 1u) != 0u))) ||
         view->segment_bytes[0] +
                 (view->segment_count == 2u
                      ? view->segment_bytes[1]
@@ -326,6 +374,7 @@ ds4_qwen4_ple_cuda *ds4_qwen4_ple_cuda_create(
     context->cache_bytes = cache_bytes;
     context->row_stride_bytes = layout->row_stride_bytes;
     context->row_dim = row_dim;
+    context->format = layout->format_version;
     const uint16_t *table = ds4_ple_store_decode_table(store);
     if (table) {
         const size_t bytes = DS4_PLE_FP8_CODES * sizeof(uint16_t);
@@ -491,7 +540,13 @@ bool ds4_qwen4_ple_cuda_gather(
             tile_rows * sizeof(*descriptors),
             cudaMemcpyHostToDevice, stream);
         if (status == cudaSuccess) {
-            if (context->decode_table) {
+            if (context->format == 3u) {
+                qwen4_ple_iq4nl_gather_kernel<<<
+                    (uint32_t)tile_rows, 128u, 0, stream>>>(
+                    device_descriptors,
+                    (uint16_t *)device_output + emitted * context->row_dim,
+                    tile_rows, context->row_dim);
+            } else if (context->decode_table) {
                 qwen4_ple_fp8_gather_kernel<<<
                     (uint32_t)tile_rows, 128u, 0, stream>>>(
                     device_descriptors, context->decode_table,

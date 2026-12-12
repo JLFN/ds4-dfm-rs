@@ -187,7 +187,7 @@ static void read_resident_embedding(const ds4_model *resident_model,
                 "resident PLE tensor name fits");
         parts[part] = model_find_tensor(resident_model, name);
         REQUIRE(parts[part] != NULL, "resident BF16 PLE tensor exists");
-        REQUIRE(parts[part]->type == DS4_TENSOR_BF16 &&
+        REQUIRE(parts[part]->type == DS4_GPU_WEIGHT_BF16 &&
                     parts[part]->ndim == 2u &&
                     parts[part]->dim[0] == DS4_PLE_ROW_DIM,
                 "resident PLE tensor has BF16 row-major layout");
@@ -295,7 +295,7 @@ static void run_gpu_ple_forward(
     REQUIRE(ds4_gpu_qwen4exp_ple_conv_tensor(
                 dconv, dstate, dconv_normed, fixture, fixture_bytes,
                 conv->abs_offset, PLE_TEST_ROWS, PLE_TEST_WIDTH,
-                PLE_TEST_KERNEL, PLE_TEST_DILATION),
+                PLE_TEST_KERNEL, PLE_TEST_DILATION, DS4_GPU_WEIGHT_BF16),
             "PLE dilated causal convolution");
     REQUIRE(ds4_gpu_add_tensor(doutput, dgated, dconv,
                                (uint32_t)hc_values),
@@ -324,7 +324,7 @@ int main(int argc, char **argv) {
     REQUIRE(ple->key_norm->type == DS4_TENSOR_F32 &&
             ple->query_norm->type == DS4_TENSOR_F32 &&
             ple->conv_norm->type == DS4_TENSOR_F32 &&
-            ple->conv->type == DS4_TENSOR_BF16,
+            ple->conv->type == DS4_GPU_WEIGHT_BF16,
             "published PLE numerical tensor policy");
 
     const ds4_tensor *sources[] = {

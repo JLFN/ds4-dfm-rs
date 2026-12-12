@@ -202,7 +202,7 @@ static void run_conv_chunks(ds4_gpu_tensor *out, ds4_gpu_tensor *state,
         REQUIRE(iv && ov, "GDN convolution chunk views");
         REQUIRE(ds4_gpu_qwen4exp_gdn_conv_tensor(
                     ov, state, iv, model_map, model_size, weight_offset,
-                    chunks[c], CONV_DIM, CONV_KERNEL),
+                    chunks[c], CONV_DIM, CONV_KERNEL, DS4_GPU_WEIGHT_BF16),
                 "GDN convolution chunk launch");
         ds4_gpu_tensor_free(ov);
         ds4_gpu_tensor_free(iv);
@@ -458,7 +458,7 @@ int main(void) {
                "GDN conv state upload");
     REQUIRE(ds4_gpu_qwen4exp_gdn_conv_tensor(
                 dconv_out, dconv_state, dconv_in, model_map, model_size,
-                conv_offset, ROWS, CONV_DIM, CONV_KERNEL),
+                conv_offset, ROWS, CONV_DIM, CONV_KERNEL, DS4_GPU_WEIGHT_BF16),
             "GDN full convolution launch");
     download_f32(dconv_out, conv_got, conv_count, "GDN conv output download");
     download_f32(dconv_state, conv_state_got, conv_state_count,
@@ -597,7 +597,7 @@ int main(void) {
 
     REQUIRE(!ds4_gpu_qwen4exp_gdn_conv_tensor(
                 dconv_in, dconv_state, dconv_in, model_map, model_size,
-                conv_offset, ROWS, CONV_DIM, CONV_KERNEL),
+                conv_offset, ROWS, CONV_DIM, CONV_KERNEL, DS4_GPU_WEIGHT_BF16),
             "GDN convolution rejects output/input alias");
     REQUIRE(!ds4_gpu_qwen4exp_gdn_recurrent_tensor(
                 dmixed, dstate, dmixed, dbeta, dg, ROWS, KEY_HEADS,
