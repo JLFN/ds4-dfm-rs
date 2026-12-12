@@ -663,6 +663,11 @@ fn qwen_image_inputs_normalize_across_all_three_surfaces() {
             generation_blocked(request, 6),
             Some("image input requires continuous runtime")
         );
+        // The 35B shares that lane, so the serial fallback refuses it alike.
+        assert_eq!(
+            generation_blocked(request, 29),
+            Some("image input requires continuous runtime")
+        );
         assert_eq!(generation_blocked(request, 7), None);
         assert_eq!(generation_blocked(request, 10), None);
         assert_eq!(generation_blocked(request, 11), None);

@@ -166,9 +166,32 @@ fn deepseek_dims(g: &GgufFile) -> Result<DeepSeekDims, IdentifyError> {
     Ok(d)
 }
 
+/// Resolve the architecture string against the GGUF header. `qwen4exp` needs
+/// more than its name: block_count and expert_count pick 3.8 or 35B.
+pub fn route_architecture_gguf(g: &GgufFile) -> ArchRoute {
+    match route_architecture(g.get_string("general.architecture")) {
+        ArchRoute::Qwen4ExpSelect => {
+            match (
+                g.get_u32("qwen4exp.block_count"),
+                g.get_u32("qwen4exp.expert_count"),
+            ) {
+                (Some(layers), Some(experts)) => {
+                    match crate::qwen4_35b::select_variant(layers, experts) {
+                        Some(v) => ArchRoute::Fixed(v),
+                        None => ArchRoute::Unsupported,
+                    }
+                }
+                _ => ArchRoute::Unsupported,
+            }
+        }
+        other => other,
+    }
+}
+
 pub fn identify_file(g: &GgufFile) -> Result<Identified, IdentifyError> {
     let architecture = g.get_string("general.architecture").map(|s| s.to_vec());
-    let shape = match route_architecture(architecture.as_deref()) {
+    let shape = match route_architecture_gguf(g) {
+        ArchRoute::Qwen4ExpSelect => unreachable!("resolved by route_architecture_gguf"),
         ArchRoute::DeepSeekSelect => {
             let dims = deepseek_dims(g)?;
             select_shape_from_metadata(&dims).ok_or(IdentifyError::UnsupportedShape)?

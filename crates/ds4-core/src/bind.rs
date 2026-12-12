@@ -177,7 +177,7 @@ pub fn dots3_layer_is_full_attention(shape: &Shape, il: u32) -> bool {
 
 /// C `ds4_qwen4exp_layer_is_full_attention`.
 pub fn qwen4exp_layer_is_full_attention(shape: &Shape, il: u32) -> bool {
-    shape.family == ModelFamily::Qwen4Exp
+    matches!(shape.family, ModelFamily::Qwen4Exp | ModelFamily::Qwen4)
         && il < shape.n_layer
         && shape.n_swa_period != 0
         && (il % shape.n_swa_period) == 3
@@ -1016,6 +1016,7 @@ pub fn bind_names(shape: &Shape) -> Vec<BindName> {
                 bind_glm53_layer(&mut out, shape, il);
             }
         }
+        ModelFamily::Qwen4 => return crate::qwen4_35b::bind::bind_names(shape),
         ModelFamily::Qwen4Exp => {
             req(&mut out, "token_embd.weight");
             req(&mut out, "output.weight");
@@ -1539,7 +1540,9 @@ pub fn variant_from_bind_name(s: &str) -> Option<Variant> {
         "motif3" => Some(Variant::Motif3),
         "exaone-moe" => Some(Variant::Kexaone236B),
         "dots3note" | "dots3-note" => Some(Variant::Dots3NotePrev),
+        // A bare name has no header to read; 3.8 is the default catalog.
         "qwen4exp" => Some(Variant::Qwen38FlashNext),
+        "qwen4-35b" => Some(Variant::Qwen4_35B),
         "glm5-next" => Some(Variant::Glm53Flash),
         "k2-horizon" => Some(Variant::K2Horizon375B),
         "inkling" => Some(Variant::InklingSmall),

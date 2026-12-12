@@ -482,7 +482,7 @@ fn write_family(family: ModelFamily) -> PathBuf {
             b.push_str("<no_think>", 4);
             b.write(&path, "dots3-note");
         }
-        ModelFamily::Qwen4Exp => {
+        ModelFamily::Qwen4Exp | ModelFamily::Qwen4 => {
             let mut b = Builder::with_bytes().with_he();
             b.push_str("<|endoftext|>", 3);
             b.push_str("<|im_start|>", 3);
@@ -687,7 +687,7 @@ fn family_cases(family: ModelFamily) {
             renders.push("<|user|>hi<|endofassistant|>".into());
             renders.push("<|endoftext|>".into());
         }
-        ModelFamily::Qwen4Exp => {
+        ModelFamily::Qwen4Exp | ModelFamily::Qwen4 => {
             encodes.push("hello <think>x</think>");
             renders.push("<|im_start|>user\nhi<|im_end|>\n".into());
             renders.push("<think>x</think>".into());
@@ -725,9 +725,10 @@ fn family_cases(family: ModelFamily) {
 
     let mut stops = vec![vocab.eos_id, vocab.engine_eos(), 7, -1];
     match family {
-        ModelFamily::SolarOpen2 | ModelFamily::Qwen4Exp | ModelFamily::Qwen35 => {
-            stops.push(vocab.eot_id)
-        }
+        ModelFamily::SolarOpen2
+        | ModelFamily::Qwen4Exp
+        | ModelFamily::Qwen4
+        | ModelFamily::Qwen35 => stops.push(vocab.eot_id),
         ModelFamily::Motif3 => {
             stops.push(vocab.user_id);
             stops.push(vocab.end_of_turn_id);
@@ -818,6 +819,7 @@ fn family_cases(family: ModelFamily) {
         | ModelFamily::Motif3
         | ModelFamily::Dots3Note
         | ModelFamily::Qwen4Exp
+        | ModelFamily::Qwen4
         | ModelFamily::Qwen35 => {}
     }
     assert_eq!(tokens.as_slice(), &[7]);

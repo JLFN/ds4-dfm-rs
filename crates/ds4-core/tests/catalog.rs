@@ -211,9 +211,28 @@ fn identify_families_and_errors_match_c() {
     );
     assert_same(&dots_legacy);
 
+    // One arch string, two artifacts: the selector reads these two keys.
     let qwen = tmp("qwen.gguf");
-    write_gguf(&qwen, &[("general.architecture", Val::Str("qwen4exp"))]);
+    write_gguf(
+        &qwen,
+        &[
+            ("general.architecture", Val::Str("qwen4exp")),
+            ("qwen4exp.block_count", Val::U32(48)),
+            ("qwen4exp.expert_count", Val::U32(512)),
+        ],
+    );
     assert_same(&qwen);
+
+    let qwen35b = tmp("qwen-35b.gguf");
+    write_gguf(
+        &qwen35b,
+        &[
+            ("general.architecture", Val::Str("qwen4exp")),
+            ("qwen4exp.block_count", Val::U32(41)),
+            ("qwen4exp.expert_count", Val::U32(256)),
+        ],
+    );
+    assert_same(&qwen35b);
 
     let glm = tmp("glm.gguf");
     write_gguf(&glm, &[("general.architecture", Val::Str("glm-dsa"))]);

@@ -12,6 +12,7 @@ pub fn hidden_values(shape: &Shape) -> u64 {
         ModelFamily::SolarOpen2
         | ModelFamily::ExaoneMoe
         | ModelFamily::Qwen4Exp
+        | ModelFamily::Qwen4
         | ModelFamily::Step37
         | ModelFamily::Ling3Vl
         | ModelFamily::Ling31Vq

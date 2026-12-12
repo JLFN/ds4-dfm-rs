@@ -120,6 +120,10 @@ pub fn probe_mtp_sidecar(
         return crate::beam_vq::dflash2::inspect(std::path::Path::new(path))
             .map_err(|message| Error { code: 1, message });
     }
+    if matches!(shape.family, ModelFamily::Qwen4 | ModelFamily::Qwen4Exp) {
+        return crate::qwen4_dflash2::inspect(std::path::Path::new(path))
+            .map_err(|message| Error { code: 1, message });
+    }
     attach_siblings(
         shape.family,
         shape,
@@ -419,7 +423,11 @@ pub(crate) fn attach_siblings(
     let dspark_path = nonempty(paths.dspark);
     let mtp_supported = matches!(
         family,
-        ModelFamily::DeepSeek4 | ModelFamily::Inkling | ModelFamily::Step37 | ModelFamily::Gemma4Vq
+        ModelFamily::DeepSeek4
+            | ModelFamily::Inkling
+            | ModelFamily::Step37
+            | ModelFamily::Gemma4Vq
+            | ModelFamily::Qwen4
     );
     let dspark_supported = matches!(family, ModelFamily::DeepSeek4 | ModelFamily::NaiveN05);
     if (mtp_path.is_some() && !mtp_supported) || (dspark_path.is_some() && !dspark_supported) {
@@ -427,6 +435,29 @@ pub(crate) fn attach_siblings(
             code: 1,
             message: DEEPSEEK_ONLY.into(),
         });
+    }
+    // Qwen4's sidecar is the DFlash2 block drafter; the native open binds it
+    // by tensor name, so no host MTP bind map applies.
+    if family == ModelFamily::Qwen4 {
+        if let Some(path) = mtp_path {
+            crate::qwen4_dflash2::inspect(std::path::Path::new(path))
+                .map_err(|message| Error { code: 1, message })?;
+            return Ok((
+                Some(SiblingAttach {
+                    kind: SupportCatalog::Mtp,
+                    path: path.to_string(),
+                    bind_plan: BindPlan {
+                        shape,
+                        slots: Vec::new(),
+                        n_shards: 1,
+                        data_pos: 0,
+                        alignment: 0,
+                        page: 0,
+                    },
+                }),
+                None,
+            ));
+        }
     }
     let mtp = match mtp_path {
         None => None,

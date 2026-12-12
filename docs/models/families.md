@@ -123,6 +123,12 @@ The initial Rust RC qualification covered:
 Q6, original safetensors, and a resident BF16 GGUF were not release gates and
 are not implied by this claim.
 
+Qwen4-35B-A3B is a separate entry: it shares the `qwen4exp` GGUF naming but
+has its own family, shape and validator (40 blocks, 256 experts top-8 at
+width 512, 30 GDN and 10 QSA blocks, hidden 2,048). Its artifact and limits
+are in [the family page](qwen4-35b.md); Qwen3.8 behavior, including its
+`qwen4exp` derivative lanes, is unchanged by it.
+
 For the optional FP8 PLE sidecar with the existing base and
 [Uncensored](https://huggingface.co/Baekpica/Qwen3.8-Flash-Next-Uncensored-Mixed-Quant-SSD-PLE-GGUF)
 main GGUFs, see [selection, validation and paired 64K sweeps](qwen38-ple-fp8.md).

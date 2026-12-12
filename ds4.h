@@ -229,6 +229,9 @@ typedef struct {
 typedef struct {
     const char *model_path;
     const char *vision_path;   /* GLM-5.3 vision encoder GGUF (optional) */
+    /* Qwen4-35B vision tower sidecar (mmproj GGUF). Separate from the
+     * encoder slot: the tower binds into the model's own vision weights. */
+    const char *qwen_vision_path;
     const char *mtp_path;
     const char *dspark_path;   /* DSpark/dflash block-drafter GGUF (optional) */
     ds4_backend backend;

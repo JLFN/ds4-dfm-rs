@@ -16,6 +16,10 @@ ROWS = 2500012
 VOCABS = [20000003, 20000023, 20000033, 20000047, 20000059, 20000063,
           20000069, 20000077, 20000081, 20000093, 20000107, 20000147,
           20000153, 20000159, 20000161, 20000171]
+ROWS_35B = 1250028
+VOCABS_35B = [10000019, 10000079, 10000103, 10000121, 10000139, 10000141,
+              10000169, 10000189, 10000223, 10000229, 10000247, 10000253,
+              10000261, 10000271, 10000303, 10000339]
 
 
 def manifest(fp8=True):
@@ -57,6 +61,38 @@ def manifest(fp8=True):
                        bits_hex="0x3951", shape=[1]),
         )
     return result
+
+
+def manifest_35b():
+    """The Qwen4-35B-A3B sidecar: 128 BF16 values, checkpoint controls."""
+    stride = 256
+    payload = ROWS_35B * stride
+    aligned = (payload + 4095) // 4096 * 4096
+    names = [f"part-{i}.bin" for i in range(4)]
+    offsets = [sum(VOCABS_35B[:i]) for i in range(16)]
+    return dict(
+        format_version=1, artifact_variant="MQ-Q4K-SSD-PLE-BF16",
+        byte_order="little", storage="ssd_backed_bounded_page_cache",
+        storage_dtype="BF16", alignment_bytes=4096, row_stride_bytes=stride,
+        embedding_row_dimension=128, ngram_size=3, heads_per_ngram=8,
+        number_of_ngram_heads=16, number_of_ple_layers=1,
+        logical_shard_count=128, physical_file_count=4,
+        usable_vocabulary_rows=sum(VOCABS_35B), padded_vocabulary_rows=128 * ROWS_35B,
+        total_payload_bytes=128 * payload,
+        total_file_bytes_including_alignment=128 * aligned,
+        layer_multipliers=[23703573157769, 20109073645365, 8052911324071],
+        per_head_vocabulary_sizes=VOCABS_35B, per_head_offsets=offsets,
+        # No implementation_sha256: the checkpoint controls are the pin.
+        hash_reference={"implementation": "Qwen4-35B-A3B checkpoint I64 tensors"},
+        logical_parts=[dict(
+            logical_part=i, physical_file_index=i // 32,
+            physical_file=names[i // 32], global_row_start=i * ROWS_35B,
+            rows=ROWS_35B, file_offset=(i % 32) * aligned, payload_bytes=payload,
+            row_stride_bytes=stride, embedding_row_dimension=128,
+        ) for i in range(128)],
+        physical_files=[dict(index=i, path=names[i], file_bytes=32 * aligned,
+                             payload_bytes=32 * payload) for i in range(4)],
+    )
 
 
 def bf16_reference(code):
@@ -180,6 +216,83 @@ class PleFormats(unittest.TestCase):
             self.assertEqual(out.raw, raw)
         finally:
             self.lib.ds4_ple_store_close(store)
+
+    def test_qwen4_35b_layout(self):
+        m = manifest_35b()
+        paths = {}
+        for index, f in enumerate(m["physical_files"]):
+            paths[index] = self.data / f["path"]
+            with paths[index].open("wb") as handle:
+                handle.truncate(f["file_bytes"])
+        # Version 1 paths are relative to the artifact root.
+        for f in m["physical_files"]:
+            f["path"] = "sidecar/" + f["path"]
+        for p in m["logical_parts"]:
+            p["physical_file"] = "sidecar/" + p["physical_file"]
+        self.save(m)
+
+        # Every logical-part boundary, plus the last usable row.
+        rows = {0, m["usable_vocabulary_rows"] - 1}
+        for i in range(1, 128):
+            rows.update((i * ROWS_35B - 1, i * ROWS_35B))
+        expected = {}
+        for row in sorted(rows):
+            part = m["logical_parts"][row // ROWS_35B]
+            raw = bytes((row + j) & 0xFF for j in range(256))
+            with paths[part["physical_file_index"]].open("r+b") as f:
+                f.seek(part["file_offset"] + (row % ROWS_35B) * 256)
+                f.write(raw)
+            expected[row] = raw
+
+        store = self.open()
+        self.assertTrue(store, self.error.value.decode())
+        try:
+            for row in sorted(rows):
+                out = C.create_string_buffer(256)
+                self.assertTrue(self.lib.ds4_ple_store_read_row(
+                    store, row, out, len(out), self.error, len(self.error)),
+                    self.error.value)
+                self.assertEqual(out.raw, expected[row], f"row {row}")
+        finally:
+            self.lib.ds4_ple_store_close(store)
+
+    def test_requires_sha_for_160(self):
+        m = self.prepare(False)
+        del m["hash_reference"]["implementation_sha256"]
+        self.save(m)
+        store = self.open()
+        if store:
+            self.lib.ds4_ple_store_close(store)
+        self.assertFalse(store, "accepted a 3.8 sidecar without its sha256")
+
+    def test_rejects_invalid_35b(self):
+        original = manifest_35b()
+        for f in original["physical_files"]:
+            with (self.data / f["path"]).open("wb") as handle:
+                handle.truncate(f["file_bytes"])
+        for f in original["physical_files"]:
+            f["path"] = "sidecar/" + f["path"]
+        for p in original["logical_parts"]:
+            p["physical_file"] = "sidecar/" + p["physical_file"]
+        mutations = [
+            lambda m: m.update(usable_vocabulary_rows=m["usable_vocabulary_rows"] - 1),
+            lambda m: m.update(embedding_row_dimension=160),
+            lambda m: m.update(artifact_variant="MQ-Q5-SSD-PLE-BF16"),
+            lambda m: m["logical_parts"][2].update(rows=ROWS_35B - 1),
+            lambda m: m["logical_parts"][33].update(file_offset=4096),
+            lambda m: m["layer_multipliers"].__setitem__(2, 8052911324073),
+            lambda m: m["per_head_vocabulary_sizes"].__setitem__(0, 10000021),
+            lambda m: m["hash_reference"].update(implementation_sha256="00"),
+        ]
+        for index, mutate in enumerate(mutations):
+            m = copy.deepcopy(original)
+            mutate(m)
+            self.save(m)
+            store = self.open()
+            if store:
+                self.lib.ds4_ple_store_close(store)
+            self.assertFalse(store, f"accepted invalid 35B manifest {index}")
+        self.save(original)
 
     def test_rejects_invalid_fp8(self):
         original = self.prepare()

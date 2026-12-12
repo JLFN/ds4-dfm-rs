@@ -637,6 +637,7 @@ int ds4_mmq_q4_K_moe(
     int             n_tokens,
     int             n_experts,
     int             n_expert_used,
+    bool            sanitize_out,
     cudaStream_t    stream);
 
 // Qwen3.8-Flash-Next high-precision routed experts. Q5_K/Q6_K cover
@@ -831,6 +832,7 @@ int ds4_mmq_q4_K_moe_bounded(
     int             n_experts,
     int             n_expert_used,
     int             max_rows_per_expert,
+    bool            sanitize_out,
     cudaStream_t    stream);
 
 // Paired MoE entries. Compute gate AND up over the same activation in a
