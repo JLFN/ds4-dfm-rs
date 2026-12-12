@@ -50359,6 +50359,7 @@ static int ds4_gpu_glm53_matmul_bf16(
 #include "cuda/qwen35_attn_gdn.cuh"
 #include "ds4_ds41_gpu.cuh"
 #include "cuda/qwen4_graph.cuh"   /* Qwen4 decode-graph primitives; needs the v41_pdl_* registry above */
+#include "cuda/qwen4_dflash.cuh"  /* Qwen4 DFlash2 conv and causal block attention */
 #include "ds4_minimax_gpu.cuh"
 #include "ds4_axk2_gpu.cuh"
 #include "ds4_ernie55_gpu.cuh"

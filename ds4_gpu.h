@@ -5090,6 +5090,26 @@ int ds4_gpu_exaone_kv_store_tensor(
         uint32_t                pos0,
         uint32_t                kv_cap);
 
+/* Qwen4 DFlash2 draft: the depthwise conv over a draft block (stage 0 before
+ * attention/FFN, 1 after) and the causal block attention over its ring. */
+int ds4_gpu_qwen4_df_conv(
+        ds4_gpu_tensor       *out,
+        const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *dyn,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                base_offset,
+        uint32_t                stage,
+        uint32_t                rows);
+
+int ds4_gpu_qwen4_df_attn(
+        ds4_gpu_tensor       *out,
+        const ds4_gpu_tensor *q,
+        const ds4_gpu_tensor *kv,
+        uint32_t                first,
+        uint32_t                start,
+        uint32_t                rows);
+
 /* window == 0 means full attention. */
 int ds4_gpu_exaone_attention_decode_tensor(
         ds4_gpu_tensor       *heads,
