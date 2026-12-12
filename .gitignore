@@ -343,3 +343,7 @@ tests/naive_banks
 /graphify-rs-out/
 /.rag-index/
 /tests/gemma4_q8_down_gate
+
+# Session handoffs and host-specific plans stay off the public branches
+/*-handoff.md
+/docs/evidence/campaigns/2026-12/qwen4-dflash2-port.md
