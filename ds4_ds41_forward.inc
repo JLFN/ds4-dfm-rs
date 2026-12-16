@@ -1065,11 +1065,17 @@ static bool v41_moe(const ds4_model *m, const ds4_layer_weights *l, ds4_v41_stat
     /* Decode small batches fold the routed partials into the shared expert in
      * one launch; the towers never take that arm (core_v41_forward.c:77). */
     const bool tail = !st->draft && n <= DS4_V41_GEMV_MAX_TOK;
+    static int draft_fork_off = -1;
+    if (draft_fork_off < 0) {
+        const char *env = getenv("DS4_DS41_DRAFT_FORK");
+        draft_fork_off = env && !strcmp(env, "0");
+    }
     /* Draft towers: 128 experts top-3, their own router shape
      * (core_v41_forward.c:78-80). */
     const uint32_t NE = st->draft ? g_ds4_v41.mtp_experts : DS4_N_EXPERT;
     const uint32_t KU = st->draft ? g_ds4_v41.mtp_used : DS4_N_EXPERT_USED;
-    const int fork = tail && ds4_gpu_side_mark() && ds4_gpu_side_begin();
+    const int fork = (tail || (st->draft && !draft_fork_off && n <= DS4_V41_GEMV_MAX_TOK)) &&
+                     ds4_gpu_side_mark() && ds4_gpu_side_begin();
     if (fork) {
         const int spair = v41_tproj_pair(m, st->sg, l->ffn_gate_shexp, FF, st->su, l->ffn_up_shexp, FF, E, st->xn, n);
         if (spair == 0 ||

@@ -148,6 +148,7 @@ __device__ __forceinline__ static uint8_t ds4_e4m3fn_f32_to_byte(float x) {
 /* f32 -> bf16 (cuda_v41_1.inc.cu:154-157) and the RNE round-back kernel
  * (:158-162; the port's v41_bf16r lives in ds41_primitives.cuh:53). */
 __global__ static void v41_x_to_bf16_kernel(__nv_bfloat16 *out, const float *x, uint64_t n) {
+    v41_pdl_wait();   /* PDL: wait for upstream before reading x */
     const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __float2bfloat16(x[i]);
 }
@@ -255,6 +256,118 @@ __global__ static void v41_fp8blk_gemv_kernel(float *out, const uint8_t *w, cons
     }
 }
 
+template <uint32_t NT, uint32_t XB, int ROUND_OUT>
+__global__ static void v41_fp8blk_gemv_ptx_kernel(float *out, const uint8_t *w, const uint8_t *sc, const float *x,
+                                                  const __nv_bfloat16 *x16,
+                                                  uint32_t in_dim, uint32_t out_dim, uint32_t sbc, uint32_t ksplit,
+                                                  uint32_t x_stride, uint32_t out_stride,
+                                                  uint32_t x_gstride, uint32_t out_gstride) {
+    const uint32_t g = blockIdx.y;
+    w += (uint64_t)g * in_dim * out_dim;
+    sc += (uint64_t)g * ((out_dim + 31u) / 32u) * sbc;
+    x += (uint64_t)g * x_gstride; out += (uint64_t)g * out_gstride;
+    if (XB) x16 += (uint64_t)g * x_gstride;
+    const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const uint32_t rows_per_block = 8u / ksplit, rloc = warp / ksplit, kpart = warp % ksplit;
+    const uint32_t r = blockIdx.x * rows_per_block + rloc;
+    const uint8_t *wr = w + (uint64_t)r * in_dim;
+    const uint8_t *scr = sc + (uint64_t)(r >> 5) * sbc;
+    const uint32_t c0 = kpart * 512u + lane * 16u, cst = ksplit * 512u;
+    constexpr uint32_t PF = 2u;
+    uint4 wpre[PF];
+    uint8_t spre[PF];
+    #pragma unroll
+    for (uint32_t p = 0; p < PF; p++) {
+        const uint32_t cp = c0 + p * cst;
+        if (r < out_dim && cp < in_dim) {
+            wpre[p] = __ldcs((const uint4 *)(wr + cp));
+            spre[p] = __ldcs(scr + (cp >> 5));
+        } else {
+            wpre[p] = make_uint4(0u, 0u, 0u, 0u);
+            spre[p] = 0u;
+        }
+    }
+    v41_pdl_wait();   /* PDL: weight preloads already issued; wait before touching x/x16 */
+    __shared__ float red[8][NT];
+    float acc[NT];
+    #pragma unroll
+    for (uint32_t t = 0; t < NT; t++) acc[t] = 0.f;
+    if (r < out_dim) {
+        auto step16 = [&](const uint4 raw, uint8_t sb, uint32_t c) {
+            const float s = ds4_e8m0_to_f32(sb);
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 890
+            const float2 f0 = __half22float2(v41_e4m3x2_to_half2(raw.x));
+            const float2 f1 = __half22float2(v41_e4m3x2_to_half2(raw.x >> 16));
+            const float2 f2 = __half22float2(v41_e4m3x2_to_half2(raw.y));
+            const float2 f3 = __half22float2(v41_e4m3x2_to_half2(raw.y >> 16));
+            const float2 f4 = __half22float2(v41_e4m3x2_to_half2(raw.z));
+            const float2 f5 = __half22float2(v41_e4m3x2_to_half2(raw.z >> 16));
+            const float2 f6 = __half22float2(v41_e4m3x2_to_half2(raw.w));
+            const float2 f7 = __half22float2(v41_e4m3x2_to_half2(raw.w >> 16));
+            const float wv[16] = {
+                f0.x * s, f0.y * s, f1.x * s, f1.y * s, f2.x * s, f2.y * s, f3.x * s, f3.y * s,
+                f4.x * s, f4.y * s, f5.x * s, f5.y * s, f6.x * s, f6.y * s, f7.x * s, f7.y * s
+            };
+#else
+            uint8_t b[16];
+            memcpy(b, &raw, 16);
+            float wv[16];
+            #pragma unroll
+            for (uint32_t j = 0; j < 16u; j++) wv[j] = ds4_e4m3fn_to_f32(b[j]) * s;
+#endif
+            #pragma unroll
+            for (uint32_t t = 0; t < NT; t++) {
+                if (XB) {
+                    const uint4 *xp = (const uint4 *)(x16 + (uint64_t)t * x_stride + c);
+                    const uint4 x0 = __ldg(xp), x1 = __ldg(xp + 1);
+                    const uint32_t xu[8] = { x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w };
+                    #pragma unroll
+                    for (uint32_t j = 0; j < 8u; j++) {
+                        acc[t] += wv[2u * j]      * __uint_as_float(xu[j] << 16);
+                        acc[t] += wv[2u * j + 1u] * __uint_as_float(xu[j] & 0xffff0000u);
+                    }
+                } else {
+                    const float *xt = x + (uint64_t)t * x_stride + c;
+                    #pragma unroll
+                    for (uint32_t j = 0; j < 16u; j++) acc[t] += wv[j] * xt[j];
+                }
+            }
+        };
+        #pragma unroll
+        for (uint32_t p = 0; p < PF; p++) {
+            const uint32_t c = c0 + p * cst;
+            if (c < in_dim) step16(wpre[p], spre[p], c);
+        }
+        for (uint32_t c = c0 + PF * cst; c < in_dim; c += cst) {
+            step16(__ldcs((const uint4 *)(wr + c)), scr[c >> 5], c);
+        }
+        #pragma unroll
+        for (uint32_t t = 0; t < NT; t++) {
+            float v = acc[t];
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            acc[t] = v;
+        }
+    }
+    if (ksplit > 1u) {
+        if (lane == 0) {
+            #pragma unroll
+            for (uint32_t t = 0; t < NT; t++) red[warp][t] = acc[t];
+        }
+        __syncthreads();
+        if (kpart == 0 && lane == 0 && r < out_dim) {
+            #pragma unroll
+            for (uint32_t t = 0; t < NT; t++) {
+                float v = 0.f;
+                for (uint32_t k = 0; k < ksplit; k++) v += red[rloc * ksplit + k][t];
+                out[(uint64_t)t * out_stride + r] = ROUND_OUT ? v41_bf16r(v) : v;
+            }
+        }
+    } else if (lane == 0 && r < out_dim) {
+        #pragma unroll
+        for (uint32_t t = 0; t < NT; t++) out[(uint64_t)t * out_stride + r] = ROUND_OUT ? v41_bf16r(acc[t]) : acc[t];
+    }
+}
+
 /* Prefill (n > 8): expand this table to bf16 once, then one cuBLAS call.
  * Only allowed to spill here: e4m3 with 2-D block scales has no cuBLASLt FP8
  * algorithm (it eats one scale per tensor), and the table is 0.157 GB/layer
@@ -275,17 +388,22 @@ static v41_scratch g_v41_fp8_wbf, g_v41_fp8_xbf;
 static int v41_fp8blk_gemv_g(const uint8_t *w, const uint8_t *sc, uint64_t in_dim, uint64_t out_dim,
                              const float *x, float *out, uint32_t n_tok, uint32_t n_groups,
                              uint32_t x_stride, uint32_t out_stride, uint32_t x_gstride, uint32_t out_gstride,
-                             const char *what) {
+                             int round_out, int *fused_round_done, const char *what) {
+    if (fused_round_done) *fused_round_done = 0;
     if ((in_dim % 32u) != 0u || n_tok == 0 || n_groups == 0) return 0;
     if (n_tok > V41_GEMV_MAX_TOK) {
         /* Bigger batches loop in 8-row segments (the engine's 2026-09-18 fix:
          * the draft tower's 128-position window rebuild needs one call; the
          * weight is re-read per segment, decode keeps single-issue rows). */
+        int all_fused = round_out ? 1 : 0;
         for (uint32_t off = 0; off < n_tok; off += V41_GEMV_MAX_TOK) {
             const uint32_t nn = n_tok - off < V41_GEMV_MAX_TOK ? n_tok - off : V41_GEMV_MAX_TOK;
+            int fd = 0;
             if (!v41_fp8blk_gemv_g(w, sc, in_dim, out_dim, x + (uint64_t)off * x_stride, out + (uint64_t)off * out_stride,
-                                   nn, n_groups, x_stride, out_stride, x_gstride, out_gstride, what)) return 0;
+                                   nn, n_groups, x_stride, out_stride, x_gstride, out_gstride, round_out, &fd, what)) return 0;
+            if (!fd) all_fused = 0;
         }
+        if (fused_round_done) *fused_round_done = all_fused;
         return 1;
     }
     uint32_t ksplit = 1;
@@ -301,9 +419,36 @@ static int v41_fp8blk_gemv_g(const uint8_t *w, const uint8_t *sc, uint64_t in_di
         const uint64_t xn = (uint64_t)n_tok * x_stride;
         __nv_bfloat16 *xbuf = (__nv_bfloat16 *)v41_grow(&g_v41_fp8_xb, xn * sizeof(__nv_bfloat16), "v41 fp8blk x bf16");
         if (!xbuf) return 0;
+        v41_pdl_register((const void *)v41_x_to_bf16_kernel);
         v41_x_to_bf16_kernel<<<(unsigned)((xn + 255) / 256), 256, 0, ds4_current_stream()>>>(xbuf, x, xn);
         if (!cuda_ok(cudaGetLastError(), "v41 fp8blk x bf16")) return 0;
         x16 = xbuf;
+    }
+    static int ptx_off = -1;
+    if (ptx_off < 0) {
+        const char *env = getenv("DS4_DS41_FP8_PTX");
+        ptx_off = env && !strcmp(env, "0");
+    }
+    if (!ptx_off) {
+        #define V41_FP8PTX_LAUNCH(NT, XB, RND) do { \
+            v41_pdl_register((const void *)v41_fp8blk_gemv_ptx_kernel<NT, XB, RND>); \
+            v41_fp8blk_gemv_ptx_kernel<NT, XB, RND><<<grid, 256, 0, ds4_current_stream()>>>( \
+                out, w, sc, x, x16, (uint32_t)in_dim, (uint32_t)out_dim, sbc, ksplit, \
+                x_stride, out_stride, x_gstride, out_gstride); \
+        } while (0)
+        #define V41_FP8PTX_SW(RND) do { \
+            switch (n_tok) { \
+                case 1: V41_FP8PTX_LAUNCH(1u, 0u, RND); break;  case 2: V41_FP8PTX_LAUNCH(2u, 1u, RND); break; \
+                case 3: V41_FP8PTX_LAUNCH(3u, 1u, RND); break;  case 4: V41_FP8PTX_LAUNCH(4u, 1u, RND); break; \
+                case 5: V41_FP8PTX_LAUNCH(5u, 1u, RND); break;  case 6: V41_FP8PTX_LAUNCH(6u, 1u, RND); break; \
+                case 7: V41_FP8PTX_LAUNCH(7u, 1u, RND); break;  default: V41_FP8PTX_LAUNCH(8u, 1u, RND); break; \
+            } \
+        } while (0)
+        if (round_out) { V41_FP8PTX_SW(1); if (fused_round_done) *fused_round_done = 1; }
+        else { V41_FP8PTX_SW(0); }
+        #undef V41_FP8PTX_SW
+        #undef V41_FP8PTX_LAUNCH
+        return cuda_ok(cudaGetLastError(), what);
     }
     #define V41_FP8GEMV_LAUNCH(NT, XB) do { \
         v41_pdl_register((const void *)v41_fp8blk_gemv_kernel<NT, XB>); \
@@ -325,7 +470,7 @@ static int v41_fp8blk_gemv_g(const uint8_t *w, const uint8_t *sc, uint64_t in_di
 static int v41_fp8blk_gemv(const uint8_t *w, const uint8_t *sc, uint64_t in_dim, uint64_t out_dim,
                            const float *x, float *out, uint32_t n_tok, const char *what) {
     return v41_fp8blk_gemv_g(w, sc, in_dim, out_dim, x, out, n_tok, 1u,
-                             (uint32_t)in_dim, (uint32_t)out_dim, 0u, 0u, what);
+                             (uint32_t)in_dim, (uint32_t)out_dim, 0u, 0u, 0, NULL, what);
 }
 
 /* Expand one whole fp8 tensor to bf16 (cuda_v41_gemv_highprec.inc.cu:344-348). */
@@ -390,9 +535,10 @@ extern "C" int ds4_gpu_v41_matmul_fp8blk_round_tensor(ds4_gpu_tensor *out, const
     if (weight_offset > model_size || wbytes > model_size - weight_offset) return 0;
     const uint8_t *W = (const uint8_t *)cuda_model_range_ptr(model_map, weight_offset, wbytes, "v41 mtp fp8 w");
     if (!W) return 0;
+    int fused_rnd = 0;
     if (!v41_fp8blk_gemv_g(W, W + in_dim * out_dim, in_dim, out_dim, (const float *)x->ptr, (float *)out->ptr,
-                           n_tok, 1u, (uint32_t)in_dim, (uint32_t)out_dim, 0u, 0u, "v41 mtp fp8 gemv")) return 0;
-    return round_out ? ds4_gpu_v41_round_bf16_tensor(out, (uint64_t)n_tok * out_dim) : 1;
+                           n_tok, 1u, (uint32_t)in_dim, (uint32_t)out_dim, 0u, 0u, round_out, &fused_rnd, "v41 mtp fp8 gemv")) return 0;
+    return (round_out && !fused_rnd) ? ds4_gpu_v41_round_bf16_tensor(out, (uint64_t)n_tok * out_dim) : 1;
 }
 extern "C" int ds4_gpu_v41_grouped_matmul_fp8blk_tensor(ds4_gpu_tensor *low, const void *model_map, uint64_t model_size,
                                              uint64_t weight_offset, uint32_t n_groups, uint64_t group_dim,
@@ -407,10 +553,11 @@ extern "C" int ds4_gpu_v41_grouped_matmul_fp8blk_tensor(ds4_gpu_tensor *low, con
     if (weight_offset > model_size || wbytes > model_size - weight_offset) return 0;
     const uint8_t *W = (const uint8_t *)cuda_model_range_ptr(model_map, weight_offset, wbytes, "v41 mtp wo_a fp8");
     if (!W) return 0;
+    int fused_rnd = 0;
     if (!v41_fp8blk_gemv_g(W, W + out_all * group_dim, group_dim, rank, (const float *)heads->ptr,
                            (float *)low->ptr, n_tok, n_groups, (uint32_t)in_all, (uint32_t)out_all,
-                           (uint32_t)group_dim, (uint32_t)rank, "v41 mtp wo_a fp8 gemv")) return 0;
-    return round_out ? ds4_gpu_v41_round_bf16_tensor(low, (uint64_t)n_tok * out_all) : 1;
+                           (uint32_t)group_dim, (uint32_t)rank, round_out, &fused_rnd, "v41 mtp wo_a fp8 gemv")) return 0;
+    return (round_out && !fused_rnd) ? ds4_gpu_v41_round_bf16_tensor(low, (uint64_t)n_tok * out_all) : 1;
 }
 
 /* ---- engram table rows: fp8 (e4m3 x ue8m0/32) -> bf16 grid ----

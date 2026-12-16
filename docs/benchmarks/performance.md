@@ -529,18 +529,29 @@ and DSpark measurements.
 
 ### DeepSeek-V4.1-Flash-1214 hVQ (2K-32K + Code)
 
-On one DGX Spark / GB10, `b4ad5b3f` (`feat/ds41-hvq-gb10-opt`) processed cold
-prompts at **1,341.3-2,238.1 prefill tok/s** and **31.75-33.89 decode tok/s**
-over `2K-32K` (with **47.49 tok/s** on the 256-token `CODE` probe), up from
+On one DGX Spark / GB10 (`feat/ds41-hvq-gb10-opt`), Round 2 (`b4ad5b3f`)
+processed cold prompts at **1,341.3-2,238.1 prefill tok/s** and **31.75-33.89
+decode tok/s** over `2K-32K` (`47.49 tok/s` on `CODE`), up from
 **1,184.1-1,701.2 prefill tok/s** on baseline `438401d5` (`+13.3%` at `2K`,
 `+18.7%` at `8K`, `+23.5%` at `16K`, and `+34.0%` at `32K`) and **889.4-1,041.3
 prefill tok/s** on YoungAi (**2.15x faster prefill at `32K`**, plus **2.62x
-faster boot**: `204.11 s` vs `535.24 s`). Verify latency improved across every
-context (`49.3 -> 48.1 ms` at `2K`, `52.6 -> 50.9 ms` at `16K`, `53.1 -> 51.9 ms`
-at `32K`, `62.2 -> 61.8 ms` at `CODE`). Each process ran pinned on cores
-`5-9,15-19` under `host_memory_guard.py` (`--no-kv-reuse`, temperature `0`,
-embedded DSpark MTP, clocks `2,177-2,190 MHz`, `SWAP_DELTA = 0`).
+faster boot**: `204.11 s` vs `535.24 s`).
+
+Round 3 Blackwell (`sm_121a`) decode optimizations (PTX `cvt.rn.f16x2.e4m3x2`
+FP8BLK GEMV with fused BF16 round, draft tower shared-expert side-stream
+overlap, single-pass multi-token `hc_mix_fused`, Q4_K `ksplit==1` fast exit /
+`q_a` `ksplit=4` stage / `q_b` stage+direct dispatch, and `V41_PDL_MAX=256`)
+cut draft latency from `7.8-8.0 ms` to **7.0-7.2 ms** (`-9.0%` to `-11.4%`),
+dropped 6-row warmup verify from `91.9 ms` to **89.7 ms**, and raised decode
+throughput across every context to **33.49 / 33.17 / 34.35 / 35.24 tok/s**
+over `2K-32K` (up to **+9.6% vs Base / +11.0% vs Round 2 at 32K**) and
+**48.46 tok/s** on `CODE` (`28.7 / 29.2 / 28.8 / 27.5 / 20.4 ms/tok`), while
+preserving Round 2 prefill throughput (**1,355.6-2,237.2 prefill tok/s**). Each
+process ran pinned on cores `5-9,15-19` under `host_memory_guard.py`
+(`--no-kv-reuse`, temperature `0`, embedded DSpark MTP, clocks
+`2,177-2,190 MHz`, `SWAP_DELTA = 0`, `psi_full_avg10 = 0.0`).
 [Campaign report, kernel micro-benchmarks, and kill switches](../evidence/campaigns/2026-12/deepseek41-hvq-gb10-optimization.md)
+· [Round 3 JSON](../evidence/campaigns/2026-12/ds4rs_opt_r3_bench.json)
 · [Optimized CSV](../../speed-bench/gb10_spark_ds41_1214_hvq_b4ad5b3f.csv)
 · [Baseline CSV](../../speed-bench/gb10_spark_ds41_1214_hvq_438401d5.csv)
 · [YoungAi CSV](../../speed-bench/gb10_spark_ds41_1214_hvq_youngai.csv)

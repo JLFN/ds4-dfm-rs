@@ -1,0 +1,107 @@
+{
+  "label": "ds4rs_opt3",
+  "cmd": [
+    "taskset",
+    "-c",
+    "5-9,15-19",
+    "/home/leandro/ds4-dfm-rs/ds4-server",
+    "--cuda",
+    "-m",
+    "/mnt/models/ds41-1214-vq/DeepSeek-V4.1-Flash-vq8sh14-q4k-mtpnative.gguf",
+    "--engram-dir",
+    "/home/leandro/models/ds41-1214-vq/deepseek-engram",
+    "--mem-budget-mb",
+    "110000",
+    "--no-kv-reuse",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "18017",
+    "--mem-floor-gb",
+    "2",
+    "--no-update-check"
+  ],
+  "rows": [
+    {
+      "target_ctx": 2048,
+      "prompt_tokens": 2149,
+      "completion_tokens": 128,
+      "sse_ttft_s": 1.5853,
+      "sse_prefill_tps": 1355.6,
+      "sse_decode_tps": 33.49,
+      "wall_s": 5.42,
+      "timings": null,
+      "text_sha256": "a79fe17370fb8aae",
+      "text_head": "\"This passage is from Alessandro Manzoni's *I Promessi Sposi* (The Betrothed), Chapter 11. It describ\"",
+      "clocks_mhz": [
+        2190,
+        2184
+      ],
+      "spec_matches": []
+    },
+    {
+      "target_ctx": 8192,
+      "prompt_tokens": 8449,
+      "completion_tokens": 126,
+      "sse_ttft_s": 4.6247,
+      "sse_prefill_tps": 1826.94,
+      "sse_decode_tps": 33.17,
+      "wall_s": 8.439,
+      "timings": null,
+      "text_sha256": "210c4fd65fcdbd65",
+      "text_head": "\"This passage is from Alessandro Manzoni's *I Promessi Sposi* (The Betrothed), Chapter VIII\u2013IX. It de\"",
+      "clocks_mhz": [
+        2190,
+        2177
+      ],
+      "spec_matches": []
+    },
+    {
+      "target_ctx": 16384,
+      "prompt_tokens": 16546,
+      "completion_tokens": 128,
+      "sse_ttft_s": 7.8416,
+      "sse_prefill_tps": 2110.02,
+      "sse_decode_tps": 34.35,
+      "wall_s": 11.583,
+      "timings": null,
+      "text_sha256": "492d9c86882eb400",
+      "text_head": "\"This passage is from Alessandro Manzoni's *I Promessi Sposi* (The Betrothed), specifically the end o\"",
+      "clocks_mhz": [
+        2184,
+        2177
+      ],
+      "spec_matches": []
+    },
+    {
+      "target_ctx": 32768,
+      "prompt_tokens": 32750,
+      "completion_tokens": 128,
+      "sse_ttft_s": 14.6388,
+      "sse_prefill_tps": 2237.2,
+      "sse_decode_tps": 35.24,
+      "wall_s": 18.289,
+      "timings": null,
+      "text_sha256": "28f57cc20a5ddd5f",
+      "text_head": "'Il testo che hai fornito \u00e8 un estratto del **Capitolo IX** (e parte del **Capitolo X**) dei *Promess'",
+      "clocks_mhz": [
+        2184,
+        2177
+      ],
+      "spec_matches": []
+    }
+  ],
+  "code_probe": {
+    "prompt_tokens": 44,
+    "completion_tokens": 256,
+    "sse_ttft_s": 0.2946,
+    "sse_decode_tps": 48.46,
+    "wall_s": 5.567,
+    "timings": null,
+    "text_sha256": "2580245136192531",
+    "text_head": "'```python\\nimport os\\nimport sys\\nimport hashlib\\nimport mimetypes\\nimport unittest\\nimport threading\\nimpo'"
+  },
+  "boot_s": 206.12,
+  "cal_prompt_tokens": 2512,
+  "bytes_per_token": 3.2611
+}

@@ -88,7 +88,7 @@ __device__ __forceinline__ static void v41_q4k_blk_acc_reg(const uint4 &h, uint3
 
 /* The stage/pipe pair (cuda_v41_q4k.inc.cu:72-179): byte-identical to the
  * retired per-warp reader on all nine real shapes (the engine's benchmark);
- * selection by the group's row bytes — stage for large groups (18-23 KB),
+ * selection by the group's row bytes -- stage for large groups (18-23 KB),
  * pipe (cp.async double buffer) for 4-12 KB groups. */
 #define V41_Q4K_PIPE_MIN 4096u
 #define V41_Q4K_PIPE_MAX 12288u
@@ -109,7 +109,17 @@ __device__ __forceinline__ static void v41_q4k_finishn(float *acc, float *out, u
     #pragma unroll
     for (uint32_t t = 0; t < NT; t++) {
         for (int o = 16; o; o >>= 1) acc[t] += __shfl_xor_sync(0xffffffffu, acc[t], o);
-        if (lane == 0) red[warp * NT + t] = acc[t];
+    }
+    if (ksplit == 1u) {
+        if (r < out_dim && lane == 0) {
+            #pragma unroll
+            for (uint32_t t = 0; t < NT; t++) out[(uint64_t)t * out_stride + r] = round_out ? v41_bf16r(acc[t]) : acc[t];
+        }
+        return;
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (uint32_t t = 0; t < NT; t++) red[warp * NT + t] = acc[t];
     }
     __syncthreads();
     if (r < out_dim && kpart == 0 && lane == 0) {
@@ -180,9 +190,33 @@ __global__ static void __launch_bounds__(256, 4) v41_q4k_gemv1_pipe_kernel(float
     #undef V41_Q4K_ISSUE
 }
 
+template <uint32_t NT>
+__global__ static void __launch_bounds__(256, 4) v41_q4k_gemv1_dir_kernel(float *out, const uint8_t *w, const float *x,
+        uint32_t in_dim, uint32_t out_dim, uint32_t ksplit, uint64_t w_gstride, uint32_t x_gstride, uint32_t out_gstride, int round_out,
+        uint32_t x_stride, uint32_t out_stride) {
+    v41_pdl_wait();
+    const uint32_t g = blockIdx.y;
+    x += (uint64_t)g * x_gstride; out += (uint64_t)g * out_gstride; w += (uint64_t)g * w_gstride;
+    const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const uint32_t rpb = V41_GEMV_WARPS / ksplit, rloc = warp / ksplit, kpart = warp % ksplit;
+    const uint32_t nblk = in_dim / V41_Q4K_BLK, r = blockIdx.x * rpb + rloc;
+    __shared__ float red[V41_GEMV_WARPS * NT];
+    float acc[NT];
+    #pragma unroll
+    for (uint32_t t = 0; t < NT; t++) acc[t] = 0.f;
+    if (r < out_dim) {
+        const uint8_t *wr = w + (uint64_t)r * nblk * V41_Q4K_BYTES;
+        for (uint32_t b = kpart; b < nblk; b += ksplit) {
+            const uint8_t *blk = wr + (uint64_t)b * V41_Q4K_BYTES;
+            v41_q4k_blk_acc_reg<NT>(__ldg((const uint4 *)blk), __ldcs((const uint32_t *)(blk + 16u + 4u * lane)), x, x_stride, b * V41_Q4K_BLK, acc);
+        }
+    }
+    v41_q4k_finishn<NT>(acc, out, out_stride, r, out_dim, ksplit, rloc, kpart, round_out, red);
+}
+
 /* The q4_K GEMV launcher (cuda_v41_q4k.inc.cu:232-277): alignment hard-fails
  * (a uint32 qs read needs 4-byte alignment; block length 144 is a multiple of
- * 16 and GGUF data starts 32 B aligned, so it holds — refuse rather than run
+ * 16 and GGUF data starts 32 B aligned, so it holds -- refuse rather than run
  * a silent slow path), ksplit target 8192, stage/pipe by group bytes. */
 static int v41_q4k_gemv(const void *model_map, uint64_t model_size, uint64_t off, uint64_t in_dim, uint64_t out_dim,
                         const float *x, uint32_t x_stride, float *out, uint32_t out_stride, uint32_t n_tok,
@@ -197,10 +231,38 @@ static int v41_q4k_gemv(const void *model_map, uint64_t model_size, uint64_t off
     while (ksplit < V41_GEMV_WARPS && out_dim * ksplit * n_groups < 8192u) ksplit <<= 1;
     const uint32_t nb = (uint32_t)(in_dim / V41_Q4K_BLK);
     while (ksplit > 1u && ksplit > nb) ksplit >>= 1;
+    static int q4k_opt_off = -1;
+    if (q4k_opt_off < 0) {
+        const char *env = getenv("DS4_DS41_Q4K_DEC_OPT");
+        q4k_opt_off = env && !strcmp(env, "0");
+    }
+    const bool use_opt = !q4k_opt_off && n_tok >= 2u;
+    bool force_stage = false;
+    if (use_opt && n_groups == 1u && ksplit == 8u && out_dim * 4u >= 4096u &&
+        (2u * nb * V41_Q4K_BYTES) > V41_Q4K_PIPE_MIN && (2u * nb * V41_Q4K_BYTES) <= V41_Q4K_PIPE_MAX) {
+        ksplit = 4u;
+        force_stage = true;
+    }
     const uint32_t rpb1 = V41_GEMV_WARPS / ksplit, ngrp = (uint32_t)((out_dim + rpb1 - 1u) / rpb1);
     const uint32_t grp = rpb1 * nb * V41_Q4K_BYTES;
+    if (use_opt && ksplit == 1u && n_groups == 1u && in_dim <= 1280u && out_dim >= 16384u) {
+        if (n_tok >= 4u && n_tok <= 7u) {
+            #define V41_Q4K_DIR_LAUNCH(NT) do { \
+                v41_pdl_register((const void *)v41_q4k_gemv1_dir_kernel<NT>); \
+                v41_q4k_gemv1_dir_kernel<NT><<<dim3(ngrp, n_groups), 256, 0, ds4_current_stream()>>>( \
+                    out, w, x, (uint32_t)in_dim, (uint32_t)out_dim, ksplit, wg, x_gstride, out_gstride, round_out, x_stride, out_stride); \
+            } while (0)
+            switch (n_tok) {
+                case 4: V41_Q4K_DIR_LAUNCH(4u); break; case 5: V41_Q4K_DIR_LAUNCH(5u); break;
+                case 6: V41_Q4K_DIR_LAUNCH(6u); break; default: V41_Q4K_DIR_LAUNCH(7u); break;
+            }
+            #undef V41_Q4K_DIR_LAUNCH
+            return cuda_ok(cudaGetLastError(), what);
+        }
+        force_stage = true;
+    }
     uint32_t gx = 0;
-    if (grp > V41_Q4K_PIPE_MIN && grp <= V41_Q4K_PIPE_MAX) {
+    if (!force_stage && grp > V41_Q4K_PIPE_MIN && grp <= V41_Q4K_PIPE_MAX) {
         static int s_sm = 0;
         if (!s_sm && cudaDeviceGetAttribute(&s_sm, cudaDevAttrMultiProcessorCount, 0) != cudaSuccess) return cuda_ok(cudaGetLastError(), what);
         gx = (uint32_t)s_sm * 4u / n_groups;   /* 4 = the CTA/SM count __launch_bounds__ pins */

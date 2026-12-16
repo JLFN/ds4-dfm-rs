@@ -122,6 +122,92 @@ __global__ static void v41_hc_mix_fused_kernel(float *mix, float *part, uint32_t
     }
     }
 }
+template <uint32_t NT>
+__global__ static void v41_hc_mix_fused_nt_kernel(float *mix, float *part, uint32_t *ctr, const float *w, const float *hc,
+                                                  uint32_t dim, uint32_t out_dim, float eps, uint32_t ksplit, uint32_t nsplit) {
+    const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const uint32_t r = blockIdx.x / nsplit, sp = blockIdx.x % nsplit, kper = ksplit / nsplit;
+    __shared__ float sh[1024];
+    __shared__ float inv[NT];
+    __shared__ uint32_t s_last;
+    constexpr uint32_t PF = 5u;
+    const uint32_t kpart = sp * kper + warp;
+    const bool act = r < out_dim && warp < kper;
+    const float *wr = w + (uint64_t)r * dim;
+    const uint32_t c0 = kpart * 128u + lane * 4u, cst = ksplit * 128u;
+    float4 wpre[PF];
+    #pragma unroll
+    for (uint32_t i = 0; i < PF; i++) {
+        wpre[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (act && c0 + i * cst < dim) wpre[i] = __ldcs((const float4 *)(wr + c0 + i * cst));
+    }
+    v41_pdl_wait();
+    #pragma unroll
+    for (uint32_t t = 0; t < NT; t++) {
+        const float *x = hc + (uint64_t)t * dim;
+        float s = 0.f;
+        for (uint32_t i0 = threadIdx.x; i0 < dim; i0 += 10u * blockDim.x) {
+            float xv[10];
+            #pragma unroll
+            for (uint32_t j = 0; j < 10u; j++) { const uint32_t i = i0 + j * blockDim.x; xv[j] = i < dim ? x[i] : 0.f; }
+            #pragma unroll
+            for (uint32_t j = 0; j < 10u; j++) if (i0 + j * blockDim.x < dim) s += xv[j] * xv[j];
+        }
+        sh[threadIdx.x] = s; __syncthreads();
+        for (uint32_t k = blockDim.x / 2; k > 32u; k >>= 1) { if (threadIdx.x < k) sh[threadIdx.x] += sh[threadIdx.x + k]; __syncthreads(); }
+        if (threadIdx.x < 32u) {
+            float v = sh[threadIdx.x] + sh[threadIdx.x + 32u];
+            #pragma unroll
+            for (int k = 16; k > 0; k >>= 1) v += __shfl_down_sync(0xffffffffu, v, k);
+            if (threadIdx.x == 0) inv[t] = rsqrtf(v / (float)dim + eps);
+        }
+        __syncthreads();
+    }
+    float acc[NT];
+    #pragma unroll
+    for (uint32_t t = 0; t < NT; t++) acc[t] = 0.f;
+    if (act) {
+        #pragma unroll
+        for (uint32_t i = 0; i < PF; i++) {
+            const uint32_t c = c0 + i * cst;
+            if (c < dim) {
+                const float4 wv = wpre[i];
+                #pragma unroll
+                for (uint32_t t = 0; t < NT; t++) {
+                    const float4 xv = *(const float4 *)(hc + (uint64_t)t * dim + c);
+                    acc[t] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+                }
+            }
+        }
+        for (uint32_t c = c0 + PF * cst; c < dim; c += cst) {
+            const float4 wv = __ldcs((const float4 *)(wr + c));
+            #pragma unroll
+            for (uint32_t t = 0; t < NT; t++) {
+                const float4 xv = *(const float4 *)(hc + (uint64_t)t * dim + c);
+                acc[t] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+            }
+        }
+        #pragma unroll
+        for (uint32_t t = 0; t < NT; t++) {
+            float a = acc[t];
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+            if (lane == 0) part[((uint64_t)t * out_dim + r) * ksplit + kpart] = a;
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) s_last = (atomicAdd(&ctr[r], 1u) == nsplit - 1u) ? 1u : 0u;
+    __syncthreads();
+    if (s_last && warp == 0 && lane < NT && r < out_dim) {
+        __threadfence();
+        const float *pr = part + ((uint64_t)lane * out_dim + r) * ksplit;
+        float v = 0.f;
+        for (uint32_t k = 0; k < ksplit; k++) v += __ldcg(pr + k);
+        mix[(uint64_t)lane * out_dim + r] = v * inv[lane];
+        if (lane == 0) ctr[r] = 0u;
+    }
+}
+
 static v41_scratch g_v41_hc_part, g_v41_hc_ctr;
 
 static bool v41_hc_env_off(const char *name) {
@@ -238,6 +324,23 @@ extern "C" int ds4_gpu_v41_hc_mix_tensor(ds4_gpu_tensor *mix, const ds4_gpu_tens
             uint32_t *ctr = (uint32_t *)v41_grow(&g_v41_hc_ctr, npart * 4, "v41 hc mix ctr");
             if (!part || !ctr) return 0;
             if (fresh && !cuda_ok(cudaMemsetAsync(ctr, 0, (size_t)npart * 4, ds4_current_stream()), "v41 hc mix ctr zero")) return 0;
+            static int hcmix_nt_off = -1;
+            if (hcmix_nt_off < 0) hcmix_nt_off = v41_hc_env_off("DS4_DS41_HC_MIX_NT");
+            if (!hcmix_nt_off && n_tok >= 2u && (((uintptr_t)W | (uintptr_t)hc->ptr) & 15u) == 0u) {
+                #define V41_HCMIX_NT(NT) do { \
+                    v41_pdl_register((const void *)v41_hc_mix_fused_nt_kernel<NT>); \
+                    v41_hc_mix_fused_nt_kernel<NT><<<mix_hc * V41_HC_MIX_SPLIT, 1024, 0, ds4_current_stream()>>>( \
+                        (float *)mix->ptr, part, ctr, W, (const float *)hc->ptr, dim, mix_hc, eps, 32u, V41_HC_MIX_SPLIT); \
+                } while (0)
+                switch (n_tok) {
+                    case 2: V41_HCMIX_NT(2u); break; case 3: V41_HCMIX_NT(3u); break;
+                    case 4: V41_HCMIX_NT(4u); break; case 5: V41_HCMIX_NT(5u); break;
+                    case 6: V41_HCMIX_NT(6u); break; case 7: V41_HCMIX_NT(7u); break;
+                    default: V41_HCMIX_NT(8u); break;
+                }
+                #undef V41_HCMIX_NT
+                return cuda_ok(cudaGetLastError(), "v41 hc mix fused nt");
+            }
             v41_pdl_register((const void *)v41_hc_mix_fused_kernel);   /* waits before touching hc/part/ctr */
             v41_hc_mix_fused_kernel<<<mix_hc * V41_HC_MIX_SPLIT, 1024, 0, ds4_current_stream()>>>(
                 (float *)mix->ptr, part, ctr, W, (const float *)hc->ptr, dim, mix_hc, eps, 32u, V41_HC_MIX_SPLIT, n_tok);

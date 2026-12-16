@@ -77,7 +77,7 @@ __device__ __forceinline__ static void v41_pdl_wait(void) {
 #endif
 }
 
-#define V41_PDL_MAX 64
+#define V41_PDL_MAX 256
 static const void *g_v41_pdl_ready[V41_PDL_MAX];
 static int g_v41_pdl_n = 0;
 /* Launch side: declares that this kernel calls v41_pdl_wait before reading
@@ -85,6 +85,10 @@ static int g_v41_pdl_n = 0;
 static void v41_pdl_register(const void *fn) {
     for (int i = 0; i < g_v41_pdl_n; i++) if (g_v41_pdl_ready[i] == fn) return;
     if (g_v41_pdl_n < V41_PDL_MAX) g_v41_pdl_ready[g_v41_pdl_n++] = fn;
+    else {
+        static int warned = 0;
+        if (!warned) { warned = 1; fprintf(stderr, "ds4: [pdl] table full (%d entries); raise V41_PDL_MAX\n", V41_PDL_MAX); }
+    }
 }
 static int v41_pdl_is_ready(const void *fn) {
     for (int i = 0; i < g_v41_pdl_n; i++) if (g_v41_pdl_ready[i] == fn) return 1;
