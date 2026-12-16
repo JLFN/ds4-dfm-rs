@@ -164,15 +164,19 @@ extern "C" int ds4_gpu_v41_mtp_moe_tensor(ds4_gpu_tensor *out, const void *model
  * slot is an absolute-position ring: row t -> cell ((pos + t) % cap)
  * (engine :143-166).  The graph path passes posd (the device position slot);
  * the eager path passes the position directly. */
-__global__ static void v41_hc_mean_kernel(float *out, const float *hc, uint32_t E, uint32_t n_hc, uint32_t n_rows,
+template<typename HcT>
+__global__ static void v41_hc_mean_kernel(float *out, const HcT *hc, uint32_t E, uint32_t n_hc, uint32_t n_rows,
                                           uint32_t src_row0, uint32_t slot, uint32_t n_slot,
                                           uint32_t dst_pos0, uint32_t cap, const int32_t *posd) {
     const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (uint64_t)n_rows * E) return;
     const uint32_t t = (uint32_t)(i / E), d = (uint32_t)(i % E);
-    const float *h = hc + (uint64_t)(src_row0 + t) * n_hc * E + d;
+    const HcT *h = hc + (uint64_t)(src_row0 + t) * n_hc * E + d;
     float s = 0.f;
-    for (uint32_t c = 0; c < n_hc; c++) s += h[(uint64_t)c * E];
+    for (uint32_t c = 0; c < n_hc; c++) {
+        if constexpr (sizeof(HcT) == 2u) s += __bfloat162float(h[(uint64_t)c * E]);
+        else s += (float)h[(uint64_t)c * E];
+    }
     const uint32_t pos = posd ? (uint32_t)posd[0] + src_row0 : dst_pos0;
     out[(uint64_t)((pos + t) % cap) * n_slot * E + (uint64_t)slot * E + d] = s / (float)n_hc;
 }
@@ -182,10 +186,21 @@ extern "C" int ds4_gpu_v41_hc_mean_tensor(ds4_gpu_tensor *out, const ds4_gpu_ten
     if (!out || !hc || !n_rows || !cap || n_rows > cap) return 0;
     const uint64_t n = (uint64_t)n_rows * n_embd;
     if (out->bytes < (uint64_t)cap * n_slot * n_embd * 4) return 0;
-    v41_hc_mean_kernel<<<(unsigned)((n + 255) / 256), 256, 0, ds4_current_stream()>>>(
+    v41_hc_mean_kernel<float><<<(unsigned)((n + 255) / 256), 256, 0, ds4_current_stream()>>>(
         (float *)out->ptr, (const float *)hc->ptr, n_embd, n_hc, n_rows, src_row0, slot, n_slot,
         dst_pos0, cap, posd ? (const int32_t *)posd->ptr : NULL);
     return cuda_ok(cudaGetLastError(), "v41 hc mean");
+}
+extern "C" int ds4_gpu_v41_hc_mean_bf16_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *hc, uint32_t n_embd, uint32_t n_hc,
+                                    uint32_t n_rows, uint32_t src_row0, uint32_t slot, uint32_t n_slot,
+                                    uint32_t dst_pos0, uint32_t cap, const ds4_gpu_tensor *posd) {
+    if (!out || !hc || !n_rows || !cap || n_rows > cap) return 0;
+    const uint64_t n = (uint64_t)n_rows * n_embd;
+    if (out->bytes < (uint64_t)cap * n_slot * n_embd * 4) return 0;
+    v41_hc_mean_kernel<__nv_bfloat16><<<(unsigned)((n + 255) / 256), 256, 0, ds4_current_stream()>>>(
+        (float *)out->ptr, (const __nv_bfloat16 *)hc->ptr, n_embd, n_hc, n_rows, src_row0, slot, n_slot,
+        dst_pos0, cap, posd ? (const int32_t *)posd->ptr : NULL);
+    return cuda_ok(cudaGetLastError(), "v41 hc mean bf16");
 }
 
 /* Ring -> contiguous: dst[t] = ring[(first_row + t) % cap].  One block per

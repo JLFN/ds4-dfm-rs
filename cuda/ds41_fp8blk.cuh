@@ -305,9 +305,12 @@ static int v41_fp8blk_gemv_g(const uint8_t *w, const uint8_t *sc, uint64_t in_di
         if (!cuda_ok(cudaGetLastError(), "v41 fp8blk x bf16")) return 0;
         x16 = xbuf;
     }
-    #define V41_FP8GEMV_LAUNCH(NT, XB) v41_fp8blk_gemv_kernel<NT, XB><<<grid, 256, 0, ds4_current_stream()>>>( \
-        out, w, sc, x, x16, (uint32_t)in_dim, (uint32_t)out_dim, sbc, ksplit, \
-        x_stride, out_stride, x_gstride, out_gstride)
+    #define V41_FP8GEMV_LAUNCH(NT, XB) do { \
+        v41_pdl_register((const void *)v41_fp8blk_gemv_kernel<NT, XB>); \
+        v41_fp8blk_gemv_kernel<NT, XB><<<grid, 256, 0, ds4_current_stream()>>>( \
+            out, w, sc, x, x16, (uint32_t)in_dim, (uint32_t)out_dim, sbc, ksplit, \
+            x_stride, out_stride, x_gstride, out_gstride); \
+    } while (0)
     switch (n_tok) {
         case 1: V41_FP8GEMV_LAUNCH(1u, 0u); break;  case 2: V41_FP8GEMV_LAUNCH(2u, 1u); break;
         case 3: V41_FP8GEMV_LAUNCH(3u, 1u); break;  case 4: V41_FP8GEMV_LAUNCH(4u, 1u); break;

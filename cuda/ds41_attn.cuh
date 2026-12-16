@@ -47,6 +47,8 @@ __device__ __forceinline__ static uint64_t v41_win_row(int64_t a, uint32_t pos0,
 }
 
 /* ---- RoPE (cuda_v41_2.inc.cu:8-43) ---- */
+#ifndef DS4_V41_ROPE_FREQ
+#define DS4_V41_ROPE_FREQ
 __device__ __forceinline__ static float v41_rope_freq(uint32_t i, uint32_t dim, float theta, uint32_t osl,
                                                       float factor, float beta_fast, float beta_slow) {
     float f = 1.0f / powf(theta, (float)(2u * i) / (float)dim);
@@ -62,6 +64,7 @@ __device__ __forceinline__ static float v41_rope_freq(uint32_t i, uint32_t dim, 
     }
     return f;
 }
+#endif
 __global__ static void v41_rope_kernel(float *x, const int32_t *pos, uint32_t n_head, uint32_t head_dim, uint32_t n_rot,
                                        float theta, uint32_t osl, float factor, float bf, float bs, int inverse) {
     v41_pdl_wait();

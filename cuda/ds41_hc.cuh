@@ -124,6 +124,97 @@ __global__ static void v41_hc_mix_fused_kernel(float *mix, float *part, uint32_t
 }
 static v41_scratch g_v41_hc_part, g_v41_hc_ctr;
 
+static bool v41_hc_env_off(const char *name) {
+    const char *env = getenv(name);
+    return env && !strcmp(env, "0");
+}
+
+template<typename HcT>
+__device__ __forceinline__ static float v41_hc_load(const HcT *p, uint64_t idx) {
+    if constexpr (sizeof(HcT) == 2u) return __bfloat162float(p[idx]);
+    else return (float)p[idx];
+}
+
+template<uint32_t BT, typename HcT>
+__global__ static void v41_hc_dots_kernel(float * __restrict__ mix, const float * __restrict__ w,
+                                          const HcT * __restrict__ hc, uint32_t dim, float eps, uint32_t n_tok) {
+    const uint32_t gid = threadIdx.x >> 6;
+    const uint32_t d4 = threadIdx.x & 63u;
+    const uint32_t w2 = (threadIdx.x >> 5) & 1u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t t = blockIdx.x * BT + gid;
+    const HcT * __restrict__ xt = (t < n_tok) ? (hc + (uint64_t)t * dim) : NULL;
+    __shared__ float4 sw4[24][64];
+    __shared__ float sred[BT][2][25];
+    float ss = 0.f;
+    float acc[24];
+    #pragma unroll
+    for (uint32_t m = 0; m < 24u; m++) acc[m] = 0.f;
+    const uint32_t n_slices = dim >> 8;
+    for (uint32_t sl = 0; sl < n_slices; sl++) {
+        const uint32_t col4 = sl * 64u;
+        for (uint32_t idx = threadIdx.x; idx < 24u * 64u; idx += blockDim.x) {
+            const uint32_t m = idx >> 6, c = idx & 63u;
+            sw4[m][c] = ((const float4 *)(w + (uint64_t)m * dim))[col4 + c];
+        }
+        __syncthreads();
+        if (xt) {
+            float4 xv;
+            if constexpr (sizeof(HcT) == 2u) {
+                const uint2 raw = ((const uint2 *)xt)[col4 + d4];
+                __nv_bfloat162 b0, b1;
+                memcpy(&b0, &raw.x, 4); memcpy(&b1, &raw.y, 4);
+                const float2 f0 = __bfloat1622float2(b0), f1 = __bfloat1622float2(b1);
+                xv = make_float4(f0.x, f0.y, f1.x, f1.y);
+            } else {
+                xv = ((const float4 *)xt)[col4 + d4];
+            }
+            ss += xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+            #pragma unroll
+            for (uint32_t m = 0; m < 24u; m++) {
+                const float4 wm = sw4[m][d4];
+                acc[m] += wm.x * xv.x + wm.y * xv.y + wm.z * xv.z + wm.w * xv.w;
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+    if (lane == 0u) sred[gid][w2][24] = ss;
+    #pragma unroll
+    for (uint32_t m = 0; m < 24u; m++) {
+        float vm = acc[m];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) vm += __shfl_xor_sync(0xffffffffu, vm, off);
+        if (lane == 0u) sred[gid][w2][m] = vm;
+    }
+    __syncthreads();
+    if (t < n_tok && d4 < 24u) {
+        const float ss_tot = sred[gid][0][24] + sred[gid][1][24];
+        const float inv = rsqrtf(ss_tot / (float)dim + eps);
+        mix[(uint64_t)t * 24u + d4] = (sred[gid][0][d4] + sred[gid][1][d4]) * inv;
+    }
+}
+
+extern "C" int ds4_gpu_v41_hc_mix_bf16_tensor(ds4_gpu_tensor *mix, const ds4_gpu_tensor *hc, const void *model_map, uint64_t model_size,
+                                              uint64_t fn_offset, uint32_t n_embd, uint32_t n_hc, uint32_t n_tok, float eps) {
+    const uint32_t dim = n_embd * n_hc, mix_hc = 2u * n_hc + n_hc * n_hc;
+    if (!mix || !hc || dim != 20480u || mix_hc != 24u ||
+        hc->bytes < (uint64_t)n_tok * dim * 2u || mix->bytes < (uint64_t)n_tok * mix_hc * 4u) return 0;
+    const uint64_t wbytes = (uint64_t)dim * mix_hc * 4u;
+    if (fn_offset > model_size || wbytes > model_size - fn_offset) return 0;
+    const float *W = (const float *)cuda_model_range_ptr(model_map, fn_offset, wbytes, "v41 hc fn");
+    if (!W || (((uintptr_t)W & 15u) != 0u) || (((uintptr_t)hc->ptr & 7u) != 0u)) return 0;
+    if (n_tok >= 64u) {
+        v41_hc_dots_kernel<4u, __nv_bfloat16><<<(n_tok + 3u) / 4u, 256, 0, ds4_current_stream()>>>(
+            (float *)mix->ptr, W, (const __nv_bfloat16 *)hc->ptr, dim, eps, n_tok);
+    } else {
+        v41_hc_dots_kernel<1u, __nv_bfloat16><<<n_tok, 64, 0, ds4_current_stream()>>>(
+            (float *)mix->ptr, W, (const __nv_bfloat16 *)hc->ptr, dim, eps, n_tok);
+    }
+    return cuda_ok(cudaGetLastError(), "v41 hc mix bf16");
+}
+
 extern "C" int ds4_gpu_v41_hc_mix_tensor(ds4_gpu_tensor *mix, const ds4_gpu_tensor *hc, const void *model_map, uint64_t model_size,
                                          uint64_t fn_offset, uint32_t n_embd, uint32_t n_hc, uint32_t n_tok, float eps) {
     const uint32_t dim = n_embd * n_hc, mix_hc = 2u * n_hc + n_hc * n_hc;
@@ -151,6 +242,22 @@ extern "C" int ds4_gpu_v41_hc_mix_tensor(ds4_gpu_tensor *mix, const ds4_gpu_tens
             v41_hc_mix_fused_kernel<<<mix_hc * V41_HC_MIX_SPLIT, 1024, 0, ds4_current_stream()>>>(
                 (float *)mix->ptr, part, ctr, W, (const float *)hc->ptr, dim, mix_hc, eps, 32u, V41_HC_MIX_SPLIT, n_tok);
             return cuda_ok(cudaGetLastError(), "v41 hc mix fused");
+        }
+    }
+    static int dots_off = -1;
+    if (dots_off < 0) dots_off = v41_hc_env_off("DS4_DS41_HC_DOTS");
+    if (!dots_off && dim == 20480u && mix_hc == 24u &&
+        fn_offset <= model_size && wbytes <= model_size - fn_offset) {
+        const float *W = (const float *)cuda_model_range_ptr(model_map, fn_offset, wbytes, "v41 hc fn");
+        if (W && ((((uintptr_t)W | (uintptr_t)hc->ptr) & 15u) == 0u)) {
+            if (n_tok >= 64u) {
+                v41_hc_dots_kernel<4u, float><<<(n_tok + 3u) / 4u, 256, 0, ds4_current_stream()>>>(
+                    (float *)mix->ptr, W, (const float *)hc->ptr, dim, eps, n_tok);
+            } else {
+                v41_hc_dots_kernel<1u, float><<<n_tok, 64, 0, ds4_current_stream()>>>(
+                    (float *)mix->ptr, W, (const float *)hc->ptr, dim, eps, n_tok);
+            }
+            return cuda_ok(cudaGetLastError(), "v41 hc mix dots");
         }
     }
     static v41_scratch g_v41_hc_inv;
@@ -209,19 +316,26 @@ extern "C" int ds4_gpu_v41_hc_split_tensor(ds4_gpu_tensor *pre, ds4_gpu_tensor *
 }
 
 /* ---- hc_pre (cuda_v41_hc.inc.cu:233-245) ---- */
-__global__ static void v41_hc_pre_kernel(float *out, const float *hc, const float *pre, uint32_t n_embd, uint32_t n_hc) {
+template<typename HcT>
+__global__ static void v41_hc_pre_kernel(float *out, const HcT *hc, const float *pre, uint32_t n_embd, uint32_t n_hc) {
     const uint32_t n = blockIdx.y;
     const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= n_embd) return;
     float s = 0.f;
-    for (uint32_t c = 0; c < n_hc; c++) s += pre[n * n_hc + c] * hc[((uint64_t)n * n_hc + c) * n_embd + d];
+    for (uint32_t c = 0; c < n_hc; c++) s += pre[n * n_hc + c] * v41_hc_load(hc, ((uint64_t)n * n_hc + c) * n_embd + d);
     out[(uint64_t)n * n_embd + d] = v41_bf16r(s);
 }
 extern "C" int ds4_gpu_v41_hc_pre_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *hc, const ds4_gpu_tensor *pre,
                                          uint32_t n_embd, uint32_t n_hc, uint32_t n_tok) {
     if (!out || !hc || !pre) return 0;
-    v41_hc_pre_kernel<<<dim3((n_embd + 255) / 256, n_tok), 256, 0, ds4_current_stream()>>>((float *)out->ptr, (const float *)hc->ptr, (const float *)pre->ptr, n_embd, n_hc);
+    v41_hc_pre_kernel<float><<<dim3((n_embd + 255) / 256, n_tok), 256, 0, ds4_current_stream()>>>((float *)out->ptr, (const float *)hc->ptr, (const float *)pre->ptr, n_embd, n_hc);
     return cuda_ok(cudaGetLastError(), "v41 hc pre");
+}
+extern "C" int ds4_gpu_v41_hc_pre_bf16_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *hc, const ds4_gpu_tensor *pre,
+                                              uint32_t n_embd, uint32_t n_hc, uint32_t n_tok) {
+    if (!out || !hc || !pre) return 0;
+    v41_hc_pre_kernel<__nv_bfloat16><<<dim3((n_embd + 255) / 256, n_tok), 256, 0, ds4_current_stream()>>>((float *)out->ptr, (const __nv_bfloat16 *)hc->ptr, (const float *)pre->ptr, n_embd, n_hc);
+    return cuda_ok(cudaGetLastError(), "v41 hc pre bf16");
 }
 
 /* ---- the fused split + hc_pre + rms_norm (cuda_v41_hc.inc.cu:246-404) ----
@@ -230,8 +344,9 @@ extern "C" int ds4_gpu_v41_hc_pre_tensor(ds4_gpu_tensor *out, const ds4_gpu_tens
  * down from the previous layer (the official Block.forward pre_mix).  Using
  * the same slot here does not error — every layer's residual mixing
  * coefficients shift one layer and the output still looks plausible. */
+template<typename HcT>
 __global__ static void v41_hc_fused_kernel(float *pre, float *post, float *comb, float *x, float *xn,
-                                           const float *mix, const float *hc, const float *pre_in,
+                                           const float *mix, const HcT *hc, const float *pre_in,
                                            const float *scale, const float *base,
                                            const float *nw, uint32_t n_embd, uint32_t n_hc, uint32_t iters,
                                            float hc_eps, float norm_eps) {
@@ -295,9 +410,9 @@ __global__ static void v41_hc_fused_kernel(float *pre, float *post, float *comb,
     /* hc_pre does not wait on the sinkhorn (2026-09-23): it consumes pre_in
      * (the previous layer's), independent of this layer's warp-0 work. */
     float acc = 0.f;
-    const float *hcn = hc + (uint64_t)n * n_hc * n_embd;
+    const HcT *hcn = hc + (uint64_t)n * n_hc * n_embd;
     const float *pin = pre_in + (uint64_t)n * n_hc;
-    float *xr = x + (uint64_t)n * n_embd;
+    float *xr = x ? (x + (uint64_t)n * n_embd) : NULL;
     /* The n_hc == 4, n_embd <= 5*blockDim specialization reads this thread's 5
      * d's x 4 paths in one batch (same values and order as the loop below). */
     constexpr uint32_t DP = 5u;
@@ -308,7 +423,7 @@ __global__ static void v41_hc_fused_kernel(float *pre, float *post, float *comb,
         for (uint32_t j = 0; j < DP; j++) {
             const uint32_t d = threadIdx.x + j * blockDim.x;
             #pragma unroll
-            for (uint32_t k = 0; k < 4u; k++) hv[j][k] = d < n_embd ? hcn[(uint64_t)k * n_embd + d] : 0.f;
+            for (uint32_t k = 0; k < 4u; k++) hv[j][k] = d < n_embd ? v41_hc_load(hcn, (uint64_t)k * n_embd + d) : 0.f;
             wv[j] = d < n_embd ? nw[d] : 0.f;
         }
         const float p0 = pin[0], p1 = pin[1], p2 = pin[2], p3 = pin[3];
@@ -319,13 +434,21 @@ __global__ static void v41_hc_fused_kernel(float *pre, float *post, float *comb,
                 float v = 0.f;
                 v += p0 * hv[j][0]; v += p1 * hv[j][1]; v += p2 * hv[j][2]; v += p3 * hv[j][3];
                 v = v41_bf16r(v);
-                xr[d] = v; vv[j] = v;
+                if (xr) xr[d] = v;
+                vv[j] = v;
                 acc += v * v;
             }
         }
         sh[threadIdx.x] = acc;
         __syncthreads();
-        for (uint32_t k = blockDim.x / 2; k > 0; k >>= 1) { if (threadIdx.x < k) sh[threadIdx.x] += sh[threadIdx.x + k]; __syncthreads(); }
+        for (uint32_t k = blockDim.x / 2; k > 32u; k >>= 1) { if (threadIdx.x < k) sh[threadIdx.x] += sh[threadIdx.x + k]; __syncthreads(); }
+        if (threadIdx.x < 32u) {
+            float v = sh[threadIdx.x] + sh[threadIdx.x + 32u];
+            #pragma unroll
+            for (int k = 16; k > 0; k >>= 1) v += __shfl_down_sync(0xffffffffu, v, k);
+            if (threadIdx.x == 0u) sh[0] = v;
+        }
+        __syncthreads();
         const float inv = rsqrtf(sh[0] / (float)n_embd + norm_eps);
         #pragma unroll
         for (uint32_t j = 0; j < DP; j++) { const uint32_t d = threadIdx.x + j * blockDim.x; if (d < n_embd) on[d] = v41_bf16r(wv[j] * (vv[j] * inv)); }
@@ -333,14 +456,21 @@ __global__ static void v41_hc_fused_kernel(float *pre, float *post, float *comb,
     }
     for (uint32_t d = threadIdx.x; d < n_embd; d += blockDim.x) {
         float v = 0.f;
-        for (uint32_t k = 0; k < n_hc; k++) v += pin[k] * hcn[(uint64_t)k * n_embd + d];
+        for (uint32_t k = 0; k < n_hc; k++) v += pin[k] * v41_hc_load(hcn, (uint64_t)k * n_embd + d);
         v = v41_bf16r(v);
-        xr[d] = v;
+        if (xr) xr[d] = v;
         acc += v * v;
     }
     sh[threadIdx.x] = acc;
     __syncthreads();
-    for (uint32_t k = blockDim.x / 2; k > 0; k >>= 1) { if (threadIdx.x < k) sh[threadIdx.x] += sh[threadIdx.x + k]; __syncthreads(); }
+    for (uint32_t k = blockDim.x / 2; k > 32u; k >>= 1) { if (threadIdx.x < k) sh[threadIdx.x] += sh[threadIdx.x + k]; __syncthreads(); }
+    if (threadIdx.x < 32u) {
+        float v = sh[threadIdx.x] + sh[threadIdx.x + 32u];
+        #pragma unroll
+        for (int k = 16; k > 0; k >>= 1) v += __shfl_down_sync(0xffffffffu, v, k);
+        if (threadIdx.x == 0u) sh[0] = v;
+    }
+    __syncthreads();
     const float inv = rsqrtf(sh[0] / (float)n_embd + norm_eps);
     for (uint32_t d = threadIdx.x; d < n_embd; d += blockDim.x) on[d] = v41_bf16r(nw[d] * (xr[d] * inv));
 }
@@ -351,20 +481,38 @@ extern "C" int ds4_gpu_v41_hc_fused_tensor(ds4_gpu_tensor *pre, ds4_gpu_tensor *
                                            uint64_t scale_offset, uint64_t base_offset, uint64_t norm_offset,
                                            uint32_t n_embd, uint32_t n_hc, uint32_t iters, float hc_eps, float norm_eps,
                                            uint32_t n_tok) {
-    if (!pre || !post || !comb || !x || !xn || !mix || !hc || !pre_in || n_hc > 5u) return 0;   /* n_hc^2 in one warp */
+    if (!pre || !post || !comb || !xn || !mix || !hc || !pre_in || n_hc > 5u) return 0;   /* n_hc^2 in one warp */
+    if (!x && !(n_hc == 4u && n_embd <= 5u * 1024u)) return 0;
     const uint32_t mix_hc = 2u * n_hc + n_hc * n_hc;
     const float *sc = (const float *)cuda_model_range_ptr(model_map, scale_offset, 12, "v41 hc scale");
     const float *bs = (const float *)cuda_model_range_ptr(model_map, base_offset, (uint64_t)mix_hc * 4, "v41 hc base");
     const float *nw = (const float *)cuda_model_range_ptr(model_map, norm_offset, (uint64_t)n_embd * 4, "v41 norm w");
     if (!sc || !bs || !nw) return 0;
-    /* 1024 threads (2026-09-17, ncu): the grid is n_tok — one block at decode
-     * — and the rms tree changes slots with the thread count, so this cut's
-     * gate is the quality scale, not cmp. */
-    v41_hc_fused_kernel<<<n_tok, 1024, 0, ds4_current_stream()>>>((float *)pre->ptr, (float *)post->ptr, (float *)comb->ptr,
-        (float *)x->ptr, (float *)xn->ptr, (const float *)mix->ptr, (const float *)hc->ptr,
+    v41_hc_fused_kernel<float><<<n_tok, 1024, 0, ds4_current_stream()>>>((float *)pre->ptr, (float *)post->ptr, (float *)comb->ptr,
+        x ? (float *)x->ptr : NULL, (float *)xn->ptr, (const float *)mix->ptr, (const float *)hc->ptr,
         (const float *)pre_in->ptr, sc, bs, nw,
         n_embd, n_hc, iters, hc_eps, norm_eps);
     return cuda_ok(cudaGetLastError(), "v41 hc fused");
+}
+extern "C" int ds4_gpu_v41_hc_fused_bf16_tensor(ds4_gpu_tensor *pre, ds4_gpu_tensor *post, ds4_gpu_tensor *comb,
+                                                ds4_gpu_tensor *x, ds4_gpu_tensor *xn, const ds4_gpu_tensor *mix,
+                                                const ds4_gpu_tensor *hc, const ds4_gpu_tensor *pre_in,
+                                                const void *model_map, uint64_t model_size,
+                                                uint64_t scale_offset, uint64_t base_offset, uint64_t norm_offset,
+                                                uint32_t n_embd, uint32_t n_hc, uint32_t iters, float hc_eps, float norm_eps,
+                                                uint32_t n_tok) {
+    if (!pre || !post || !comb || !xn || !mix || !hc || !pre_in || n_hc > 5u) return 0;
+    if (!x && !(n_hc == 4u && n_embd <= 5u * 1024u)) return 0;
+    const uint32_t mix_hc = 2u * n_hc + n_hc * n_hc;
+    const float *sc = (const float *)cuda_model_range_ptr(model_map, scale_offset, 12, "v41 hc scale");
+    const float *bs = (const float *)cuda_model_range_ptr(model_map, base_offset, (uint64_t)mix_hc * 4, "v41 hc base");
+    const float *nw = (const float *)cuda_model_range_ptr(model_map, norm_offset, (uint64_t)n_embd * 4, "v41 norm w");
+    if (!sc || !bs || !nw) return 0;
+    v41_hc_fused_kernel<__nv_bfloat16><<<n_tok, 1024, 0, ds4_current_stream()>>>((float *)pre->ptr, (float *)post->ptr, (float *)comb->ptr,
+        x ? (float *)x->ptr : NULL, (float *)xn->ptr, (const float *)mix->ptr, (const __nv_bfloat16 *)hc->ptr,
+        (const float *)pre_in->ptr, sc, bs, nw,
+        n_embd, n_hc, iters, hc_eps, norm_eps);
+    return cuda_ok(cudaGetLastError(), "v41 hc fused bf16");
 }
 
 /* ---- hc_post (cuda_v41_hc.inc.cu:409-430): out[k][d] = post[k]*y[d] + sum_j comb[j][k]*res[j][d] -> bf16 ---- */
@@ -381,10 +529,97 @@ __global__ static void v41_hc_post_kernel(float *out, const float *y, const floa
         out[((uint64_t)n * n_hc + k) * n_embd + d] = v41_bf16r(s);
     }
 }
+__global__ static void v41_hc_post_vec4_kernel(float * __restrict__ out, const float * __restrict__ y,
+                                               const float * __restrict__ res, const float * __restrict__ post,
+                                               const float * __restrict__ comb, uint32_t n_embd) {
+    v41_pdl_wait();
+    const uint32_t n = blockIdx.y;
+    const uint32_t d4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t n4 = n_embd >> 2;
+    if (d4 >= n4) return;
+    const float4 yv = ((const float4 *)(y + (uint64_t)n * n_embd))[d4];
+    const float4 * __restrict__ rbase = (const float4 *)(res + (uint64_t)n * 4u * n_embd);
+    float4 * __restrict__ obase = (float4 *)(out + (uint64_t)n * 4u * n_embd);
+    const float4 r0 = rbase[0u * n4 + d4];
+    const float4 r1 = rbase[1u * n4 + d4];
+    const float4 r2 = rbase[2u * n4 + d4];
+    const float4 r3 = rbase[3u * n4 + d4];
+    const float * __restrict__ pn = post + (uint64_t)n * 4u;
+    const float * __restrict__ cn = comb + (uint64_t)n * 16u;
+    #pragma unroll
+    for (uint32_t k = 0; k < 4u; k++) {
+        const float pk = pn[k];
+        const float c0 = cn[0u + k], c1 = cn[4u + k], c2 = cn[8u + k], c3 = cn[12u + k];
+        float4 o;
+        o.x = v41_bf16r((((pk * yv.x + c0 * r0.x) + c1 * r1.x) + c2 * r2.x) + c3 * r3.x);
+        o.y = v41_bf16r((((pk * yv.y + c0 * r0.y) + c1 * r1.y) + c2 * r2.y) + c3 * r3.y);
+        o.z = v41_bf16r((((pk * yv.z + c0 * r0.z) + c1 * r1.z) + c2 * r2.z) + c3 * r3.z);
+        o.w = v41_bf16r((((pk * yv.w + c0 * r0.w) + c1 * r1.w) + c2 * r2.w) + c3 * r3.w);
+        obase[(uint64_t)k * n4 + d4] = o;
+    }
+}
+__global__ static void v41_hc_post_bf16_vec4_kernel(__nv_bfloat16 * __restrict__ out, const float * __restrict__ y,
+                                                    const __nv_bfloat16 * __restrict__ res, const float * __restrict__ post,
+                                                    const float * __restrict__ comb, uint32_t n_embd) {
+    const uint32_t n = blockIdx.y;
+    const uint32_t d4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t n4 = n_embd >> 2;
+    if (d4 >= n4) return;
+    const float4 yv = ((const float4 *)(y + (uint64_t)n * n_embd))[d4];
+    const uint2 * __restrict__ rbase = (const uint2 *)(res + (uint64_t)n * 4u * n_embd);
+    uint2 * __restrict__ obase = (uint2 *)(out + (uint64_t)n * 4u * n_embd);
+    auto unpack4 = [](uint2 u) -> float4 {
+        __nv_bfloat162 b0, b1;
+        memcpy(&b0, &u.x, 4); memcpy(&b1, &u.y, 4);
+        const float2 f0 = __bfloat1622float2(b0), f1 = __bfloat1622float2(b1);
+        return make_float4(f0.x, f0.y, f1.x, f1.y);
+    };
+    const float4 r0 = unpack4(rbase[0u * n4 + d4]);
+    const float4 r1 = unpack4(rbase[1u * n4 + d4]);
+    const float4 r2 = unpack4(rbase[2u * n4 + d4]);
+    const float4 r3 = unpack4(rbase[3u * n4 + d4]);
+    const float * __restrict__ pn = post + (uint64_t)n * 4u;
+    const float * __restrict__ cn = comb + (uint64_t)n * 16u;
+    #pragma unroll
+    for (uint32_t k = 0; k < 4u; k++) {
+        const float pk = pn[k];
+        const float c0 = cn[0u + k], c1 = cn[4u + k], c2 = cn[8u + k], c3 = cn[12u + k];
+        const float ox = (((pk * yv.x + c0 * r0.x) + c1 * r1.x) + c2 * r2.x) + c3 * r3.x;
+        const float oy = (((pk * yv.y + c0 * r0.y) + c1 * r1.y) + c2 * r2.y) + c3 * r3.y;
+        const float oz = (((pk * yv.z + c0 * r0.z) + c1 * r1.z) + c2 * r2.z) + c3 * r3.z;
+        const float ow = (((pk * yv.w + c0 * r0.w) + c1 * r1.w) + c2 * r2.w) + c3 * r3.w;
+        const __nv_bfloat162 p0 = __floats2bfloat162_rn(ox, oy);
+        const __nv_bfloat162 p1 = __floats2bfloat162_rn(oz, ow);
+        uint2 outv; memcpy(&outv.x, &p0, 4); memcpy(&outv.y, &p1, 4);
+        obase[(uint64_t)k * n4 + d4] = outv;
+    }
+}
+extern "C" int ds4_gpu_v41_hc_post_bf16_tensor(ds4_gpu_tensor *out_hc, const ds4_gpu_tensor *y, const ds4_gpu_tensor *res,
+                                               const ds4_gpu_tensor *post, const ds4_gpu_tensor *comb,
+                                               uint32_t n_embd, uint32_t n_hc, uint32_t n_tok) {
+    if (!out_hc || !y || !res || !post || !comb || out_hc->ptr == res->ptr || n_hc != 4u || (n_embd & 3u)) return 0;
+    if ((((uintptr_t)out_hc->ptr & 7u) != 0u) || (((uintptr_t)res->ptr & 7u) != 0u) || (((uintptr_t)y->ptr & 15u) != 0u)) return 0;
+    const uint32_t n4 = n_embd >> 2;
+    v41_hc_post_bf16_vec4_kernel<<<dim3((n4 + 255u) / 256u, n_tok), 256u, 0, ds4_current_stream()>>>(
+        (__nv_bfloat16 *)out_hc->ptr, (const float *)y->ptr, (const __nv_bfloat16 *)res->ptr,
+        (const float *)post->ptr, (const float *)comb->ptr, n_embd);
+    return cuda_ok(cudaGetLastError(), "v41 hc post bf16 vec4");
+}
 extern "C" int ds4_gpu_v41_hc_post_tensor(ds4_gpu_tensor *out_hc, const ds4_gpu_tensor *y, const ds4_gpu_tensor *res,
                                           const ds4_gpu_tensor *post, const ds4_gpu_tensor *comb,
                                           uint32_t n_embd, uint32_t n_hc, uint32_t n_tok) {
     if (!out_hc || !y || !res || !post || !comb || out_hc->ptr == res->ptr) return 0;   /* no in-place: every k reads all j */
+    static int post_opt_off = -1;
+    if (post_opt_off < 0) post_opt_off = v41_hc_env_off("DS4_DS41_HC_OPT");
+    if (!post_opt_off && n_tok <= V41_GEMV_MAX_TOK && n_hc == 4u && (n_embd & 3u) == 0u &&
+        ((((uintptr_t)out_hc->ptr | (uintptr_t)y->ptr | (uintptr_t)res->ptr) & 15u) == 0u)) {
+        const uint32_t n4 = n_embd >> 2;
+        v41_pdl_register((const void *)v41_hc_post_vec4_kernel);
+        v41_hc_post_vec4_kernel<<<dim3((n4 + 63u) / 64u, n_tok), 64u, 0, ds4_current_stream()>>>(
+            (float *)out_hc->ptr, (const float *)y->ptr, (const float *)res->ptr,
+            (const float *)post->ptr, (const float *)comb->ptr, n_embd);
+        return cuda_ok(cudaGetLastError(), "v41 hc post vec4");
+    }
     v41_hc_post_kernel<<<dim3((n_embd + 255) / 256, n_tok), 256, 0, ds4_current_stream()>>>((float *)out_hc->ptr, (const float *)y->ptr, (const float *)res->ptr,
                                                                                              (const float *)post->ptr, (const float *)comb->ptr, n_embd, n_hc);
     return cuda_ok(cudaGetLastError(), "v41 hc post");

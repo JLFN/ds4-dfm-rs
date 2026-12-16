@@ -24,16 +24,18 @@
 
 /* engram gate: one block per (token, hc row), 256 threads, three tree
  * reductions in shared memory (cuda_v41_3.inc.cu:109-134). */
-__global__ static void v41_engram_gate_kernel(float *hc, const float *kv, const float *qw, const float *kw,
+template<typename HcT>
+__global__ static void v41_engram_gate_kernel(HcT *hc, const float *kv, const float *qw, const float *kw,
                                               uint32_t E, uint32_t n_hc, float eps) {
     v41_pdl_wait();   /* PDL: first instruction waits for the upstream; no-op when not launched through PDL */
     const uint32_t t = blockIdx.y, c = blockIdx.x;
-    float *h = hc + ((uint64_t)t * n_hc + c) * E;
+    HcT *h = hc + ((uint64_t)t * n_hc + c) * E;
     const float *key = kv + (uint64_t)t * (n_hc + 1u) * E + (uint64_t)c * E;
     const float *val = kv + (uint64_t)t * (n_hc + 1u) * E + (uint64_t)n_hc * E;
     float sh = 0.f, sk = 0.f, sd = 0.f;
     for (uint32_t d = threadIdx.x; d < E; d += blockDim.x) {
-        const float hv = h[d], kv_ = key[d], w = qw[c * E + d] * kw[c * E + d];
+        const float hv = sizeof(HcT) == 2u ? __bfloat162float(h[d]) : (float)h[d];
+        const float kv_ = key[d], w = qw[c * E + d] * kw[c * E + d];
         sh += hv * hv; sk += kv_ * kv_; sd += hv * w * kv_;
     }
     __shared__ float r[3][256];
@@ -47,7 +49,10 @@ __global__ static void v41_engram_gate_kernel(float *hc, const float *kv, const 
     const float mag = sqrtf(fmaxf(fabsf(dot), 1e-6f));
     const float z = copysignf(mag, dot);
     const float gate = 1.0f / (1.0f + expf(-z));
-    for (uint32_t d = threadIdx.x; d < E; d += blockDim.x) h[d] = v41_bf16r(h[d] + gate * val[d]);
+    for (uint32_t d = threadIdx.x; d < E; d += blockDim.x) {
+        if constexpr (sizeof(HcT) == 2u) h[d] = __float2bfloat16_rn(__bfloat162float(h[d]) + gate * val[d]);
+        else h[d] = v41_bf16r((float)h[d] + gate * val[d]);
+    }
 }
 extern "C" int ds4_gpu_v41_engram_gate_tensor(ds4_gpu_tensor *hc, const ds4_gpu_tensor *kv, const void *model_map, uint64_t model_size,
                                    uint64_t q_w_offset, uint64_t k_w_offset, uint32_t n_embd, uint32_t n_hc, uint32_t n_tok, float eps) {
@@ -55,8 +60,17 @@ extern "C" int ds4_gpu_v41_engram_gate_tensor(ds4_gpu_tensor *hc, const ds4_gpu_
     const float *qw = (const float *)cuda_model_range_ptr(model_map, q_w_offset, (uint64_t)n_hc * n_embd * 4, "v41 engram q");
     const float *kw = (const float *)cuda_model_range_ptr(model_map, k_w_offset, (uint64_t)n_hc * n_embd * 4, "v41 engram k");
     if (!qw || !kw) return 0;
-    v41_engram_gate_kernel<<<dim3(n_hc, n_tok), 256, 0, ds4_current_stream()>>>((float *)hc->ptr, (const float *)kv->ptr, qw, kw, n_embd, n_hc, eps);
+    v41_engram_gate_kernel<float><<<dim3(n_hc, n_tok), 256, 0, ds4_current_stream()>>>((float *)hc->ptr, (const float *)kv->ptr, qw, kw, n_embd, n_hc, eps);
     return cuda_ok(cudaGetLastError(), "v41 engram gate");
+}
+extern "C" int ds4_gpu_v41_engram_gate_bf16_tensor(ds4_gpu_tensor *hc, const ds4_gpu_tensor *kv, const void *model_map, uint64_t model_size,
+                                        uint64_t q_w_offset, uint64_t k_w_offset, uint32_t n_embd, uint32_t n_hc, uint32_t n_tok, float eps) {
+    if (!hc || !kv || hc->bytes < (uint64_t)n_tok * n_hc * n_embd * 2u) return 0;
+    const float *qw = (const float *)cuda_model_range_ptr(model_map, q_w_offset, (uint64_t)n_hc * n_embd * 4, "v41 engram q");
+    const float *kw = (const float *)cuda_model_range_ptr(model_map, k_w_offset, (uint64_t)n_hc * n_embd * 4, "v41 engram k");
+    if (!qw || !kw) return 0;
+    v41_engram_gate_kernel<__nv_bfloat16><<<dim3(n_hc, n_tok), 256, 0, ds4_current_stream()>>>((__nv_bfloat16 *)hc->ptr, (const float *)kv->ptr, qw, kw, n_embd, n_hc, eps);
+    return cuda_ok(cudaGetLastError(), "v41 engram gate bf16");
 }
 
 /* ---- the read path's device primitives (cuda_decode_graph.inc.cu) ---- */

@@ -1,0 +1,107 @@
+{
+  "label": "ds4rs_base",
+  "cmd": [
+    "taskset",
+    "-c",
+    "5-9,15-19",
+    "/home/leandro/ds4-dfm-rs/ds4-server",
+    "--cuda",
+    "-m",
+    "/mnt/models/ds41-1214-vq/DeepSeek-V4.1-Flash-vq8sh14-q4k-mtpnative.gguf",
+    "--engram-dir",
+    "/home/leandro/models/ds41-1214-vq/deepseek-engram",
+    "--mem-budget-mb",
+    "110000",
+    "--no-kv-reuse",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "18017",
+    "--mem-floor-gb",
+    "2",
+    "--no-update-check"
+  ],
+  "rows": [
+    {
+      "target_ctx": 2048,
+      "prompt_tokens": 2149,
+      "completion_tokens": 128,
+      "sse_ttft_s": 1.8149,
+      "sse_prefill_tps": 1184.12,
+      "sse_decode_tps": 30.98,
+      "wall_s": 5.957,
+      "timings": null,
+      "text_sha256": "e24713229d8792b9",
+      "text_head": "\"This passage is from Alessandro Manzoni's *I Promessi Sposi* (Chapter 11), describing the aftermath \"",
+      "clocks_mhz": [
+        2190,
+        2177
+      ],
+      "spec_matches": []
+    },
+    {
+      "target_ctx": 8192,
+      "prompt_tokens": 8449,
+      "completion_tokens": 128,
+      "sse_ttft_s": 5.3194,
+      "sse_prefill_tps": 1588.33,
+      "sse_decode_tps": 30.96,
+      "wall_s": 9.463,
+      "timings": null,
+      "text_sha256": "33043ce1523ddc68",
+      "text_head": "\"This passage is from Alessandro Manzoni's *I Promessi Sposi* (The Betrothed), Chapter VIII\u2013IX. It de\"",
+      "clocks_mhz": [
+        2184,
+        2177
+      ],
+      "spec_matches": []
+    },
+    {
+      "target_ctx": 16384,
+      "prompt_tokens": 16546,
+      "completion_tokens": 128,
+      "sse_ttft_s": 9.7259,
+      "sse_prefill_tps": 1701.22,
+      "sse_decode_tps": 34.58,
+      "wall_s": 13.441,
+      "timings": null,
+      "text_sha256": "08a1d7320063ad4b",
+      "text_head": "\"This passage is from Alessandro Manzoni's *I Promessi Sposi* (The Betrothed), Chapter VIII\u2013IX. It de\"",
+      "clocks_mhz": [
+        2184,
+        2177
+      ],
+      "spec_matches": []
+    },
+    {
+      "target_ctx": 32768,
+      "prompt_tokens": 32750,
+      "completion_tokens": 122,
+      "sse_ttft_s": 19.6036,
+      "sse_prefill_tps": 1670.61,
+      "sse_decode_tps": 32.16,
+      "wall_s": 23.402,
+      "timings": null,
+      "text_sha256": "c34e5489189424c1",
+      "text_head": "\"This passage is from Alessandro Manzoni's *The Betrothed* (*I Promessi Sposi*), Chapter IX-X. It des\"",
+      "clocks_mhz": [
+        2184,
+        2177
+      ],
+      "spec_matches": []
+    }
+  ],
+  "code_probe": {
+    "prompt_tokens": 44,
+    "completion_tokens": 256,
+    "sse_ttft_s": 0.2559,
+    "sse_decode_tps": 47.86,
+    "wall_s": 5.595,
+    "timings": null,
+    "text_sha256": "8b6578f970c78550",
+    "text_head": "'```python\\nimport os\\nimport sys\\nimport hashlib\\nimport mimetypes\\nimport unittest\\nimport threading\\nimpo'"
+  },
+  "boot_s": 190.15,
+  "cal_prompt_tokens": 2512,
+  "bytes_per_token": 3.2611
+}

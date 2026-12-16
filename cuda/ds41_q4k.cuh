@@ -226,6 +226,124 @@ static int v41_q4k_gemv(const void *model_map, uint64_t model_size, uint64_t off
     return cuda_ok(cudaGetLastError(), what);
 }
 
+template <uint32_t NT>
+__global__ static void __launch_bounds__(256, 4) v41_q4k_gemv1_pair_stage_kernel(
+        float *out_a, const uint8_t *w_a, uint32_t dim_a, uint32_t ngrp_a,
+        float *out_b, const uint8_t *w_b, uint32_t dim_b, uint32_t ngrp_tot,
+        const float *x, uint32_t in_dim, uint32_t ksplit, int round_out) {
+    extern __shared__ uint4 v41_q4k_st[];
+    __shared__ float red[V41_GEMV_WARPS * NT];
+    const uint32_t rg = blockIdx.x;
+    if (rg >= ngrp_tot) return;
+    const bool is_b = rg >= ngrp_a;
+    float *out = is_b ? out_b : out_a;
+    const uint8_t *w = is_b ? w_b : w_a;
+    const uint32_t out_dim = is_b ? dim_b : dim_a;
+    const uint32_t r0 = (is_b ? (rg - ngrp_a) : rg) * (V41_GEMV_WARPS / ksplit);
+    const uint32_t warp = threadIdx.x >> 5, rpb = V41_GEMV_WARPS / ksplit, rloc = warp / ksplit, kpart = warp % ksplit;
+    const uint32_t nblk = in_dim / V41_Q4K_BLK, r = r0 + rloc;
+    const uint32_t nrows = out_dim - r0 < rpb ? out_dim - r0 : rpb, n16 = nrows * nblk * (V41_Q4K_BYTES / 16u);
+    const uint4 *src = (const uint4 *)(w + (uint64_t)r0 * nblk * V41_Q4K_BYTES);
+    for (uint32_t i = threadIdx.x; i < n16; i += blockDim.x) v41_q4k_st[i] = __ldcs(src + i);
+    v41_pdl_wait();
+    __syncthreads();
+    float acc[NT];
+    #pragma unroll
+    for (uint32_t t = 0; t < NT; t++) acc[t] = 0.f;
+    if (r < out_dim) v41_q4k_rown_smem<NT>((const uint8_t *)v41_q4k_st + (uint64_t)rloc * nblk * V41_Q4K_BYTES, nblk, ksplit, kpart, x, in_dim, acc);
+    v41_q4k_finishn<NT>(acc, out, out_dim, r, out_dim, ksplit, rloc, kpart, round_out, red);
+}
+
+template <uint32_t NT>
+__global__ static void __launch_bounds__(256, 4) v41_q4k_gemv1_pair_pipe_kernel(
+        float *out_a, const uint8_t *w_a, uint32_t dim_a, uint32_t ngrp_a,
+        float *out_b, const uint8_t *w_b, uint32_t dim_b, uint32_t ngrp_tot,
+        const float *x, uint32_t in_dim, uint32_t ksplit, int round_out) {
+    extern __shared__ uint4 v41_q4k_st[];
+    __shared__ float red[V41_GEMV_WARPS * NT];
+    const uint32_t warp = threadIdx.x >> 5, rpb = V41_GEMV_WARPS / ksplit, rloc = warp / ksplit, kpart = warp % ksplit;
+    const uint32_t nblk = in_dim / V41_Q4K_BLK, grp16 = rpb * nblk * (V41_Q4K_BYTES / 16u);
+    uint32_t rg = blockIdx.x, buf = 0;
+    #define V41_Q4K_PAIR_ISSUE(RG, BUF) do {                                                                                \
+        const bool is_b_ = (RG) >= ngrp_a;                                                                                  \
+        const uint8_t *w_ = is_b_ ? w_b : w_a;                                                                              \
+        const uint32_t od_ = is_b_ ? dim_b : dim_a;                                                                         \
+        const uint32_t r0_ = (is_b_ ? ((RG) - ngrp_a) : (RG)) * rpb;                                                        \
+        const uint32_t nr_ = od_ - r0_ < rpb ? od_ - r0_ : rpb;                                                             \
+        const uint32_t n16_ = nr_ * nblk * (V41_Q4K_BYTES / 16u);                                                           \
+        const uint4 *src_ = (const uint4 *)(w_ + (uint64_t)r0_ * nblk * V41_Q4K_BYTES);                                     \
+        uint4 *dst_ = v41_q4k_st + (uint64_t)(BUF) * grp16;                                                                 \
+        for (uint32_t i_ = threadIdx.x; i_ < n16_; i_ += blockDim.x) __pipeline_memcpy_async(dst_ + i_, src_ + i_, 16);     \
+    } while (0)
+    if (rg < ngrp_tot) V41_Q4K_PAIR_ISSUE(rg, 0u);
+    __pipeline_commit();
+    v41_pdl_wait();
+    for (; rg < ngrp_tot; rg += gridDim.x, buf ^= 1u) {
+        if (rg + gridDim.x < ngrp_tot) V41_Q4K_PAIR_ISSUE(rg + gridDim.x, buf ^ 1u);
+        __pipeline_commit();
+        __pipeline_wait_prior(1);
+        __syncthreads();
+        const bool is_b = rg >= ngrp_a;
+        float *out = is_b ? out_b : out_a;
+        const uint32_t out_dim = is_b ? dim_b : dim_a;
+        const uint32_t r = (is_b ? (rg - ngrp_a) : rg) * rpb + rloc;
+        float acc[NT];
+        #pragma unroll
+        for (uint32_t t = 0; t < NT; t++) acc[t] = 0.f;
+        if (r < out_dim) v41_q4k_rown_smem<NT>((const uint8_t *)(v41_q4k_st + (uint64_t)buf * grp16) + (uint64_t)rloc * nblk * V41_Q4K_BYTES,
+                                               nblk, ksplit, kpart, x, in_dim, acc);
+        v41_q4k_finishn<NT>(acc, out, out_dim, r, out_dim, ksplit, rloc, kpart, round_out, red);
+        __syncthreads();
+    }
+    #undef V41_Q4K_PAIR_ISSUE
+}
+
+static int v41_q4k_gemv_pair(const void *model_map, uint64_t model_size,
+                             uint64_t off_a, uint64_t dim_a, float *out_a,
+                             uint64_t off_b, uint64_t dim_b, float *out_b,
+                             uint64_t in_dim, const float *x, uint32_t n_tok) {
+    if ((in_dim % V41_Q4K_BLK) != 0u || n_tok == 0u || n_tok > V41_GEMV_MAX_TOK) return -1;
+    const uint32_t nb = (uint32_t)(in_dim / V41_Q4K_BLK);
+    const uint64_t wb_a = dim_a * nb * V41_Q4K_BYTES, wb_b = dim_b * nb * V41_Q4K_BYTES;
+    if (off_a > model_size || wb_a > model_size - off_a || off_b > model_size || wb_b > model_size - off_b) return 0;
+    const uint8_t *wa = (const uint8_t *)cuda_model_range_ptr(model_map, off_a, wb_a, "v41 q4k pair a");
+    const uint8_t *wb = (const uint8_t *)cuda_model_range_ptr(model_map, off_b, wb_b, "v41 q4k pair b");
+    if (!wa || !wb) return 0;
+    if ((((uintptr_t)wa | (uintptr_t)wb) & 15u) != 0u) return -1;
+    uint32_t ksplit = 1u;
+    while (ksplit < V41_GEMV_WARPS && (dim_a + dim_b) * ksplit < 8192u) ksplit <<= 1;
+    while (ksplit > 1u && ksplit > nb) ksplit >>= 1;
+    const uint32_t rpb = V41_GEMV_WARPS / ksplit;
+    const uint32_t ngrp_a = (uint32_t)((dim_a + rpb - 1u) / rpb);
+    const uint32_t ngrp_b = (uint32_t)((dim_b + rpb - 1u) / rpb);
+    const uint32_t ngrp_tot = ngrp_a + ngrp_b;
+    const uint32_t grp = rpb * nb * V41_Q4K_BYTES;
+    uint32_t gx = 0u;
+    if (grp > V41_Q4K_PIPE_MIN && grp <= V41_Q4K_PIPE_MAX) {
+        static int s_sm = 0;
+        if (!s_sm && cudaDeviceGetAttribute(&s_sm, cudaDevAttrMultiProcessorCount, 0) != cudaSuccess) return cuda_ok(cudaGetLastError(), "v41 q4k pair");
+        gx = (uint32_t)s_sm * 4u;
+        if (gx == 0u) gx = 1u;
+        if (gx > ngrp_tot) gx = ngrp_tot;
+    }
+    #define V41_Q4K_PAIR_LAUNCH(NT) do {                                                                            \
+        v41_pdl_register((const void *)v41_q4k_gemv1_pair_stage_kernel<NT>);                                        \
+        v41_pdl_register((const void *)v41_q4k_gemv1_pair_pipe_kernel<NT>);                                         \
+        if (gx) v41_q4k_gemv1_pair_pipe_kernel<NT><<<gx, 256, 2u * grp, ds4_current_stream()>>>(                    \
+                    out_a, wa, (uint32_t)dim_a, ngrp_a, out_b, wb, (uint32_t)dim_b, ngrp_tot, x, (uint32_t)in_dim, ksplit, 1); \
+        else v41_q4k_gemv1_pair_stage_kernel<NT><<<ngrp_tot, 256, grp, ds4_current_stream()>>>(                     \
+                    out_a, wa, (uint32_t)dim_a, ngrp_a, out_b, wb, (uint32_t)dim_b, ngrp_tot, x, (uint32_t)in_dim, ksplit, 1); \
+    } while (0)
+    switch (n_tok) {
+        case 1: V41_Q4K_PAIR_LAUNCH(1u); break;  case 2: V41_Q4K_PAIR_LAUNCH(2u); break;
+        case 3: V41_Q4K_PAIR_LAUNCH(3u); break;  case 4: V41_Q4K_PAIR_LAUNCH(4u); break;
+        case 5: V41_Q4K_PAIR_LAUNCH(5u); break;  case 6: V41_Q4K_PAIR_LAUNCH(6u); break;
+        case 7: V41_Q4K_PAIR_LAUNCH(7u); break;  default: V41_Q4K_PAIR_LAUNCH(8u); break;
+    }
+    #undef V41_Q4K_PAIR_LAUNCH
+    return cuda_ok(cudaGetLastError(), "v41 q4k pair");
+}
+
 /* Embedding row fetch: token id -> that row as f32 (one warp per block). */
 __global__ static void v41_q4k_embed_kernel(float *out, const int32_t *tok, const uint8_t *w,
                                             uint32_t n_vocab, uint32_t dim) {
@@ -436,8 +554,18 @@ extern "C" int ds4_gpu_v41_matmul_q4k_pair_tensor(ds4_gpu_tensor *out_a, uint64_
                                                   ds4_gpu_tensor *out_b, uint64_t off_b, uint64_t dim_b,
                                                   const void *model_map, uint64_t model_size, uint64_t in_dim,
                                                   const ds4_gpu_tensor *x, uint32_t n_tok) {
-    if (n_tok <= V41_GEMV_MAX_TOK || !out_a || !out_b || !x || x->bytes < (uint64_t)n_tok * in_dim * 4 ||
+    if (!out_a || !out_b || !x || n_tok == 0u || x->bytes < (uint64_t)n_tok * in_dim * 4 ||
         out_a->bytes < (uint64_t)n_tok * dim_a * 4 || out_b->bytes < (uint64_t)n_tok * dim_b * 4) { return -1; }
+    if (n_tok <= V41_GEMV_MAX_TOK) {
+        static int pair_dec_off = -1;
+        if (pair_dec_off < 0) {
+            const char *env = getenv("DS4_DS41_Q4_PAIR_DEC");
+            pair_dec_off = env && !strcmp(env, "0");
+        }
+        if (pair_dec_off) return -1;
+        return v41_q4k_gemv_pair(model_map, model_size, off_a, dim_a, (float *)out_a->ptr,
+                                 off_b, dim_b, (float *)out_b->ptr, in_dim, (const float *)x->ptr, n_tok);
+    }
     const uint8_t *wa = NULL, *wb = NULL;
     const int ta = v41_q4p_weight(model_map, model_size, off_a, in_dim, dim_a, 1u, &wa);
     const int tb = ta > 0 ? v41_q4p_weight(model_map, model_size, off_b, in_dim, dim_b, 1u, &wb) : ta;
@@ -510,6 +638,136 @@ extern "C" int ds4_gpu_v41_out_proj_q4k_tensor(ds4_gpu_tensor *out, const void *
     }
 
     /* wo_b's operand row t: the groups' planes at row t, in group order. */
+    const glmvq_q4p_input ib = glmvq_q4p_layout(xb, n_tok, (uint32_t)low);
+    v41_q4p_prep_seg<<<dim3(n_tok, 1), GLMVQ_Q4P_PREP, 0, stream>>>((const __nv_bfloat16 *)planes, rank, 0u, (uint64_t)n_tok * rank,
+        groups, (uint32_t)rank, ib.xh, ib.xscale, 0u, n_tok);
+    return cuda_ok(cudaGetLastError(), "v41 q4p wo_b prep") && v41_q4p_run(wb, ib, (float *)out->ptr, out_dim, low, n_tok);
+}
+
+#ifndef DS4_V41_ROPE_FREQ
+#define DS4_V41_ROPE_FREQ
+__device__ __forceinline__ static float v41_rope_freq(uint32_t i, uint32_t dim, float theta, uint32_t osl,
+                                                      float factor, float beta_fast, float beta_slow) {
+    float f = 1.0f / powf(theta, (float)(2u * i) / (float)dim);
+    if (osl > 0u) {
+        const float lt = 2.0f * logf(theta);
+        float low = floorf((float)dim * logf((float)osl / (beta_fast * 2.0f * (float)M_PI)) / lt);
+        float high = ceilf((float)dim * logf((float)osl / (beta_slow * 2.0f * (float)M_PI)) / lt);
+        low = fmaxf(low, 0.0f); high = fminf(high, (float)(dim - 1u));
+        float ramp = ((float)i - low) / fmaxf(high - low, 1e-3f);
+        ramp = fminf(fmaxf(ramp, 0.0f), 1.0f);
+        const float smooth = 1.0f - ramp;
+        f = f / factor * (1.0f - smooth) + f * smooth;
+    }
+    return f;
+}
+#endif
+
+template <typename T>
+__device__ __forceinline__ static float v41_q4p_row_rope(const T *x, __half *out, uint32_t quads, float scale,
+                                                         uint32_t head_dim, uint32_t n_rot,
+                                                         const float *rc, const float *rs) {
+    float peak = 0.0f;
+    const uint32_t rot_start = head_dim - n_rot;
+    for (uint32_t i = threadIdx.x; i < quads; i += GLMVQ_Q4P_PREP) {
+        float4 v = glmvq_q4p_quad(x, i);
+        const uint32_t d = (i * 4u) % head_dim;
+        if (n_rot && d >= rot_start) {
+            const uint32_t c0 = (d - rot_start) >> 1;
+            const float a0 = v.x, b0 = v.y, a1 = v.z, b1 = v.w;
+            v.x = v41_bf16r(a0 * rc[c0] - b0 * rs[c0]);
+            v.y = v41_bf16r(a0 * rs[c0] + b0 * rc[c0]);
+            v.z = v41_bf16r(a1 * rc[c0 + 1u] - b1 * rs[c0 + 1u]);
+            v.w = v41_bf16r(a1 * rs[c0 + 1u] + b1 * rc[c0 + 1u]);
+        }
+        peak = fmaxf(peak, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+        const __half h0 = __float2half_rn(v.x * scale), h1 = __float2half_rn(v.y * scale);
+        const __half h2 = __float2half_rn(v.z * scale), h3 = __float2half_rn(v.w * scale);
+        *(uint2 *)(out + 4 * i) = make_uint2(glmvq_q4p_h2(h0, h2), glmvq_q4p_h2(h1, h3));
+    }
+    return peak;
+}
+
+template <typename T>
+__global__ static void __launch_bounds__(GLMVQ_Q4P_PREP) v41_q4p_prep_seg_rope(const T *in, uint64_t in_token,
+        uint64_t in_group, uint32_t seg, __half *xh, float *xscale, uint64_t out_group, uint32_t n_tok,
+        const int32_t *pos, uint32_t head_dim, uint32_t n_rot, float theta, uint32_t osl,
+        float factor, float bf, float bs, int inverse) {
+    __shared__ float rc[64], rs[64], peaks[GLMVQ_Q4P_PREP / 32];
+    const uint32_t t = blockIdx.x, g = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (n_rot && threadIdx.x < (n_rot >> 1)) {
+        const float ang = (float)pos[t] * v41_rope_freq(threadIdx.x, n_rot, theta, osl, factor, bf, bs);
+        rc[threadIdx.x] = cosf(ang);
+        const float sn = sinf(ang);
+        rs[threadIdx.x] = inverse ? -sn : sn;
+    }
+    __syncthreads();
+    const T *x = in + g * in_group + t * in_token;
+    __half *out = xh + g * out_group + (uint64_t)t * seg;
+    float peak = v41_q4p_row_rope(x, out, seg >> 2, 1.0f, head_dim, n_rot, rc, rs);
+    for (uint32_t k = 16; k; k >>= 1) { peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, k)); }
+    if (!lane) { peaks[warp] = peak; }
+    __syncthreads();
+    peak = fmaxf(fmaxf(peaks[0], peaks[1]), fmaxf(peaks[2], peaks[3]));
+    int e = 0;
+    if (peak > GLMVQ_Q4P_RANGE) {
+        frexpf(peak / GLMVQ_Q4P_RANGE, &e);
+        v41_q4p_row_rope(x, out, seg >> 2, ldexpf(1.0f, -e), head_dim, n_rot, rc, rs);
+    }
+    if (!threadIdx.x) { xscale[(uint64_t)g * n_tok + t] = ldexpf(1.0f, e - GLMVQ_Q4P_SHIFT); }
+}
+
+extern "C" int ds4_gpu_v41_out_proj_q4k_ready(const void *model_map, uint64_t model_size,
+                                              uint64_t off_a, uint64_t off_b, uint32_t groups,
+                                              uint64_t group_dim, uint64_t rank, uint64_t out_dim) {
+    if (rank % 4u || group_dim % 4u) return 0;
+    const uint8_t *wa = NULL, *wb = NULL;
+    return v41_q4p_weight(model_map, model_size, off_a, group_dim, rank, groups, &wa) > 0 &&
+           v41_q4p_weight(model_map, model_size, off_b, groups * rank, out_dim, 1u, &wb) > 0;
+}
+
+extern "C" int ds4_gpu_v41_out_proj_rope_q4k_tensor(ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
+                                                    uint64_t off_a, uint64_t off_b, uint32_t groups, uint64_t group_dim,
+                                                    uint64_t rank, uint64_t out_dim, const ds4_gpu_tensor *heads,
+                                                    int input_is_bf16, const ds4_gpu_tensor *pos, uint32_t head_dim,
+                                                    uint32_t n_rot, float theta, uint32_t original_seq_len, float factor,
+                                                    float beta_fast, float beta_slow, int inverse, uint32_t n_tok) {
+    const uint64_t in_all = groups * group_dim, low = groups * rank;
+    const uint64_t elem_sz = input_is_bf16 ? 2u : 4u;
+    if (n_tok <= V41_GEMV_MAX_TOK || !out || !heads || !pos || heads->bytes < (uint64_t)n_tok * in_all * elem_sz ||
+        out->bytes < (uint64_t)n_tok * out_dim * 4 || (rank % 4u) || (group_dim % 4u) || (n_rot & 1u) ||
+        n_rot > 128u || head_dim < n_rot || (head_dim % 4u) || (n_rot % 4u)) { return -1; }
+    const uint8_t *wa = NULL, *wb = NULL;
+    const int ta = v41_q4p_weight(model_map, model_size, off_a, group_dim, rank, groups, &wa);
+    const int tb = ta > 0 ? v41_q4p_weight(model_map, model_size, off_b, low, out_dim, 1u, &wb) : ta;
+    if (ta <= 0 || tb <= 0) { return ta < 0 || tb < 0 ? -1 : 0; }
+
+    const cudaStream_t stream = ds4_current_stream();
+    void *xa = v41_grow(&g_v41_q4p_x, glmvq_q4p_bytes(n_tok * groups, (uint32_t)group_dim), "v41 q4p x");
+    __nv_bfloat16 *planes = (__nv_bfloat16 *)v41_grow(&g_v41_q4p_planes, (uint64_t)n_tok * low * 2u, "v41 q4p wo_a planes");
+    void *xb = v41_grow(&g_v41_q4p_x2, glmvq_q4p_bytes(n_tok, (uint32_t)low), "v41 q4p wo_b x");
+    if (!xa || !planes || !xb) { return 0; }
+
+    const glmvq_q4p_input ia = glmvq_q4p_layout(xa, n_tok * groups, (uint32_t)group_dim);
+    if (input_is_bf16) {
+        v41_q4p_prep_seg_rope<<<dim3(n_tok, groups), GLMVQ_Q4P_PREP, 0, stream>>>(
+            (const __nv_bfloat16 *)heads->ptr, in_all, group_dim, (uint32_t)group_dim, ia.xh, ia.xscale,
+            (uint64_t)n_tok * group_dim, n_tok, (const int32_t *)pos->ptr, head_dim, n_rot, theta,
+            original_seq_len, factor, beta_fast, beta_slow, inverse ? 1 : 0);
+    } else {
+        v41_q4p_prep_seg_rope<<<dim3(n_tok, groups), GLMVQ_Q4P_PREP, 0, stream>>>(
+            (const float *)heads->ptr, in_all, group_dim, (uint32_t)group_dim, ia.xh, ia.xscale,
+            (uint64_t)n_tok * group_dim, n_tok, (const int32_t *)pos->ptr, head_dim, n_rot, theta,
+            original_seq_len, factor, beta_fast, beta_slow, inverse ? 1 : 0);
+    }
+    if (!cuda_ok(cudaGetLastError(), "v41 q4p wo_a rope prep")) { return 0; }
+    const uint64_t wg = rank * (group_dim / V41_Q4K_BLK) * V41_Q4K_BYTES;
+    for (uint32_t g = 0; g < groups; g++) {
+        const glmvq_q4p_input in = {ia.xh + (uint64_t)g * n_tok * group_dim, ia.xscale + (uint64_t)g * n_tok};
+        if (!cuda_ok(glmvq_q4p_gemm(wa + g * wg, in, planes + (uint64_t)g * n_tok * rank, (uint32_t)rank,
+                                    (uint32_t)group_dim, n_tok, stream), "v41 q4p wo_a")) { return 0; }
+    }
+
     const glmvq_q4p_input ib = glmvq_q4p_layout(xb, n_tok, (uint32_t)low);
     v41_q4p_prep_seg<<<dim3(n_tok, 1), GLMVQ_Q4P_PREP, 0, stream>>>((const __nv_bfloat16 *)planes, rank, 0u, (uint64_t)n_tok * rank,
         groups, (uint32_t)rank, ib.xh, ib.xscale, 0u, n_tok);

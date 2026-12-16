@@ -133,6 +133,32 @@ __global__ static void vqf_reduce_kernel(float *out, const __nv_bfloat16 *ys, co
     out[(uint64_t)t * OUT + o] = s;
 }
 
+__global__ static void vqf_reduce_vec4_kernel(float * __restrict__ out, const __nv_bfloat16 * __restrict__ ys,
+                                              const int32_t * __restrict__ inv, const float * __restrict__ rw,
+                                              uint32_t n_expert, uint32_t OUT) {
+    const uint32_t t = blockIdx.y;
+    const uint32_t o4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t n4 = OUT >> 2;
+    if (o4 >= n4) { return; }
+    float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint32_t pk = 0; pk < n_expert; pk++) {
+        const int32_t i = inv[(uint64_t)t * n_expert + pk];
+        if (i < 0) { continue; }
+        const float w = rw[(uint64_t)t * n_expert + pk];
+        const uint2 v = ((const uint2 *)(ys + (uint64_t)i * OUT))[o4];
+        __nv_bfloat162 p0, p1;
+        memcpy(&p0, &v.x, 4);
+        memcpy(&p1, &v.y, 4);
+        const float2 f0 = __bfloat1622float2(p0);
+        const float2 f1 = __bfloat1622float2(p1);
+        s.x += w * f0.x;
+        s.y += w * f0.y;
+        s.z += w * f1.x;
+        s.w += w * f1.y;
+    }
+    ((float4 *)(out + (uint64_t)t * OUT))[o4] = s;
+}
+
 /* One layer: quantize the block's rows once, gate and up as two launches of
  * the gate kernel, SwiGLU into down's E4M3 rows, down, reduce.
  *
@@ -217,6 +243,16 @@ static int vqf_run(float *out, const uint8_t *blob, const vqp_slot_hdr *tab, con
     }
     if (!cuda_ok(err, "vq prefill fp8 experts")) { return 0; }
 
-    vqf_reduce_kernel<<<dim3((OUT + 255u) / 256u, n_tokens, 1), 256, 0, stream>>>(out, ys, inv, rw, n_expert, OUT);
+    static int red_vec_off = -1;
+    if (red_vec_off < 0) {
+        const char *env = getenv("DS4_DS41_VQ_REDUCE_VEC");
+        red_vec_off = env && !strcmp(env, "0");
+    }
+    if (!red_vec_off && (OUT & 3u) == 0u && (((uintptr_t)out & 15u) == 0u) && (((uintptr_t)ys & 7u) == 0u)) {
+        const uint32_t n4 = OUT >> 2;
+        vqf_reduce_vec4_kernel<<<dim3((n4 + 255u) / 256u, n_tokens, 1), 256, 0, stream>>>(out, ys, inv, rw, n_expert, OUT);
+    } else {
+        vqf_reduce_kernel<<<dim3((OUT + 255u) / 256u, n_tokens, 1), 256, 0, stream>>>(out, ys, inv, rw, n_expert, OUT);
+    }
     return cuda_ok(cudaGetLastError(), "vq prefill fp8 reduce");
 }

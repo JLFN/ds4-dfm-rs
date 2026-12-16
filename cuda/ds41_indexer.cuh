@@ -132,16 +132,19 @@ void ds4_gpu_v41_set_indexer_mma(int on) { g_v41_idx_mma = on ? 1 : 0; }
  * Captured steps stay scalar: the q scratch would have to grow before the
  * capture (core_decode_graph.c:179), which is not wired. */
 static bool v41_idx_mma_use(uint32_t n_tok, uint32_t n_head, uint32_t dk, const ds4_gpu_tensor *posd) {
-    static int off = -1;
+    static int off = -1, dec_off = -1;
     if (off < 0) {
         const char *env = getenv("DS4_DS41_IDX_MMA");
         off = env && !strcmp(env, "0");
+        const char *denv = getenv("DS4_DS41_IDX_MMA_DEC");
+        dec_off = denv && !strcmp(denv, "0");
     }
-    if (posd) { return false; }
-    if (g_v41_idx_mma) { return true; }
+    if (off) { return false; }
     const bool shape = (n_head == 32u || n_head == 64u) && dk == 128u;
-
-    return !off && shape && n_tok > V41_GEMV_MAX_TOK;
+    if (!shape) { return false; }
+    if (g_v41_idx_mma) { return true; }
+    if (posd || n_tok <= V41_GEMV_MAX_TOK) { return !dec_off; }
+    return true;
 }
 
 extern "C" int ds4_gpu_v41_indexer_score_tensor(ds4_gpu_tensor *score, const ds4_gpu_tensor *q, const ds4_gpu_tensor *k,

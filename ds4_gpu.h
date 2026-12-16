@@ -5334,6 +5334,8 @@ int ds4_gpu_v41_engram_rows_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *ra
  * weights addressed by offset in the model map.  n_hc blocks per token. */
 int ds4_gpu_v41_engram_gate_tensor(ds4_gpu_tensor *hc, const ds4_gpu_tensor *kv, const void *model_map, uint64_t model_size,
         uint64_t q_w_offset, uint64_t k_w_offset, uint32_t n_embd, uint32_t n_hc, uint32_t n_tok, float eps);
+int ds4_gpu_v41_engram_gate_bf16_tensor(ds4_gpu_tensor *hc, const ds4_gpu_tensor *kv, const void *model_map, uint64_t model_size,
+        uint64_t q_w_offset, uint64_t k_w_offset, uint32_t n_embd, uint32_t n_hc, uint32_t n_tok, float eps);
 
 /* The engram read path's device side (the host half lives in Rust: shard
  * open, O_DIRECT pread, per-layer rounds).  Pinned mapped host memory; the
@@ -5394,6 +5396,13 @@ int ds4_gpu_v41_matmul_q4k_pair_tensor(ds4_gpu_tensor *out_a, uint64_t off_a, ui
 int ds4_gpu_v41_out_proj_q4k_tensor(ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
         uint64_t off_a, uint64_t off_b, uint32_t groups, uint64_t group_dim, uint64_t rank, uint64_t out_dim,
         const ds4_gpu_tensor *heads, uint32_t n_tok);
+int ds4_gpu_v41_out_proj_q4k_ready(const void *model_map, uint64_t model_size,
+        uint64_t off_a, uint64_t off_b, uint32_t groups, uint64_t group_dim, uint64_t rank, uint64_t out_dim);
+int ds4_gpu_v41_out_proj_rope_q4k_tensor(ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
+        uint64_t off_a, uint64_t off_b, uint32_t groups, uint64_t group_dim, uint64_t rank, uint64_t out_dim,
+        const ds4_gpu_tensor *heads, int input_is_bf16, const ds4_gpu_tensor *pos, uint32_t head_dim,
+        uint32_t n_rot, float theta, uint32_t original_seq_len, float factor,
+        float beta_fast, float beta_slow, int inverse, uint32_t n_tok);
 int ds4_gpu_v41_grouped_matmul_q4k_tensor(ds4_gpu_tensor *low, const void *model_map, uint64_t model_size,
         uint64_t weight_offset, uint32_t n_groups, uint64_t group_dim, uint64_t rank,
         const ds4_gpu_tensor *heads, uint32_t n_tok, int round_out);
@@ -5428,19 +5437,31 @@ int ds4_gpu_v41_add_tensor(ds4_gpu_tensor *a, const ds4_gpu_tensor *b, uint64_t 
 int ds4_gpu_v41_add_round_tensor(ds4_gpu_tensor *y, const ds4_gpu_tensor *a, const ds4_gpu_tensor *b, uint64_t n);
 int ds4_gpu_v41_scale_round_tensor(ds4_gpu_tensor *x, uint64_t n, float s);
 int ds4_gpu_v41_expand_hc_tensor(ds4_gpu_tensor *hc, const ds4_gpu_tensor *x, uint32_t n_embd, uint32_t n_hc, uint32_t n_tok);
+int ds4_gpu_v41_expand_hc_bf16_tensor(ds4_gpu_tensor *hc, const ds4_gpu_tensor *x, uint32_t n_embd, uint32_t n_hc, uint32_t n_tok);
 int ds4_gpu_v41_hc_mix_tensor(ds4_gpu_tensor *mix, const ds4_gpu_tensor *hc, const void *model_map, uint64_t model_size,
+        uint64_t fn_offset, uint32_t n_embd, uint32_t n_hc, uint32_t n_tok, float eps);
+int ds4_gpu_v41_hc_mix_bf16_tensor(ds4_gpu_tensor *mix, const ds4_gpu_tensor *hc, const void *model_map, uint64_t model_size,
         uint64_t fn_offset, uint32_t n_embd, uint32_t n_hc, uint32_t n_tok, float eps);
 int ds4_gpu_v41_hc_split_tensor(ds4_gpu_tensor *pre, ds4_gpu_tensor *post, ds4_gpu_tensor *comb,
         const ds4_gpu_tensor *mix, const void *model_map, uint64_t model_size,
         uint64_t scale_offset, uint64_t base_offset, uint32_t n_hc, uint32_t iters, float eps, uint32_t n_tok);
 int ds4_gpu_v41_hc_pre_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *hc, const ds4_gpu_tensor *pre,
         uint32_t n_embd, uint32_t n_hc, uint32_t n_tok);
+int ds4_gpu_v41_hc_pre_bf16_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *hc, const ds4_gpu_tensor *pre,
+        uint32_t n_embd, uint32_t n_hc, uint32_t n_tok);
 int ds4_gpu_v41_hc_fused_tensor(ds4_gpu_tensor *pre, ds4_gpu_tensor *post, ds4_gpu_tensor *comb,
         ds4_gpu_tensor *x, ds4_gpu_tensor *xn, const ds4_gpu_tensor *mix, const ds4_gpu_tensor *hc,
         const ds4_gpu_tensor *pre_in, const void *model_map, uint64_t model_size,
         uint64_t scale_offset, uint64_t base_offset, uint64_t norm_offset,
         uint32_t n_embd, uint32_t n_hc, uint32_t iters, float hc_eps, float norm_eps, uint32_t n_tok);
+int ds4_gpu_v41_hc_fused_bf16_tensor(ds4_gpu_tensor *pre, ds4_gpu_tensor *post, ds4_gpu_tensor *comb,
+        ds4_gpu_tensor *x, ds4_gpu_tensor *xn, const ds4_gpu_tensor *mix, const ds4_gpu_tensor *hc,
+        const ds4_gpu_tensor *pre_in, const void *model_map, uint64_t model_size,
+        uint64_t scale_offset, uint64_t base_offset, uint64_t norm_offset,
+        uint32_t n_embd, uint32_t n_hc, uint32_t iters, float hc_eps, float norm_eps, uint32_t n_tok);
 int ds4_gpu_v41_hc_post_tensor(ds4_gpu_tensor *out_hc, const ds4_gpu_tensor *y, const ds4_gpu_tensor *res,
+        const ds4_gpu_tensor *post, const ds4_gpu_tensor *comb, uint32_t n_embd, uint32_t n_hc, uint32_t n_tok);
+int ds4_gpu_v41_hc_post_bf16_tensor(ds4_gpu_tensor *out_hc, const ds4_gpu_tensor *y, const ds4_gpu_tensor *res,
         const ds4_gpu_tensor *post, const ds4_gpu_tensor *comb, uint32_t n_embd, uint32_t n_hc, uint32_t n_tok);
 int ds4_gpu_v41_rope_tensor(ds4_gpu_tensor *x, const ds4_gpu_tensor *pos, uint32_t n_tok, uint32_t n_head,
         uint32_t head_dim, uint32_t n_rot, float theta, uint32_t original_seq_len,
@@ -5468,6 +5489,12 @@ int ds4_gpu_v41_sparse_attn_tensor(ds4_gpu_tensor *o, const ds4_gpu_tensor *q, c
         uint32_t n_tok, uint32_t pos0, uint32_t window, uint32_t ng, uint32_t topk, uint32_t ratio,
         uint32_t n_head, uint32_t head_dim, float scale, int full_block, int ring,
         uint32_t win_lo, const ds4_gpu_tensor *posd, uint32_t pos_cap);
+int ds4_gpu_v41_sparse_attn_bf16_tensor(ds4_gpu_tensor *o16, const ds4_gpu_tensor *q, const ds4_gpu_tensor *kv_win,
+        const ds4_gpu_tensor *kv_comp, const ds4_gpu_tensor *idx,
+        const void *model_map, uint64_t model_size, uint64_t sink_offset,
+        uint32_t n_tok, uint32_t pos0, uint32_t window, uint32_t ng, uint32_t topk,
+        uint32_t n_head, uint32_t head_dim, float scale, int full_block, int ring,
+        uint32_t win_lo, const ds4_gpu_tensor *posd);
 /* Call once before capturing a decode graph: grow the decode tensor-core
  * attention's local tiles to cap-segments x n_tok rows (no allocation is
  * allowed inside a capture).  n_tok is the graph's row count (1 for pure
@@ -5501,6 +5528,7 @@ int ds4_gpu_v41_candidate_blocks_tensor(ds4_gpu_tensor *cand_list, const ds4_gpu
         uint32_t ng, uint32_t ratio, uint32_t topk_blocks, uint32_t block_size,
         const ds4_gpu_tensor *posd);
 int ds4_gpu_v41_candidate_scratch_prepare(uint32_t n_tok, uint32_t nb);
+int ds4_gpu_v41_indexer_scratch_prepare(uint32_t n_tok, uint32_t n_head);
 int ds4_gpu_v41_indexer_topk_tensor(ds4_gpu_tensor *idx, const ds4_gpu_tensor *score, uint32_t n_tok, uint32_t ng,
         uint32_t topk, uint32_t ratio, const ds4_gpu_tensor *posd,
         const ds4_gpu_tensor *cand_list, uint32_t cand_bs, uint32_t cand_cap);
@@ -5563,6 +5591,9 @@ int ds4_gpu_v41_mtp_moe_tensor(ds4_gpu_tensor *out, const void *model_map, uint3
  * n_rows rows -> slot `slot` of the [cap][n_slot][E] ring, row t at cell
  * (pos + t) % cap; posd (device int) overrides dst_pos0 for the graph path. */
 int ds4_gpu_v41_hc_mean_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *hc, uint32_t n_embd, uint32_t n_hc,
+        uint32_t n_rows, uint32_t src_row0, uint32_t slot, uint32_t n_slot, uint32_t dst_pos0, uint32_t cap,
+        const ds4_gpu_tensor *posd);
+int ds4_gpu_v41_hc_mean_bf16_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *hc, uint32_t n_embd, uint32_t n_hc,
         uint32_t n_rows, uint32_t src_row0, uint32_t slot, uint32_t n_slot, uint32_t dst_pos0, uint32_t cap,
         const ds4_gpu_tensor *posd);
 

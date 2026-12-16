@@ -31,6 +31,33 @@
 
 /* --v41-chunk (core_v41.h:25): the prefill block size; 0 in the CLI = this. */
 #define DS4_V41_CHUNK 2048u
+static uint32_t v41_prefill_chunk_cap(void) {
+    static int cap = -1;
+    if (cap < 0) {
+        int v = (int)DS4_V41_CHUNK;
+        const char *env = getenv("DS4_V41_CHUNK");
+        unsigned long avail_mib = 0;
+        if (env && *env) {
+            const long parsed = strtol(env, NULL, 10);
+            if (parsed >= 256 && parsed <= 4096) v = (int)parsed;
+        } else {
+            FILE *fp = fopen("/proc/meminfo", "r");
+            if (fp) {
+                char line[256];
+                while (fgets(line, sizeof line, fp)) {
+                    unsigned long kb = 0;
+                    if (sscanf(line, "MemAvailable: %lu kB", &kb) == 1) { avail_mib = kb / 1024ul; break; }
+                }
+                fclose(fp);
+            }
+            if (avail_mib >= 11500ul) v = 4096;
+            else if (avail_mib >= 9500ul) v = 3072;
+        }
+        cap = v;
+        fprintf(stderr, "ds4: [v41] prefill chunk cap %d (MemAvailable %lu MiB)\n", cap, avail_mib);
+    }
+    return (uint32_t)cap;
+}
 /* ds4_gpu_v41.h:265: the largest token count the fused GEMV decode path
  * takes; the same value as V41_GEMV_MAX_TOK in the CUDA TU. */
 #define DS4_V41_GEMV_MAX_TOK 8u
@@ -64,7 +91,8 @@ void ds4_engine_v41_set_progress(int (*cb)(void *ud, const char *event, int curr
 }
 
 static uint32_t v41_gen_cap(const ds4_engine *e, uint32_t np) {
-    uint32_t cap = DS4_V41_CHUNK < np ? DS4_V41_CHUNK : np;
+    const uint32_t ck = v41_prefill_chunk_cap();
+    uint32_t cap = ck < np ? ck : np;
     /* A short prompt still needs the armed tower's full verification batch.
      * The main state and pinned feed share this bound; real context wins. */
     if (v41_dspark_mode() && g_ds4_v41.mtp_towers && g_ds4_v41.mtp_block && g_ds4_v41.n_mtp_target &&
@@ -347,6 +375,7 @@ typedef struct {
     const int32_t *blk_ids;
     int ced_done;               /* v41_forward_body: this block stopped at the CED edge (no logits) */
     int ced_skip;               /* this block runs only the encoder segment + the edge layer's KV */
+    int hc_bf16;                /* prefill blocks store hyper state in BF16 (halves hc DRAM traffic) */
     const char *dump_prefix;    /* non-NULL: per-layer MoE in/out dumps (single block, n <= 64) */
     uint32_t idx_topk;          /* topk width the latest indexer source produced */
     uint32_t idx_ratio;         /* compress ratio of the layer that produced it */
@@ -665,7 +694,11 @@ static bool v41_engram_apply(ds4_engine *e, ds4_v41_state *st, uint32_t il) {
     /* wkv is official FP8 on disk (e4m3 + 32x32 block scales) -> bf16 -> gate -> hc in place */
     if (!ds4_gpu_v41_matmul_fp8blk_tensor(st->ekv, m->map, m->size, l->engram_wkv->abs_offset, in_dim, out_dim, st->erows, n)) return false;
     if (!ds4_gpu_v41_round_bf16_tensor(st->ekv, (uint64_t)n * out_dim)) return false;
-    if (!ds4_gpu_v41_engram_gate_tensor(st->hc, st->ekv, m->map, m->size, l->engram_q->abs_offset, l->engram_k->abs_offset, E, HC, n, DS4_RMS_EPS)) return false;
+    if (st->hc_bf16) {
+        if (!ds4_gpu_v41_engram_gate_bf16_tensor(st->hc, st->ekv, m->map, m->size, l->engram_q->abs_offset, l->engram_k->abs_offset, E, HC, n, DS4_RMS_EPS)) return false;
+    } else {
+        if (!ds4_gpu_v41_engram_gate_tensor(st->hc, st->ekv, m->map, m->size, l->engram_q->abs_offset, l->engram_k->abs_offset, E, HC, n, DS4_RMS_EPS)) return false;
+    }
     if (st->dump_prefix) {   /* compare fixture: hc after the engram to <prefix>.hce_Lnn.bin */
         char p[4400];
         float *buf = xmalloc((size_t)n * HC * E * 4);
@@ -875,10 +908,10 @@ static bool v41_attn_in(ds4_engine *e, ds4_v41_state *st, uint32_t il) {
     /* the towers run v41_draft_attention, so the engine's condition has no
      * draft term (core_v41_attn.c:296); n > 8 prefill shares scratch and
      * stays serial */
-    const int fork = n <= DS4_V41_GEMV_MAX_TOK && ds4_gpu_side_mark() && ds4_gpu_side_begin();
-    /* Prefill blocks: kv and q_a first, from one prepared xn. */
+    /* kv and q_a from one prepared xn (and paired GEMV at decode before stream fork). */
     const int pair = v41_tproj_pair(m, st->kv, l->attn_kv, HD, st->qr, l->attn_q_a, Q, E, st->xn, n);
-    if (pair == 0) { if (fork) (void)ds4_gpu_side_join(); return false; }
+    if (pair == 0) return false;
+    const int fork = n <= DS4_V41_GEMV_MAX_TOK && ds4_gpu_side_mark() && ds4_gpu_side_begin();
     /* window kv: wkv -> bf16 -> kv_norm -> rope(last 64 dims) -> fp8 act_quant(32 blocks) -> window rows [SWA, SWA+n) */
     if ((pair < 0 && !v41_tproj(m, st->kv, l->attn_kv, E, HD, st->xn, n, 1)) ||
         !ds4_gpu_v41_rms_norm_tensor(st->kvn, st->kv, m->map, m->size, l->attn_kv_a_norm->abs_offset, HD, n, DS4_RMS_EPS) ||
@@ -894,7 +927,7 @@ static bool v41_attn_in(ds4_engine *e, ds4_v41_state *st, uint32_t il) {
     return true;
 }
 
-static bool v41_attn_cache(ds4_engine *e, ds4_v41_state *st, uint32_t il) {
+static bool v41_attn_cache(ds4_engine *e, ds4_v41_state *st, uint32_t il, int *o16_used) {
     const ds4_model *m = &e->model; const ds4_layer_weights *l = &e->weights.layer[il];
     const ds4_v41_cfg *v = &g_ds4_v41;
     const uint32_t n = st->n, HD = DS4_N_HEAD_DIM, NH = DS4_N_HEAD, SWA = DS4_N_SWA;
@@ -919,7 +952,17 @@ static bool v41_attn_cache(ds4_engine *e, ds4_v41_state *st, uint32_t il) {
         }
     }
     /* sparse attention (window 128 + topk compressed rows, sink in the denominator only) -> bf16 -> inverse rope */
-    if (!ds4_gpu_v41_sparse_attn_tensor(st->o, st->q, st->win[il], (ng && topk) ? comp : NULL, (ng && topk) ? st->idx : NULL, m->map, m->size,
+    int bf16_ok = 0;
+    if (o16_used && *o16_used) {
+        const int took = ds4_gpu_v41_sparse_attn_bf16_tensor(
+            st->o, st->q, st->win[il], (ng && topk) ? comp : NULL, (ng && topk) ? st->idx : NULL, m->map, m->size,
+            l->attn_sinks->abs_offset, n, st->pos0, SWA, ng, topk, NH, HD,
+            (float)(1.0 / sqrt((double)HD)), 0, 1, st->win_from[il], posd);
+        if (took < 0) return false;
+        bf16_ok = took > 0;
+    }
+    if (o16_used) *o16_used = bf16_ok;
+    if (!bf16_ok && !ds4_gpu_v41_sparse_attn_tensor(st->o, st->q, st->win[il], (ng && topk) ? comp : NULL, (ng && topk) ? st->idx : NULL, m->map, m->size,
                                         l->attn_sinks->abs_offset, n, st->pos0, SWA, ng, topk, iratio, NH, HD,
                                         (float)(1.0 / sqrt((double)HD)), 0, 1, st->win_from[il], posd, st->graph_pos_cap)) return false;   /* win_from clamps CED-unwritten ring slots */
     /* Graph route's verify batch: save the ring cells the commit below is
@@ -934,18 +977,33 @@ static bool v41_attn_cache(ds4_engine *e, ds4_v41_state *st, uint32_t il) {
     return ds4_gpu_v41_win_commit_tensor(st->win[il], st->pos0, n, SWA, HD, posd) != 0;
 }
 
-static bool v41_attn_out(ds4_engine *e, ds4_v41_state *st, uint32_t il) {
+static bool v41_attn_out(ds4_engine *e, ds4_v41_state *st, uint32_t il, int o16_used, bool allow_fuse_rope) {
     const ds4_model *m = &e->model; const ds4_layer_weights *l = &e->weights.layer[il];
     const uint32_t n = st->n, E = DS4_N_EMBD, HD = DS4_N_HEAD_DIM, NH = DS4_N_HEAD;
     const uint32_t ratio = ds4_layer_compress_ratio(il);
-    if (!v41_rope(st->o, st->pos, n, NH, HD, ratio, true)) return false;
     const uint32_t grp = NH / DS4_N_OUT_GROUP;
-    /* Prefill blocks: wo_a and wo_b in one q4p entry (no `low` round trip). */
+    static int fuse_off = -1;
+    if (fuse_off < 0) {
+        const char *env = getenv("DS4_DS41_ATTN_FUSE_PREP");
+        fuse_off = env && !strcmp(env, "0");
+    }
     if (n > DS4_V41_GEMV_MAX_TOK && l->attn_output_a->type == DS4_TENSOR_Q4_K && l->attn_output_b->type == DS4_TENSOR_Q4_K) {
+        if (o16_used || (allow_fuse_rope && !st->graph && !fuse_off)) {
+            const int done = ds4_gpu_v41_out_proj_rope_q4k_tensor(
+                st->attn_out, m->map, m->size, l->attn_output_a->abs_offset, l->attn_output_b->abs_offset,
+                DS4_N_OUT_GROUP, (uint64_t)grp * HD, DS4_N_LORA_O, E, st->o, o16_used ? 1 : 0, st->pos,
+                HD, DS4_N_ROT, v41_theta(ratio), v41_osl(ratio), DS4_ROPE_SCALE_FACTOR,
+                DS4_ROPE_YARN_BETA_FAST, DS4_ROPE_YARN_BETA_SLOW, 1, n);
+            if (done > 0) return true;
+            if (done == 0 || o16_used) return false;
+        }
+        if (!v41_rope(st->o, st->pos, n, NH, HD, ratio, true)) return false;
         const int done = ds4_gpu_v41_out_proj_q4k_tensor(st->attn_out, m->map, m->size, l->attn_output_a->abs_offset,
                                                          l->attn_output_b->abs_offset, DS4_N_OUT_GROUP, (uint64_t)grp * HD,
                                                          DS4_N_LORA_O, E, st->o, n);
         if (done >= 0) { return done > 0; }
+    } else {
+        if (!v41_rope(st->o, st->pos, n, NH, HD, ratio, true)) return false;
     }
     if (!v41_tproj_grouped(m, st->low, l->attn_output_a, DS4_N_OUT_GROUP,
                            (uint64_t)grp * HD, DS4_N_LORA_O, st->o, n, 1)) return false;
@@ -956,8 +1014,15 @@ static bool v41_attn_out(ds4_engine *e, ds4_v41_state *st, uint32_t il) {
     return true;
 }
 
-static bool v41_attention(ds4_engine *e, ds4_v41_state *st, uint32_t il) {
-    return v41_attn_in(e, st, il) && v41_attn_cache(e, st, il) && v41_attn_out(e, st, il);
+static bool v41_attention(ds4_engine *e, ds4_v41_state *st, uint32_t il, bool allow_o16) {
+    const ds4_model *m = &e->model; const ds4_layer_weights *l = &e->weights.layer[il];
+    const uint32_t grp = DS4_N_HEAD / DS4_N_OUT_GROUP;
+    int o16_used = (allow_o16 && st->n >= 64u && !st->graph &&
+                    l->attn_output_a->type == DS4_TENSOR_Q4_K && l->attn_output_b->type == DS4_TENSOR_Q4_K &&
+                    ds4_gpu_v41_out_proj_q4k_ready(m->map, m->size, l->attn_output_a->abs_offset,
+                                                   l->attn_output_b->abs_offset, DS4_N_OUT_GROUP,
+                                                   (uint64_t)grp * DS4_N_HEAD_DIM, DS4_N_LORA_O, DS4_N_EMBD)) ? 1 : 0;
+    return v41_attn_in(e, st, il) && v41_attn_cache(e, st, il, &o16_used) && v41_attn_out(e, st, il, o16_used, allow_o16);
 }
 
 /* ---- the forward driver (core_v41_forward.c) ---- */
@@ -965,16 +1030,24 @@ static bool v41_attention(ds4_engine *e, ds4_v41_state *st, uint32_t il) {
 /* Half-layer entry (single.md S3): mix -> fused kernel (split + hc_pre + norm).
  * Order matters: hc_pre inside the fused kernel uses the incoming pre_mix
  * (the previous layer's); the swap happens after the kernel. */
-static bool v41_hc_half(ds4_engine *e, ds4_v41_state *st, const ds4_layer_weights *l, bool attn_half) {
+static bool v41_hc_half(ds4_engine *e, ds4_v41_state *st, const ds4_layer_weights *l, bool attn_half, int need_x) {
     const ds4_model *m = &e->model;
     const ds4_tensor *fn = attn_half ? l->hc_attn_fn : l->hc_ffn_fn;
     const ds4_tensor *sc = attn_half ? l->hc_attn_scale : l->hc_ffn_scale;
     const ds4_tensor *bs = attn_half ? l->hc_attn_base : l->hc_ffn_base;
     const ds4_tensor *nm = attn_half ? l->attn_norm : l->ffn_norm;
-    if (!ds4_gpu_v41_hc_mix_tensor(st->mix, st->hc, m->map, m->size, fn->abs_offset, DS4_N_EMBD, DS4_N_HC, st->n, DS4_RMS_EPS)) return false;
-    if (!ds4_gpu_v41_hc_fused_tensor(st->pre, st->post, st->comb, st->x, st->xn, st->mix, st->hc, st->pre_mix,
-                                     m->map, m->size, sc->abs_offset, bs->abs_offset, nm->abs_offset,
-                                     DS4_N_EMBD, DS4_N_HC, DS4_N_HC_SINKHORN_ITER, DS4_HC_EPS, DS4_RMS_EPS, st->n)) return false;
+    ds4_gpu_tensor *x_out = need_x ? st->x : NULL;
+    if (st->hc_bf16) {
+        if (!ds4_gpu_v41_hc_mix_bf16_tensor(st->mix, st->hc, m->map, m->size, fn->abs_offset, DS4_N_EMBD, DS4_N_HC, st->n, DS4_RMS_EPS)) return false;
+        if (!ds4_gpu_v41_hc_fused_bf16_tensor(st->pre, st->post, st->comb, x_out, st->xn, st->mix, st->hc, st->pre_mix,
+                                              m->map, m->size, sc->abs_offset, bs->abs_offset, nm->abs_offset,
+                                              DS4_N_EMBD, DS4_N_HC, DS4_N_HC_SINKHORN_ITER, DS4_HC_EPS, DS4_RMS_EPS, st->n)) return false;
+    } else {
+        if (!ds4_gpu_v41_hc_mix_tensor(st->mix, st->hc, m->map, m->size, fn->abs_offset, DS4_N_EMBD, DS4_N_HC, st->n, DS4_RMS_EPS)) return false;
+        if (!ds4_gpu_v41_hc_fused_tensor(st->pre, st->post, st->comb, x_out, st->xn, st->mix, st->hc, st->pre_mix,
+                                         m->map, m->size, sc->abs_offset, bs->abs_offset, nm->abs_offset,
+                                         DS4_N_EMBD, DS4_N_HC, DS4_N_HC_SINKHORN_ITER, DS4_HC_EPS, DS4_RMS_EPS, st->n)) return false;
+    }
     { ds4_gpu_tensor *t = st->pre; st->pre = st->pre_mix; st->pre_mix = t; }
     return true;
 }
@@ -998,8 +1071,10 @@ static bool v41_moe(const ds4_model *m, const ds4_layer_weights *l, ds4_v41_stat
     const uint32_t KU = st->draft ? g_ds4_v41.mtp_used : DS4_N_EXPERT_USED;
     const int fork = tail && ds4_gpu_side_mark() && ds4_gpu_side_begin();
     if (fork) {
-        if (!v41_tproj(m, st->sg, l->ffn_gate_shexp, E, FF, st->xn, n, 1) ||
-            !v41_tproj(m, st->su, l->ffn_up_shexp, E, FF, st->xn, n, 1) ||
+        const int spair = v41_tproj_pair(m, st->sg, l->ffn_gate_shexp, FF, st->su, l->ffn_up_shexp, FF, E, st->xn, n);
+        if (spair == 0 ||
+            (spair < 0 && (!v41_tproj(m, st->sg, l->ffn_gate_shexp, E, FF, st->xn, n, 1) ||
+                           !v41_tproj(m, st->su, l->ffn_up_shexp, E, FF, st->xn, n, 1))) ||
             !ds4_gpu_v41_swiglu_tensor(st->sh, st->sg, st->su, n, FF, DS4_SWIGLU_CLAMP_EXP) ||
             !v41_tproj(m, st->so, l->ffn_down_shexp, FF, E, st->sh, n, 1)) { (void)ds4_gpu_side_join(); return false; }
         (void)ds4_gpu_side_main();
@@ -1106,12 +1181,18 @@ static bool v41_layer(ds4_engine *e, ds4_v41_state *st, uint32_t il) {
      * capture point does not error — acceptance collapses to about 1. */
     if (!st->draft && st->mainh && g_ds4_v41.mtp_target_slot[il] >= 0) {
         const uint32_t rows = n < st->mainh_cap ? n : st->mainh_cap, src0 = n - rows;
-        if (!ds4_gpu_v41_hc_mean_tensor(st->mainh, st->hc, E, DS4_N_HC, rows, src0,
-                                        (uint32_t)g_ds4_v41.mtp_target_slot[il], g_ds4_v41.n_mtp_target,
-                                        st->pos0 + src0, st->mainh_cap, st->graph ? st->pos : NULL)) return false;
+        if (st->hc_bf16) {
+            if (!ds4_gpu_v41_hc_mean_bf16_tensor(st->mainh, st->hc, E, DS4_N_HC, rows, src0,
+                                                 (uint32_t)g_ds4_v41.mtp_target_slot[il], g_ds4_v41.n_mtp_target,
+                                                 st->pos0 + src0, st->mainh_cap, st->graph ? st->pos : NULL)) return false;
+        } else {
+            if (!ds4_gpu_v41_hc_mean_tensor(st->mainh, st->hc, E, DS4_N_HC, rows, src0,
+                                            (uint32_t)g_ds4_v41.mtp_target_slot[il], g_ds4_v41.n_mtp_target,
+                                            st->pos0 + src0, st->mainh_cap, st->graph ? st->pos : NULL)) return false;
+        }
         st->mainh_wrote = rows;
     }
-    if (!v41_hc_half(e, st, l, true)) return false;
+    if (!v41_hc_half(e, st, l, true, tr)) return false;
     if (l0) v41_dump_rows(st, st->xn, "l0axn", il, E);
     if (tr) {
         v41_trace_probe(il, "mix_attn", st->mix, (uint64_t)n * (2u * DS4_N_HC + DS4_N_HC * DS4_N_HC));
@@ -1121,14 +1202,18 @@ static bool v41_layer(ds4_engine *e, ds4_v41_state *st, uint32_t il) {
     }
     if (st->draft) {
         if (!v41_draft_attention(e, st, il)) return false;   /* the tower window arm */
-    } else if (!v41_attention(e, st, il)) return false;
+    } else if (!v41_attention(e, st, il, !l0 && !tr)) return false;
     if (l0) { v41_dump_rows(st, st->o, "l0ao", il, (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM); v41_dump_rows(st, st->attn_out, "l0aout", il, E); }
     if (tr) v41_trace_probe(il, "o", st->o, (uint64_t)n * DS4_N_HEAD * DS4_N_HEAD_DIM);
-    if (!ds4_gpu_v41_hc_post_tensor(st->hc2, st->attn_out, st->hc, st->post, st->comb, E, DS4_N_HC, n)) return false;
+    if (st->hc_bf16) {
+        if (!ds4_gpu_v41_hc_post_bf16_tensor(st->hc2, st->attn_out, st->hc, st->post, st->comb, E, DS4_N_HC, n)) return false;
+    } else {
+        if (!ds4_gpu_v41_hc_post_tensor(st->hc2, st->attn_out, st->hc, st->post, st->comb, E, DS4_N_HC, n)) return false;
+    }
     { ds4_gpu_tensor *t = st->hc; st->hc = st->hc2; st->hc2 = t; }
     if (l0) v41_dump_rows(st, st->hc, "l0ahc", il, (uint64_t)DS4_N_HC * E);
     if (tr) v41_trace_probe(il, "hc_post_attn", st->hc, (uint64_t)n * DS4_N_HC * E);
-    if (!v41_hc_half(e, st, l, false)) return false;
+    if (!v41_hc_half(e, st, l, false, 0)) return false;
     if (tr) {
         v41_trace_probe(il, "comb_ffn", st->comb, (uint64_t)n * DS4_N_HC * DS4_N_HC);
         v41_trace_probe(il, "xn_ffn", st->xn, (uint64_t)n * E);
@@ -1136,7 +1221,11 @@ static bool v41_layer(ds4_engine *e, ds4_v41_state *st, uint32_t il) {
     if (!v41_moe(m, l, st, il)) return false;
     if (tr) v41_trace_probe(il, "y", st->y, (uint64_t)n * E);
     if (st->dump_prefix) { v41_dump_rows(st, st->xn, "x", il, E); v41_dump_rows(st, st->y, "y", il, E); }   /* fixture: MoE in/out */
-    if (!ds4_gpu_v41_hc_post_tensor(st->hc2, st->y, st->hc, st->post, st->comb, E, DS4_N_HC, n)) return false;
+    if (st->hc_bf16) {
+        if (!ds4_gpu_v41_hc_post_bf16_tensor(st->hc2, st->y, st->hc, st->post, st->comb, E, DS4_N_HC, n)) return false;
+    } else {
+        if (!ds4_gpu_v41_hc_post_tensor(st->hc2, st->y, st->hc, st->post, st->comb, E, DS4_N_HC, n)) return false;
+    }
     { ds4_gpu_tensor *t = st->hc; st->hc = st->hc2; st->hc2 = t; }
     return true;
 }
@@ -1145,13 +1234,22 @@ static bool v41_layer(ds4_engine *e, ds4_v41_state *st, uint32_t il) {
  * path owns the position advance and the sync (v41_forward below). */
 static bool v41_forward_body(ds4_engine *e, ds4_v41_state *st) {
     const uint32_t n = st->n, E = DS4_N_EMBD;
+    static int hc_bf16_off = -1;
+    if (hc_bf16_off < 0) {
+        const char *env = getenv("DS4_DS41_HC_BF16");
+        hc_bf16_off = env && !strcmp(env, "0");
+    }
+    static int diag_on = -1;
+    if (diag_on < 0) diag_on = (getenv("DS41_FWD_TRACE") || getenv("DS41_DUMP_L0")) ? 1 : 0;
+    st->hc_bf16 = (!hc_bf16_off && !diag_on && !st->dump_prefix && !st->draft && !st->graph && n > DS4_V41_GEMV_MAX_TOK && DS4_N_HC == 4u && (E & 3u) == 0u) ? 1 : 0;
     st->ced_done = 0;
     bool ok = v41_embed(&e->model, st->x, st->tok, e->weights.token_embd, DS4_N_VOCAB, n, E) != 0;
     /* Image span positions take the visual embeddings over the word embeddings
      * (official merge_image_embeddings: after embed, before the hc expansion);
      * only an image-bearing prefill block turns this on. */
     if (ok && st->vrows_on) ok = ds4_gpu_v41_row_select_tensor(st->x, st->vimg->embd, st->vrows, n, E) != 0;
-    if (ok) ok = ds4_gpu_v41_expand_hc_tensor(st->hc, st->x, E, DS4_N_HC, n) != 0;
+    if (ok) ok = (st->hc_bf16 ? ds4_gpu_v41_expand_hc_bf16_tensor(st->hc, st->x, E, DS4_N_HC, n)
+                              : ds4_gpu_v41_expand_hc_tensor(st->hc, st->x, E, DS4_N_HC, n)) != 0;
     const double t0 = now_sec();
     double lt[DS4_N_LAYER + 1], tprev = t0;
     /* CED edge = the last kv source layer (metadata-driven; the decoder segment reads that layer's cache) */
@@ -1159,7 +1257,7 @@ static bool v41_forward_body(ds4_engine *e, ds4_v41_state *st) {
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) if (g_ds4_v41.is_kv_source[il]) ced_edge = il;
     for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
         if (st->ced_skip && il == ced_edge) {   /* only the global KV; no downstream consumer of this block's decoder segment */
-            ok = v41_hc_half(e, st, &e->weights.layer[il], true) && v41_attention_kv_only(e, st, il);
+            ok = v41_hc_half(e, st, &e->weights.layer[il], true, 0) && v41_attention_kv_only(e, st, il);
             if (ok && ds4_gpu_flush_commands() == 0) ok = false;
             if (n >= 64u) fputc('\n', stderr);
             /* U-A body-end marker: the CED return never reaches the [v41-prof] emitter below,
@@ -1179,7 +1277,8 @@ static bool v41_forward_body(ds4_engine *e, ds4_v41_state *st) {
     if (n >= 64u) fputc('\n', stderr);
     if (!ok) { fprintf(stderr, "ds4: [v41] forward failed (pos0 %u n %u)\n", st->pos0, n); return false; }
     /* head: h = hc_pre(hc, pre_mix) -> norm -> output projection (f32 logits) */
-    if (!ds4_gpu_v41_hc_pre_tensor(st->x, st->hc, st->pre_mix, E, DS4_N_HC, n)) return false;
+    if (!(st->hc_bf16 ? ds4_gpu_v41_hc_pre_bf16_tensor(st->x, st->hc, st->pre_mix, E, DS4_N_HC, n)
+                      : ds4_gpu_v41_hc_pre_tensor(st->x, st->hc, st->pre_mix, E, DS4_N_HC, n))) return false;
     if (!ds4_gpu_v41_rms_norm_tensor(st->xn, st->x, e->model.map, e->model.size, e->weights.output_norm->abs_offset, E, n, DS4_RMS_EPS)) return false;
     if (getenv("DS41_DUMP_HEAD")) {
         /* P4-4 head investigation: dump the head weights as the resolve serves
@@ -1230,10 +1329,21 @@ static bool v41_forward(ds4_engine *e, ds4_v41_state *st, const int32_t *ids, ui
 /* The chunk loop's slice rule: the cap, then keep at least a window for the
  * next block.  One rule, two users: the current chunk and the cross-block
  * prefetch's declaration for the next one. */
+static int v41_ced_tail_enabled(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *env = getenv("DS4_DS41_CED_TAIL");
+        on = !(env && !strcmp(env, "0"));
+    }
+    return on;
+}
 static uint32_t v41_chunk_nc(uint32_t np, uint32_t c0, uint32_t cap) {
-    uint32_t nc = np - c0 < cap ? np - c0 : cap;
-    const uint32_t rest = np - c0 - nc;
+    const uint32_t rem = np - c0;
+    uint32_t nc = rem < cap ? rem : cap;
+    const uint32_t rest = rem - nc;
     if (rest > 0u && rest < DS4_N_SWA && nc > DS4_N_SWA) nc -= DS4_N_SWA - rest;
+    else if (rest == 0u && !g_ds4_v41_decoder_full && v41_ced_tail_enabled() && rem > 640u && rem > DS4_N_SWA)
+        nc = rem - DS4_N_SWA;
     return nc;
 }
 static bool v41_prefill_chunk(ds4_engine *e, ds4_v41_state *st, const int32_t *prompt, uint32_t np, uint32_t *c0, uint32_t cap) {
@@ -1616,7 +1726,7 @@ int ds4_v41_score_ids(void *engine, const int *ids, int n_ids, const char *out_p
     if (!e || !ids || n_ids < 1 || !out_path) return 1;
     if (DS4_MODEL_VARIANT != DS4_VARIANT_V41) { fprintf(stderr, "ds4: [v41] score entry on a non-V4.1 model\n"); return 1; }
     const uint32_t n = (uint32_t)n_ids;
-    const uint32_t ck = chunk > 0 ? (uint32_t)chunk : DS4_V41_CHUNK;
+    const uint32_t ck = chunk > 0 ? (uint32_t)chunk : v41_prefill_chunk_cap();
     const uint32_t cap = ck < n ? ck : n;
     ds4_v41_state st;
     if (!v41_state_alloc(&st, cap, n, 0)) return 1;   /* the score path reads every position's logits */

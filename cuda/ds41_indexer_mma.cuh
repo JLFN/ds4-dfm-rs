@@ -42,6 +42,10 @@
 /* q as integer mantissas: [rows][NH][128] s8, then exponents [rows][NH][4] s8. */
 static v41_scratch g_v41_idxq;
 static uint64_t v41_idxq_row_bytes(uint32_t n_head) { return (uint64_t)n_head * 128u + (uint64_t)n_head * 4u; }
+extern "C" int ds4_gpu_v41_indexer_scratch_prepare(uint32_t n_tok, uint32_t n_head) {
+    if (!n_tok || !n_head) return 1;
+    return v41_grow(&g_v41_idxq, (uint64_t)n_tok * v41_idxq_row_bytes(n_head), "v41 indexer q s8") != NULL;
+}
 
 /* q (f32, value = e2m1 * 2^s) -> per (head, 32-dim block) a unit exponent e
  * and integer mantissas m2 = q * 2^(1 - e), |m2| <= 12 (:26-45).  One warp
@@ -210,6 +214,7 @@ static int v41_indexer_score_mma_launch(ds4_gpu_tensor *score, const ds4_gpu_ten
     int8_t *qi = (int8_t *)v41_grow(&g_v41_idxq, (uint64_t)n_tok * v41_idxq_row_bytes(n_head), "v41 indexer q s8");
     if (!qi) return 0;
     int8_t *qe = qi + (uint64_t)n_tok * n_head * 128u;
+    v41_pdl_register((const void *)v41_idxq_prep_kernel);
     v41_idxq_prep_kernel<<<(unsigned)((n_tok * n_head + 7u) / 8u), 256, 0, ds4_current_stream()>>>(qi, qe, (const float *)q->ptr, n_tok, n_head);
     if (!cuda_ok(cudaGetLastError(), "v41 indexer q prep")) return 0;
     static int s_sm = 0;
@@ -230,7 +235,12 @@ static int v41_indexer_score_mma_launch(ds4_gpu_tensor *score, const ds4_gpu_ten
     const dim3 grid(n_tok, gblocks);
     float *sp = (float *)score->ptr; const uint8_t *kp = (const uint8_t *)k->ptr; const float *wp = (const float *)weights->ptr;
     const int32_t *clp = cand_list ? (const int32_t *)cand_list->ptr : NULL, *pp = posd ? (const int32_t *)posd->ptr : NULL;
-    if (n_head == 32u) v41_indexer_score_mma_kernel<32u><<<grid, 256, 0, ds4_current_stream()>>>(sp, qi, qe, kp, wp, clp, pos0, ng, ratio, pp, cand_bs, cand_cap, tiles);
-    else               v41_indexer_score_mma_kernel<64u><<<grid, 256, 0, ds4_current_stream()>>>(sp, qi, qe, kp, wp, clp, pos0, ng, ratio, pp, cand_bs, cand_cap, tiles);
+    if (n_head == 32u) {
+        v41_pdl_register((const void *)v41_indexer_score_mma_kernel<32u>);
+        v41_indexer_score_mma_kernel<32u><<<grid, 256, 0, ds4_current_stream()>>>(sp, qi, qe, kp, wp, clp, pos0, ng, ratio, pp, cand_bs, cand_cap, tiles);
+    } else {
+        v41_pdl_register((const void *)v41_indexer_score_mma_kernel<64u>);
+        v41_indexer_score_mma_kernel<64u><<<grid, 256, 0, ds4_current_stream()>>>(sp, qi, qe, kp, wp, clp, pos0, ng, ratio, pp, cand_bs, cand_cap, tiles);
+    }
     return cuda_ok(cudaGetLastError(), "v41 indexer score mma");
 }

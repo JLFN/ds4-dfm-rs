@@ -228,8 +228,7 @@ static bool dg_capture(ds4_engine *e, ds4_v41_state *st, uint32_t n) {
         const uint32_t cng = cr ? (cap + n) / cr : 0u;
         if (cng && !ds4_gpu_v41_candidate_scratch_prepare(n, (cng + cbs - 1u) / cbs)) return false;
     }
-    /* (The engine also prepares the --idx-mma indexer scratch here,
-     * core_decode_graph.c:179; the port's captured steps score scalar.) */
+    if (!ds4_gpu_v41_indexer_scratch_prepare(n, DS4_N_INDEXER_HEAD)) return false;
     st->graph = 1; st->graph_pos_lo = in->lo; st->graph_pos_cap = cap;
     st->egraph_uploaded = 0;   /* P2: a fresh capture pass records every engram layer's flag wait + upload (core_decode_graph.c:180) */
     if (!ds4_gpu_decode_graph_capture_begin()) { st->graph = 0; return false; }

@@ -173,9 +173,11 @@ static int v41_bf16_gemv(const __nv_bfloat16 *w, uint64_t in_dim, uint64_t out_d
     while (ksplit > 1u && ksplit > nseg) ksplit >>= 1;
     const uint32_t rpb = 8u / ksplit;
     const dim3 grid((unsigned)((out_dim + rpb - 1u) / rpb), 1);
-    v41_pdl_register((const void *)v41_bf16_gemv_kernel<1u>);   /* the kernel v41_pdl_wait before reading x */
-    #define V41_BFGEMV_LAUNCH(NT) v41_bf16_gemv_kernel<NT><<<grid, 256, 0, ds4_current_stream()>>>( \
-        out, w, x, (uint32_t)in_dim, (uint32_t)out_dim, (uint32_t)in_dim, (uint32_t)out_dim, ksplit, skip)
+    #define V41_BFGEMV_LAUNCH(NT) do { \
+        v41_pdl_register((const void *)v41_bf16_gemv_kernel<NT>); \
+        v41_bf16_gemv_kernel<NT><<<grid, 256, 0, ds4_current_stream()>>>( \
+            out, w, x, (uint32_t)in_dim, (uint32_t)out_dim, (uint32_t)in_dim, (uint32_t)out_dim, ksplit, skip); \
+    } while (0)
     switch (n_tok) {
         case 1: V41_BFGEMV_LAUNCH(1u); break;  case 2: V41_BFGEMV_LAUNCH(2u); break;
         case 3: V41_BFGEMV_LAUNCH(3u); break;  case 4: V41_BFGEMV_LAUNCH(4u); break;
@@ -339,10 +341,21 @@ __global__ static void v41_expand_hc_kernel(float *hc, const float *x, uint32_t 
     const float v = x[(uint64_t)n * n_embd + d];
     for (uint32_t c = 0; c < n_hc; c++) hc[((uint64_t)n * n_hc + c) * n_embd + d] = v;
 }
+__global__ static void v41_expand_hc_bf16_kernel(__nv_bfloat16 * __restrict__ hc, const float * __restrict__ x, uint32_t n_embd, uint32_t n_hc) {
+    const uint32_t n = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= n_embd) return;
+    const __nv_bfloat16 v = __float2bfloat16_rn(x[(uint64_t)n * n_embd + d]);
+    for (uint32_t c = 0; c < n_hc; c++) hc[((uint64_t)n * n_hc + c) * n_embd + d] = v;
+}
 extern "C" int ds4_gpu_v41_expand_hc_tensor(ds4_gpu_tensor *hc, const ds4_gpu_tensor *x, uint32_t n_embd, uint32_t n_hc, uint32_t n_tok) {
     if (!hc || !x) return 0;
     v41_expand_hc_kernel<<<dim3((n_embd + 255) / 256, n_tok), 256, 0, ds4_current_stream()>>>((float *)hc->ptr, (const float *)x->ptr, n_embd, n_hc);
     return cuda_ok(cudaGetLastError(), "v41 expand hc");
+}
+extern "C" int ds4_gpu_v41_expand_hc_bf16_tensor(ds4_gpu_tensor *hc, const ds4_gpu_tensor *x, uint32_t n_embd, uint32_t n_hc, uint32_t n_tok) {
+    if (!hc || !x || hc->bytes < (uint64_t)n_tok * n_hc * n_embd * 2u) return 0;
+    v41_expand_hc_bf16_kernel<<<dim3((n_embd + 255) / 256, n_tok), 256, 0, ds4_current_stream()>>>((__nv_bfloat16 *)hc->ptr, (const float *)x->ptr, n_embd, n_hc);
+    return cuda_ok(cudaGetLastError(), "v41 expand hc bf16");
 }
 
 /* ---- in-place x = bf16(x*s) (cuda_v41_4.inc.cu:336-346) ----
