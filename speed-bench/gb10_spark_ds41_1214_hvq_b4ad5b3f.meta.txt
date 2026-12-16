@@ -1,0 +1,12 @@
+DeepSeek-V4.1-Flash-1214 hVQ on one DGX Spark (GB10)
+Baseline commit: 438401d5 (ds4-dfm-rs main)
+Optimized commit: b4ad5b3f (feat/ds41-hvq-gb10-opt)
+Reference engine: YoungAi (boot 535.24s)
+Model: /mnt/models/ds41-1214-vq/DeepSeek-V4.1-Flash-vq8sh14-q4k-mtpnative.gguf
+Engram: /home/leandro/models/ds41-1214-vq/deepseek-engram
+GPU: NVIDIA GB10, 48 SMs, sm_121a, CUDA 13.0
+Clocks observed: 2177-2190 MHz under 300-2200 MHz policy
+Boot time (s): YoungAi 535.24, Baseline 190.15, Round1 202.10, Round2 204.11
+Workload: cold requests (--no-kv-reuse), temperature 0, embedded DSpark MTP, promessi_sposi.txt (2K, 8K, 16K, 32K -> 128 tok + CODE 44 -> 256 tok)
+Memory guard: tools/host_memory_guard.py --max-gib 128 --high-gib 128 --reserve-gib 2 --trip-gib 2 --psi-full-limit 0 (exit 0, psi_full_avg10 0.0, SWAP_DELTA 0)
+Command: taskset -c 5-9,15-19 /home/leandro/ds4-dfm-rs/ds4-server --cuda -m /mnt/models/ds41-1214-vq/DeepSeek-V4.1-Flash-vq8sh14-q4k-mtpnative.gguf --engram-dir /home/leandro/models/ds41-1214-vq/deepseek-engram --mem-budget-mb 110000 --no-kv-reuse --host 127.0.0.1 --port 18017 --mem-floor-gb 2 --no-update-check

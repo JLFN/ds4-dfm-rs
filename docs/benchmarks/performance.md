@@ -527,6 +527,29 @@ and DSpark measurements.
 
 ## DeepSeek V4.1
 
+### DeepSeek-V4.1-Flash-1214 hVQ (2K-32K + Code)
+
+On one DGX Spark / GB10, `b4ad5b3f` (`feat/ds41-hvq-gb10-opt`) processed cold
+prompts at **1,341.3-2,238.1 prefill tok/s** and **31.75-33.89 decode tok/s**
+over `2K-32K` (with **47.49 tok/s** on the 256-token `CODE` probe), up from
+**1,184.1-1,701.2 prefill tok/s** on baseline `438401d5` (`+13.3%` at `2K`,
+`+18.7%` at `8K`, `+23.5%` at `16K`, and `+34.0%` at `32K`) and **889.4-1,041.3
+prefill tok/s** on YoungAi (**2.15x faster prefill at `32K`**, plus **2.62x
+faster boot**: `204.11 s` vs `535.24 s`). Verify latency improved across every
+context (`49.3 -> 48.1 ms` at `2K`, `52.6 -> 50.9 ms` at `16K`, `53.1 -> 51.9 ms`
+at `32K`, `62.2 -> 61.8 ms` at `CODE`). Each process ran pinned on cores
+`5-9,15-19` under `host_memory_guard.py` (`--no-kv-reuse`, temperature `0`,
+embedded DSpark MTP, clocks `2,177-2,190 MHz`, `SWAP_DELTA = 0`).
+[Campaign report, kernel micro-benchmarks, and kill switches](../evidence/campaigns/2026-12/deepseek41-hvq-gb10-optimization.md)
+· [Optimized CSV](../../speed-bench/gb10_spark_ds41_1214_hvq_b4ad5b3f.csv)
+· [Baseline CSV](../../speed-bench/gb10_spark_ds41_1214_hvq_438401d5.csv)
+· [YoungAi CSV](../../speed-bench/gb10_spark_ds41_1214_hvq_youngai.csv)
+· [Run conditions](../../speed-bench/gb10_spark_ds41_1214_hvq_b4ad5b3f.meta.txt)
+
+![DeepSeek-V4.1-Flash-1214 hVQ before and after on GB10](../../speed-bench/gb10_spark_ds41_1214_hvq_b4ad5b3f_compare.svg)
+
+### Earlier 1017 2K-64K measurements
+
 DeepSeek V4.1 Flash `vq8sh14-q4k-mtpnative`, original Engram tables and
 `grrb-code_fit_n15360-engine` recorded **1,039.65 prefill / 38.17 decode**
 in the [October 13 2K–64K campaign](ds41-spark-64k-2026-10-13/README.md).
