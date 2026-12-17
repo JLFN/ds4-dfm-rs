@@ -46,6 +46,9 @@ pub struct ShadowArgs {
     pub engram_dir: Option<String>,
     pub zchain: Option<String>,
     pub posttrain: Option<String>,
+    /// `--posttrain-cal <dir|off|none>` (④ over-refusal calibration overlay;
+    /// `cli_opts.c:272-273`, `core_v41_api.c:109-116` at `ec2a371`).
+    pub posttrain_cal: Option<String>,
     /// The `--vision-gguf` sidecar (the ds41 tower's weights); also the
     /// server's spelling, one native open slot for every family.
     pub vision: Option<String>,
@@ -121,6 +124,7 @@ impl Default for ShadowArgs {
             engram_dir: None,
             zchain: None,
             posttrain: None,
+            posttrain_cal: None,
             vision: None,
             images: Vec::new(),
             vision_golden: None,
@@ -237,6 +241,13 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<ShadowArgs, 
             }
             "--posttrain" => {
                 parsed.posttrain = Some(require_value(&arg, iter.next())?);
+            }
+            /* ④ over-refusal calibration overlay (cli_opts.c:272-273,
+             * core_v41_api.c:109-116 at ec2a371): DIR | off | none. */
+            "--posttrain-cal" => {
+                let v = require_value(&arg, iter.next())?;
+                parsed.posttrain_cal =
+                    ds4_core::normalize_posttrain_cal(Some(&v)).map(str::to_owned);
             }
             /* The ds41 vision tower (cli_opts.c:352-354): --vision-gguf is the
              * reference install.sh name for the sidecar, --image is the gate's
@@ -881,6 +892,7 @@ fn run_v41_one_shot(
         greedy: None, /* the engine CLI has no tool-syntax hook (cli_diag.c:50 has none) */
         zchain: args.zchain.as_deref(),
         posttrain: args.posttrain.as_deref(),
+        posttrain_cal: args.posttrain_cal.as_deref(),
     };
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -1382,6 +1394,7 @@ fn run_serving_check(
             graph: Some(!args.no_graph),
             zchain: args.zchain.as_deref(),
             posttrain: args.posttrain.as_deref(),
+            posttrain_cal: args.posttrain_cal.as_deref(),
             ..Default::default()
         };
         ds4_core::serving_check_v41(model, std::path::Path::new(model_path), &base, &prompt)
@@ -2473,6 +2486,8 @@ mod tests {
             "/mnt/sidecar",
             "--posttrain",
             "/mnt/posttrain",
+            "--posttrain-cal",
+            "/mnt/posttrain-cal",
             "--mem-budget-mb",
             "110000",
             "--no-dspark",
@@ -2488,6 +2503,7 @@ mod tests {
         assert_eq!(parsed.engram_dir.as_deref(), Some("/mnt/engram"));
         assert_eq!(parsed.zchain.as_deref(), Some("/mnt/sidecar"));
         assert_eq!(parsed.posttrain.as_deref(), Some("/mnt/posttrain"));
+        assert_eq!(parsed.posttrain_cal.as_deref(), Some("/mnt/posttrain-cal"));
         assert_eq!(parsed.mem_budget_mb, Some(110000));
         assert!(parsed.no_dspark);
         assert_eq!(parsed.dspark_verify, 5);
@@ -2495,6 +2511,27 @@ mod tests {
         assert!(parsed.emit_trace);
         assert!(parsed.v41_prof);
         assert!(parsed.no_engram);
+    }
+
+    #[test]
+    fn v41_posttrain_cal_off_and_none_parse() {
+        let off = parse_args(args(&[
+            "--posttrain-cal",
+            "/mnt/cal",
+            "--posttrain-cal",
+            "off",
+        ]))
+        .unwrap();
+        assert_eq!(off.posttrain_cal, None);
+
+        let none = parse_args(args(&[
+            "--posttrain-cal",
+            "/mnt/cal",
+            "--posttrain-cal",
+            "none",
+        ]))
+        .unwrap();
+        assert_eq!(none.posttrain_cal, None);
     }
 
     #[test]

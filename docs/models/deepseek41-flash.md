@@ -77,7 +77,7 @@ Recorded in the port plan §2, measured over the Spark mount. The base is
 | base | 113,556,639,424 bytes, 40 parts |
 | base sha256 | `9469cfa9ff47c5b9f1e2bbf31b4226ef11b4de9ddb92a0c7641c4a9b623e4654` |
 | sidecars | five domain dirs `…-grrb-{vqfin41_vqhalf_a_n8192,code_fit_n15360,law_fit_n15360,med_fit_n15360,sci_fit_n15360}-engine`, each `gr_Lnn.bin` (1,044,492 B) + `rb_Lnn.bin` + `manifest.txt` |
-| post-train | `posttrain-experimental-20260924/`: `gr_L39.bin` + `base.fnv` (20 B) |
+| post-train | `posttrain-experimental-20260924/`: `gr_L39.bin` + `base.fnv` (20 B); 1214 `posttrain-restore-20261215/`: 40 rank-64 f32 `amp_Lnn.bin`, `head_fp4.bin` (351,641,664 B) and `base.fnv` (`68d533677e36ae8a 63`), via `--posttrain`; 1214 `posttrain-cal-20261215/`: 40 rank-32 f32 `amp_Lnn.bin` (1,310,732 B each) and `base.fnv` (`68d533677e36ae8a 63`), via `--posttrain-cal DIR\|off\|none` |
 | engram | not in the artifact: two official shards read in place via `--engram-dir`, `model-00047-of-00048.safetensors` 101,535,150,936 B and `model-00048-of-00048.safetensors` 101,537,926,640 B |
 | vision | the model's own tower sidecar `DeepSeek-V4.1-Flash.vision.gguf`, 971,066,016 B, via `--vision-gguf`: DeepSeek-ViT (32 blocks, 1024-dim, 16 heads, patch 14, downsample 3) + the 2-layer aligner + the three delimiter rows + 40 per-layer `exp_probs_b_vl` router biases |
 
@@ -312,6 +312,20 @@ noted, all recorded in the port plan:
   `--kv-disk-dir` is set (qualified by `ds4 --serving-check`).
 - Lifecycle (unit Z) and post-train (PT) are recorded in the port plan §6.18
   and [the post-train plan](../architecture/proposals/ds41-posttrain-plan.md).
+  The ③ and ④ serving overlays are implemented: `--posttrain` mounts the ③
+  post-train directory (`amp_Lnn.bin` + `head_fp4.bin`), and `--posttrain-cal`
+  (`DIR|off|none`) mounts the ④ over-refusal calibration directory
+  (`amp_Lnn.bin` / `gr_Lnn.bin`, gated by `base.fnv` against ②). Gains
+  multiply across ②×③×④, `rb_Lnn.bin` comes from ② only, `head_fp4.bin`
+  comes from ③ only, and `amp_Lnn.bin` rows concatenate ②+③+④ by rank
+  (cap 8192, β on ② `A` only) into the single MoE tail apply (`y += x·(B·A)`
+  f32, bf16 round; native FP32 PDL small-batch kernels for `n <= 8` with
+  `DS4_DS41_AMP_GEMV=0` cuBLAS fallback in `cuda/ds41_posttrain.cuh`).
+  Ported from `fodelf/YoungAi` `d38d965` (③: `core_v41_amp.c:453`,
+  `core_v41_exit.c:298`) and branch `qianwen` `ec2a371` (④:
+  `core_v41_amp.c:238-266,354-419`, `core_v41_state.c:78-90`,
+  `core_v41_api.c:107-119`, `cli_opts.c:272-273`, `server_config.c:307-308`).
+  The post-train trainer/studio remains outside this serving path.
 
 Gate scripts live in `tests/` as `ds41_*_gate.sh`
 (`generate`, `serving`, `sampling`, `wire`, `chat`, `graph`, `kv_reuse`,

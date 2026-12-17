@@ -1120,6 +1120,7 @@ fn v41_run(
         graph: base.graph,
         zchain: base.zchain,
         posttrain: base.posttrain,
+        posttrain_cal: base.posttrain_cal,
         dspark: Some(0),
         kv_reuse: Some(checkpoint == Checkpoint::On),
         kv_disk: disk.map(|d| d as &mut dyn V41KvDisk),

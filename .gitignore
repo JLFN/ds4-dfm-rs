@@ -28,6 +28,7 @@
 /tests/test_ds41_moe
 /tests/test_ds41_fp8
 /tests/test_ds41_engram
+/tests/test_ds41_posttrain
 /tests/test_ds41_forward
 /tests/test_ds41_generate
 /tests/test_ds41_kv_import

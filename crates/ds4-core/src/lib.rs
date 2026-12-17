@@ -171,8 +171,8 @@ pub use shape::{
 pub use sibling::{probe_dspark_sidecar, probe_mtp_sidecar, probe_vision_sidecar, SiblingAttach};
 pub use sidecar::{
     check_base_fnv, deq_fp4x32, e8m0_to_f32, fp4_nibble_to_f32, gr_dir_fnv, AmpSidecar,
-    BaseFingerprint, GrSidecar, RbSidecar, SidecarError, AMP_MAX_RANK, FNV_PRIME, FNV_SEED,
-    TYPE_F16, TYPE_F32, TYPE_FP4X32,
+    BaseFingerprint, GrSidecar, HeadFp4, RbSidecar, SidecarError, AMP_MAX_RANK, FNV_PRIME,
+    FNV_SEED, HEAD_FP4_MAGIC, HEAD_FP4_VER, TYPE_F16, TYPE_F32, TYPE_FP4X32,
 };
 pub use spec::{snapshot_spec, SpecMetrics};
 pub use ssd::check_ssd_options;
@@ -200,7 +200,7 @@ pub use validate::{
 pub use vq::{
     blob_nexp, blob_ok, blob_slot, blob_ver, e4m3fn_to_f32, f16_to_f32, VqError, VqMatrix,
 };
-pub use zchain::{load_dirs, AmpMerge, GrMerge, V41Zchain, ZchainGeom};
+pub use zchain::{load_dirs, normalize_posttrain_cal, AmpMerge, GrMerge, V41Zchain, ZchainGeom};
 
 use std::ffi::CString;
 use std::marker::PhantomData;

@@ -95,7 +95,7 @@ static int ds41_graph_pdl_edges(cudaGraph_t graph) {
     if (ne == 0) return 0;
     cudaGraphNode_t *from = (cudaGraphNode_t *)malloc(ne * sizeof *from), *to = (cudaGraphNode_t *)malloc(ne * sizeof *to);
     cudaGraphEdgeData *ed = (cudaGraphEdgeData *)malloc(ne * sizeof *ed);
-    int n = 0, bad = 0, skipped = 0;
+    int n = 0, bad = 0, skipped = 0, skip_rm = 0, skip_add = 0;
     if (!from || !to || !ed || cudaGraphGetEdges(graph, from, to, ed, &ne) != cudaSuccess) bad = 1;
     for (size_t i = 0; !bad && i < ne; i++) {
         if (ed[i].type != cudaGraphDependencyTypeDefault || ed[i].from_port != cudaGraphKernelNodePortDefault) continue;
@@ -112,20 +112,41 @@ static int ds41_graph_pdl_edges(cudaGraph_t graph) {
         cudaGraphEdgeData pe; memset(&pe, 0, sizeof pe);
         pe.from_port = cudaGraphKernelNodePortLaunchCompletion; pe.type = cudaGraphDependencyTypeProgrammatic;
         cudaError_t er = cudaGraphRemoveDependencies(graph, &from[i], &to[i], &ed[i], 1);
-        if (er == cudaErrorNotSupported) { (void)cudaGetLastError(); skipped++; continue; }
+        if (er == cudaErrorNotSupported) { (void)cudaGetLastError(); skipped++; skip_rm++; continue; }
         if (er != cudaSuccess) { bad = 1; break; }
         const cudaError_t ea = cudaGraphAddDependencies(graph, &from[i], &to[i], &pe, 1);
         if (ea == cudaErrorNotSupported) {
             (void)cudaGetLastError();
             if (cudaGraphAddDependencies(graph, &from[i], &to[i], &ed[i], 1) != cudaSuccess) { bad = 1; break; }   /* put the original edge back */
-            skipped++; continue;
+            skipped++; skip_add++; continue;
         }
         if (ea != cudaSuccess) { bad = 1; break; }
         n++;
     }
     free(from); free(to); free(ed);
     if (bad) { fprintf(stderr, "ds4: [graph] PDL edge rewrite failed: %s\n", cudaGetErrorString(cudaGetLastError())); return -1; }
-    if (skipped) g_ds41_pdl_skipped += skipped;
+    if (skipped) {
+        size_t n_alloc = 0, n_free = 0;
+        if (skip_rm) {
+            size_t nn = 0;
+            if (cudaGraphGetNodes(graph, NULL, &nn) == cudaSuccess && nn > 0) {
+                cudaGraphNode_t *nodes = (cudaGraphNode_t *)malloc(nn * sizeof *nodes);
+                if (nodes && cudaGraphGetNodes(graph, nodes, &nn) == cudaSuccess) {
+                    for (size_t i = 0; i < nn; i++) {
+                        cudaGraphNodeType t = cudaGraphNodeTypeEmpty;
+                        if (cudaGraphNodeGetType(nodes[i], &t) == cudaSuccess) {
+                            if (t == cudaGraphNodeTypeMemAlloc) n_alloc++;
+                            else if (t == cudaGraphNodeTypeMemFree) n_free++;
+                        } else { (void)cudaGetLastError(); }
+                    }
+                } else { (void)cudaGetLastError(); }
+                free(nodes);
+            } else { (void)cudaGetLastError(); }
+        }
+        fprintf(stderr, "ds4: [graph] PDL rewrite skipped %d edges this capture (%d remove, %d add; graph has %zu MemAlloc + %zu MemFree nodes)\n",
+                skipped, skip_rm, skip_add, n_alloc, n_free);
+        g_ds41_pdl_skipped += skipped;
+    }
     return n;
 }
 

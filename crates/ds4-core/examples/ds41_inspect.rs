@@ -69,6 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut erows_out: Option<String> = None;
     let mut zchain: Option<String> = None;
     let mut posttrain: Option<String> = None;
+    let mut posttrain_cal: Option<String> = None;
     let mut zchain_scale = 1.0f32;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -78,6 +79,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--erows-out" => erows_out = args.next(),
             "--zchain" => zchain = args.next(),
             "--posttrain" => posttrain = args.next(),
+            "--posttrain-cal" => {
+                posttrain_cal = args
+                    .next()
+                    .and_then(|v| ds4_core::normalize_posttrain_cal(Some(&v)).map(str::to_owned));
+            }
             "--zchain-scale" => {
                 zchain_scale = args.next().ok_or("--zchain-scale needs a value")?.parse()?
             }
@@ -291,7 +297,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // evidence. Both are admission checks, not weights.
             let (n_expert, n_embd, n_layer) =
                 (id.shape.n_expert, id.shape.n_embd, id.shape.n_layer);
-            if zchain.is_some() || posttrain.is_some() {
+            if zchain.is_some() || posttrain.is_some() || posttrain_cal.is_some() {
                 let geom = ds4_core::ZchainGeom {
                     n_layer,
                     n_expert,
@@ -300,6 +306,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match ds4_core::V41Zchain::load(
                     zchain.as_deref().map(Path::new),
                     posttrain.as_deref().map(Path::new),
+                    posttrain_cal.as_deref().map(Path::new),
                     geom,
                     zchain_scale,
                 ) {
@@ -342,8 +349,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .find_map(|(il, g)| g.as_ref().map(|g| (il, g)))
                         {
                             println!(
-                                "zchain-merge: first gr L{il:02} from2={} from3={} f[0]={:.9}",
-                                g.from2, g.from3, g.factor[0]
+                                "zchain-merge: first gr L{il:02} from2={} from3={} from4={} f[0]={:.9}",
+                                g.from2, g.from3, g.from4, g.factor[0]
                             );
                         }
                         if let Some((il, a)) = z
@@ -353,8 +360,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .find_map(|(il, a)| a.as_ref().map(|a| (il, a)))
                         {
                             println!(
-                                "zchain-merge: first amp L{il:02} k2={} k3={} typ={}/{}",
-                                a.k2, a.k3, a.typ2, a.typ3
+                                "zchain-merge: first amp L{il:02} k2={} k3={} k4={} typ={}/{}/{}",
+                                a.k2, a.k3, a.k4, a.typ2, a.typ3, a.typ4
                             );
                         }
                     }

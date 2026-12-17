@@ -1249,6 +1249,22 @@ extern "C" {
         n_expert: u32,
     ) -> c_int;
     pub fn ds4_bridge_v41_zchain_rb_clear();
+    /* The ③ post-train mount (amp_Lnn.bin low-rank MoE amplifier and
+     * head_fp4.bin residual output head; ds4_ds41_forward.inc, ported from
+     * fodelf/YoungAi d38d965 core_v41_amp.c:453 / core_v41_exit.c:298). */
+    pub fn ds4_bridge_v41_zchain_amp_set(
+        m: *mut ds4_bridge_model,
+        il: u32,
+        a: *const f32,
+        b: *const f32,
+        k: u32,
+        n_embd: u32,
+    ) -> c_int;
+    pub fn ds4_bridge_v41_posttrain_head_load(
+        m: *mut ds4_bridge_model,
+        dir: *const c_char,
+    ) -> c_int;
+    pub fn ds4_bridge_v41_posttrain_head_clear();
     /* The serving admission's byte account (server_sched_v41.c:58). */
     pub fn ds4_bridge_v41_prefill_bytes(m: *mut ds4_bridge_model, n_prompt: c_int) -> u64;
     pub fn ds4_bridge_v41_images_bytes(images: *const ds4_bridge_v41_images) -> u64;

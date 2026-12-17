@@ -1068,6 +1068,20 @@ void ds4_bridge_v41_zchain_rb_clear(void) {
     ds4_v41_zchain_rb_clear();
 }
 
+int ds4_bridge_v41_zchain_amp_set(ds4_bridge_model *m, uint32_t il, const float *a, const float *b, uint32_t k, uint32_t n_embd) {
+    if (!m || !m->engine) return 0;
+    return ds4_v41_zchain_amp_set(m->engine, il, a, b, k, n_embd);
+}
+
+int ds4_bridge_v41_posttrain_head_load(ds4_bridge_model *m, const char *dir) {
+    if (!m || !m->engine) return 0;
+    return ds4_v41_posttrain_head_load(m->engine, dir);
+}
+
+void ds4_bridge_v41_posttrain_head_clear(void) {
+    ds4_v41_posttrain_head_clear();
+}
+
 /* Assemble the native image set from the Rust-preprocessed patches
  * (ds41_forward.h ds4_v41_images_build).  NULL on allocation failure or an
  * empty set; the caller only builds when images->n > 0. */

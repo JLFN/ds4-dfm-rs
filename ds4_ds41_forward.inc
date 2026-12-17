@@ -17,13 +17,16 @@
  *
  * ★Scope and named deviations (P4-4)★ — the engine's graph path (captured
  * decode steps, device positions), the post-training store (tsave), the
- * DSpark draft towers, the zchain/amp plugins, spec decode's snapshot and
- * rollback, the MoE/attention side streams, sampling and the mainh ring are
- * NOT ported; every posd argument is NULL and every fork is 0.  The engine's
+ * DSpark draft towers, spec decode's snapshot and rollback, the
+ * MoE/attention side streams, sampling and the mainh ring are NOT ported in
+ * this eager file; every posd argument is NULL and every fork is 0.  The
+ * ② gr/rb sidecar and the ③ post-train amp/head_fp4 mounts are driven from
+ * the Rust host (ds41_forward.h, cuda/ds41_posttrain.cuh).  The engine's
  * engram background pool + io_uring pread are host work that the port keeps
  * on the Rust side: the forward consumes a ds41_engram_feed (pinned raw rows
  * + host row ids) supplied by the caller.  The fp4x32 skeleton matmul arm is
- * not ported (the artifact is q4_K); it refuses by name.
+ * not ported (the artifact is q4_K); the ③ head_fp4 residual has its own
+ * fp4x32 path in cuda/ds41_posttrain.cuh.
  *
  * Placement contract: this file is included by ds4.c inside the GPU-only
  * region, after the weights bind, ds4_layer_weights and struct ds4_engine. */
@@ -1126,6 +1129,10 @@ static bool v41_moe(const ds4_model *m, const ds4_layer_weights *l, ds4_v41_stat
     } else if (!ds4_gpu_v41_add_round_tensor(st->y, st->routed, st->so, (uint64_t)n * E)) {
         return false;
     }
+    /* ③ low-rank amplifier at the MoE output, y += x·(B·A) → bf16
+     * (core_v41_amp.c:151-158, 453-465): x is the ffn_norm output, y the
+     * bf16-grid MoE result.  Draft towers carry no ②/③ amp. */
+    if (!st->draft && !ds4_gpu_v41_amp_layer_apply(il, st->y, st->xn, n, E, 1)) return false;
     return true;
 
 fork_fail:
@@ -1312,10 +1319,14 @@ static bool v41_forward_body(ds4_engine *e, ds4_v41_state *st) {
          * so the n > logits_rows guard stays on the full-GEMM arm only. */
         if (!ds4_gpu_tensor_copy(st->xlast, 0, st->xn, (uint64_t)(n - 1u) * E * 4, (uint64_t)E * 4)) return false;
         if (!v41_tproj(&e->model, st->logits, e->weights.output, E, DS4_N_VOCAB, st->xlast, 1, 0)) return false;
+        /* ③ head_fp4 residual (core_v41_forward.c:375): adds alpha·(xlast·W_fp4^T)
+         * to the head logits. */
+        if (!st->draft && !ds4_gpu_v41_head_fp4_apply(st->logits, st->xlast, 1u, E, DS4_N_VOCAB)) return false;
         st->last_logit_row = 0;
     } else {
         if (n > st->logits_rows) { fprintf(stderr, "ds4: [v41] head needs %u logits rows, buffer has %u\n", n, st->logits_rows); return false; }
         if (!v41_tproj(&e->model, st->logits, e->weights.output, E, DS4_N_VOCAB, st->xn, n, 0)) return false;
+        if (!st->draft && !ds4_gpu_v41_head_fp4_apply(st->logits, st->xn, n, E, DS4_N_VOCAB)) return false;
         st->last_logit_row = n - 1u;
     }
     if (g_ds4_v41_prof) {   /* per-layer ms: one glance shows which layer eats the time (engram L1/L14, sources L2/8/14/20) */
@@ -1700,6 +1711,30 @@ int ds4_v41_zchain_rb_set(void *engine, uint32_t il, const float *delta, uint32_
 
 void ds4_v41_zchain_rb_clear(void) {
     (void)ds4_gpu_v41_set_rb_override(NULL, 0, 0, NULL, 0);
+}
+
+/* ③ low-rank amplifier mount (core_v41_amp.c:234-256): merged A/B f32 rows,
+ * NULL unloads the layer. */
+int ds4_v41_zchain_amp_set(void *engine, uint32_t il, const float *a, const float *b, uint32_t k, uint32_t n_embd) {
+    (void)engine;
+    if (DS4_MODEL_VARIANT != DS4_VARIANT_V41 || il >= DS4_N_LAYER) { return 0; }
+    return ds4_gpu_v41_set_amp_override(il, a, b, k, n_embd);
+}
+
+/* ③ head_fp4.bin mount (core_v41_exit.c:57-101): posttrain_dir/head_fp4.bin;
+ * a missing file means no head residual (returns 1). */
+int ds4_v41_posttrain_head_load(void *engine, const char *dir) {
+    (void)engine;
+    if (DS4_MODEL_VARIANT != DS4_VARIANT_V41) { return 0; }
+    if (!dir || !dir[0]) { return 1; }
+    char p[4400];
+    const int n = snprintf(p, sizeof p, "%s/head_fp4.bin", dir);
+    if (n <= 0 || (size_t)n >= sizeof p) { fprintf(stderr, "ds4: [pt124] posttrain dir path too long\n"); return 0; }
+    return ds4_gpu_v41_head_fp4_load(p, DS4_N_VOCAB, DS4_N_EMBD);
+}
+
+void ds4_v41_posttrain_head_clear(void) {
+    ds4_gpu_v41_head_fp4_clear();
 }
 
 int ds4_v41_engram_hash_ref(void *engine, ds41_engram_hash_ref *ref) {

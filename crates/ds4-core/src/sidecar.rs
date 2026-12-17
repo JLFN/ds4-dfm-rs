@@ -37,6 +37,9 @@ pub const TYPE_F16: i32 = 2;
 pub const TYPE_FP4X32: i32 = 43;
 /// `amp_read_layer`'s rank bound (`core_v41_amp.c:199`).
 pub const AMP_MAX_RANK: u32 = 8192;
+/// `head_fp4.bin` header constants (`core_v41_exit.h:14-30`).
+pub const HEAD_FP4_MAGIC: u32 = 0x3432_3148;
+pub const HEAD_FP4_VER: u32 = 1;
 
 #[derive(Debug)]
 pub enum SidecarError {
@@ -53,11 +56,12 @@ pub enum SidecarError {
     },
     /// Neither directory holds any amp, gr or rb file (`core_v41_amp.c:259-263`).
     Empty,
-    /// The ② + ③ rank sum exceeds `AMP_MAX_RANK` (`core_v41_amp.c:242`).
+    /// The ② + ③ + ④ rank sum exceeds `AMP_MAX_RANK` (`core_v41_amp.c:376`).
     RankOver {
         layer: u32,
         k2: u32,
         k3: u32,
+        k4: u32,
     },
 }
 
@@ -70,8 +74,8 @@ impl SidecarError {
             SidecarError::Truncated(p) => format!("sidecar-truncated {p}"),
             SidecarError::BaseMismatch { .. } => "sidecar-base-mismatch".into(),
             SidecarError::Empty => "zchain-empty".into(),
-            SidecarError::RankOver { layer, k2, k3 } => {
-                format!("zchain-rank-over L{layer:02} {k2}+{k3}")
+            SidecarError::RankOver { layer, k2, k3, k4 } => {
+                format!("zchain-rank-over L{layer:02} {k2}+{k3}+{k4}")
             }
         }
     }
@@ -295,6 +299,75 @@ impl AmpSidecar {
             typ: hd[2],
             a: decode(&body[..mat_bytes]),
             b: decode(&body[mat_bytes..mat_bytes * 2]),
+        }))
+    }
+}
+
+/// `head_fp4.bin`: the 64-byte header of the ③ unbiased residual output head
+/// (`core_v41_exit.h:18-30`, `core_v41_exit.c:57-101`). The payload is
+/// `rows * (cols / 32) * 17` bytes of fp4x32 blocks; the native loader maps it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeadFp4 {
+    pub rows: u32,
+    pub cols: u32,
+    pub alpha: f32,
+    pub total_bytes: u64,
+    pub fnv64: u64,
+}
+
+impl HeadFp4 {
+    /// Read and validate the header against the model's vocab/embd and the
+    /// exact file size. `None` = no head_fp4.bin in this post-train directory
+    /// (a valid amp-only package). A present-but-invalid file is a hard stop.
+    pub fn read(path: &Path, rows: u32, cols: u32) -> Result<Option<Self>, SidecarError> {
+        let Ok(meta) = fs::metadata(path) else {
+            return Ok(None);
+        };
+        let hdr: [u8; 64] = {
+            let mut buf = [0u8; 64];
+            let mut f =
+                fs::File::open(path).map_err(|_| SidecarError::Io(path.display().to_string()))?;
+            f.read_exact(&mut buf)
+                .map_err(|_| SidecarError::Truncated(path.display().to_string()))?;
+            buf
+        };
+        let rd32 = |o: usize| u32::from_le_bytes(hdr[o..o + 4].try_into().unwrap());
+        let rd64 = |o: usize| u64::from_le_bytes(hdr[o..o + 8].try_into().unwrap());
+        let magic = rd32(0);
+        let version = rd32(4);
+        let hrows = rd32(8);
+        let hcols = rd32(12);
+        let alpha = f32::from_le_bytes(hdr[16..20].try_into().unwrap());
+        let total_bytes = rd64(32);
+        let fnv64 = rd64(40);
+        let payload = if hcols % 32 == 0 {
+            u64::from(hrows) * u64::from(hcols / 32) * 17
+        } else {
+            0
+        };
+        let want_total = payload.checked_add(64).unwrap_or(u64::MAX);
+        if magic != HEAD_FP4_MAGIC
+            || version != HEAD_FP4_VER
+            || hrows != rows
+            || hcols != cols
+            || hcols % 32 != 0
+            || !alpha.is_finite()
+            || total_bytes != want_total
+            || meta.len() != total_bytes
+        {
+            return Err(SidecarError::Header(format!(
+                "{} magic={magic:#010x} ver={version} rows={hrows}/{rows} cols={hcols}/{cols} \
+                 alpha={alpha} bytes={total_bytes}/{want_total} file={}",
+                path.display(),
+                meta.len()
+            )));
+        }
+        Ok(Some(Self {
+            rows: hrows,
+            cols: hcols,
+            alpha,
+            total_bytes,
+            fnv64,
         }))
     }
 }

@@ -4605,11 +4605,12 @@ pub struct V41ServeRoute {
     /// `--no-kv-reuse` (U-B): disable the V4.1 KV prefix reuse
     /// (`ds4_engine_v41_set_kv_reuse`); the route's default is on.
     pub no_kv_reuse: bool,
-    /// `--zchain` / `--posttrain` (unit Z): the ②/③ sidecar directories
-    /// the Rust mount reads per run (the engine's per-state v41_amp_load,
-    /// core_v41_amp.c:227-270).
+    /// `--zchain` / `--posttrain` / `--posttrain-cal` (unit Z + ④): the
+    /// ②/③/④ sidecar directories the Rust mount reads per run (the engine's
+    /// per-state `v41_amp_load`, `core_v41_amp.c:354-419` at `ec2a371`).
     pub zchain: Option<String>,
     pub posttrain: Option<String>,
+    pub posttrain_cal: Option<String>,
     /// The `--vision-gguf` sidecar's tower geometry and placeholder id
     /// (core_validate_v41.c:48-66); None = text-only serving.
     pub vision: Option<ds4_core::v41_media::V41VisionMeta>,
@@ -4857,6 +4858,7 @@ impl DecodeIo for NativeDecode<'_> {
             greedy: Some(greedy),
             zchain: route.zchain.as_deref(),
             posttrain: route.posttrain.as_deref(),
+            posttrain_cal: route.posttrain_cal.as_deref(),
             images,
         };
         self.model

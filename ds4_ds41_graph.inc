@@ -229,6 +229,9 @@ static bool dg_capture(ds4_engine *e, ds4_v41_state *st, uint32_t n) {
         if (cng && !ds4_gpu_v41_candidate_scratch_prepare(n, (cng + cbs - 1u) / cbs)) return false;
     }
     if (!ds4_gpu_v41_indexer_scratch_prepare(n, DS4_N_INDEXER_HEAD)) return false;
+    /* ③ posttrain scratch (amp T, head fp4 bf16 stage): no allocation may
+     * happen inside the captured body. */
+    if (!ds4_gpu_v41_posttrain_scratch_prepare(n, DS4_N_EMBD, DS4_N_VOCAB)) return false;
     st->graph = 1; st->graph_pos_lo = in->lo; st->graph_pos_cap = cap;
     st->egraph_uploaded = 0;   /* P2: a fresh capture pass records every engram layer's flag wait + upload (core_decode_graph.c:180) */
     if (!ds4_gpu_decode_graph_capture_begin()) { st->graph = 0; return false; }

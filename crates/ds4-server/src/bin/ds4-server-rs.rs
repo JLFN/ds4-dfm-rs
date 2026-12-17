@@ -354,6 +354,14 @@ fn main() {
             "--posttrain" => {
                 v41_flags.posttrain = Some(args.next().unwrap_or_else(|| usage()));
             }
+            // ④ over-refusal calibration overlay (server_config.c:307-308,
+            // core_v41_api.c:109-116 at ec2a371): DIR | off | none.
+            "--posttrain-cal" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                v41_flags.posttrain_cal =
+                    ds4_core::normalize_posttrain_cal(Some(&value)).map(str::to_owned);
+                v41_flags.posttrain_cal_set = true;
+            }
             "-h" | "--help" => usage(),
             other => {
                 eprintln!("ds4-server-rs: unknown argument {other}");
@@ -936,6 +944,7 @@ fn main() {
                 &route.model_path,
                 route.zchain.as_deref(),
                 route.posttrain.as_deref(),
+                route.posttrain_cal.as_deref(),
                 route.engram_dir.as_deref(),
                 route.no_engram,
             ) {
@@ -1106,6 +1115,8 @@ struct V41Flags {
     no_kv_reuse: bool,
     zchain: Option<String>,
     posttrain: Option<String>,
+    posttrain_cal: Option<String>,
+    posttrain_cal_set: bool,
 }
 
 impl V41Flags {
@@ -1121,6 +1132,8 @@ impl V41Flags {
             || self.no_kv_reuse
             || self.zchain.is_some()
             || self.posttrain.is_some()
+            || self.posttrain_cal.is_some()
+            || self.posttrain_cal_set
     }
 }
 
@@ -1146,6 +1159,7 @@ fn resolve_v41_route(
         no_kv_reuse: plan.effective.prefix_reuse == ds4_core::ReuseKind::None,
         zchain: flags.zchain.clone(),
         posttrain: flags.posttrain.clone(),
+        posttrain_cal: flags.posttrain_cal.clone(),
         // The V4.1 tower geometry + placeholder id, read from the sidecar the
         // probe already validated; the request expands the placeholder with it.
         vision: vision_path.map(|p| {
@@ -1447,7 +1461,7 @@ Disk KV: [--kv-disk-dir DIR] [--kv-disk-space-mb N] [--kv-disk-space 32G] [--kv-
          [--kv-cache-reject-different-quant]\n\
 Tool replay: [--disable-exact-dsml-tool-replay] [--tool-memory-max-ids N]\n\
          [--trace FILE]\n\
-         V4.1 (ds41): --zchain DIR [--posttrain DIR] [--engram-dir DIR] [--v41-no-engram]\n\
+         V4.1 (ds41): --zchain DIR [--posttrain DIR] [--posttrain-cal DIR|off] [--engram-dir DIR] [--v41-no-engram]\n\
          [--dspark] [--no-dspark] [--dspark-verify K] [--no-graph] [--no-kv-reuse] [--v41-prof]\n\
          [--emit-trace] [--mem-budget-mb N]\n\
          Distributed: [--role coordinator|worker] [--layers A:B] [--listen HOST PORT] [--coordinator HOST PORT]\n\

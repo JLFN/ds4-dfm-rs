@@ -51,6 +51,7 @@ typedef struct {
 #include "cuda/ds41_engram.cuh"   /* P4-3: the engram gate + read-path device pieces */
 #include "cuda/ds41_q4k.cuh"      /* P4-4: the q4_K skeleton GEMV + embedding */
 #include "cuda/ds41_dense.cuh"    /* P4-4: f32/bf16 GEMVs, rms_norm, add, expand_hc */
+#include "cuda/ds41_posttrain.cuh" /* ③ posttrain: low-rank MoE amp + head_fp4 residual head */
 #include "cuda/ds41_hc.cuh"       /* P4-4: the hyper-connection family (mHC) */
 #include "cuda/ds41_attn.cuh"     /* P4-4: rope, act_quant, KV pack, window ring, the scalar attn fallback */
 #include "cuda/ds41_attn_mma.cuh" /* P4-5: the sparse-attn mma family (seg decode, prefill, split-K, merge) + the entry */

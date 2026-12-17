@@ -13,6 +13,7 @@
 //! buffers stay native, and the native hands the provider the exact block the
 //! forward is about to run (`ds41_forward.h`).
 
+use std::ffi::CString;
 use std::os::raw::{c_char, c_int, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -23,14 +24,16 @@ use ds4_sys::{
     ds4_bridge_v41_generate, ds4_bridge_v41_images_bytes, ds4_bridge_v41_kvreuse_export,
     ds4_bridge_v41_kvreuse_import, ds4_bridge_v41_kvreuse_last_reused,
     ds4_bridge_v41_kvreuse_note_mount, ds4_bridge_v41_kvreuse_peek, ds4_bridge_v41_kvreuse_set,
-    ds4_bridge_v41_kvreuse_turn_key, ds4_bridge_v41_last_spec_stats, ds4_bridge_v41_prefill_bytes,
-    ds4_bridge_v41_set_dspark, ds4_bridge_v41_set_emit_trace, ds4_bridge_v41_set_graph,
-    ds4_bridge_v41_set_prof, ds4_bridge_v41_set_sampling, ds4_bridge_v41_zchain_gr_set,
-    ds4_bridge_v41_zchain_rb_clear, ds4_bridge_v41_zchain_rb_set,
+    ds4_bridge_v41_kvreuse_turn_key, ds4_bridge_v41_last_spec_stats,
+    ds4_bridge_v41_posttrain_head_clear, ds4_bridge_v41_posttrain_head_load,
+    ds4_bridge_v41_prefill_bytes, ds4_bridge_v41_set_dspark, ds4_bridge_v41_set_emit_trace,
+    ds4_bridge_v41_set_graph, ds4_bridge_v41_set_prof, ds4_bridge_v41_set_sampling,
+    ds4_bridge_v41_zchain_amp_set, ds4_bridge_v41_zchain_gr_set, ds4_bridge_v41_zchain_rb_clear,
+    ds4_bridge_v41_zchain_rb_set,
 };
 
 use crate::engram::{EngramHash, EngramShard};
-use crate::sidecar::{FNV_PRIME, FNV_SEED};
+use crate::sidecar::{HeadFp4, SidecarError, FNV_PRIME, FNV_SEED};
 use crate::uring::Req;
 use crate::{
     identify_file, Error, GgufFile, Model, Result, TensorInventory, V41Wire, V41Zchain, ZchainGeom,
@@ -203,10 +206,14 @@ pub struct V41RunOptions<'a> {
     /// here, before the native call, with the same files read on the Rust
     /// host (`zchain.rs`, P2/P3).
     pub zchain: Option<&'a str>,
-    /// `--posttrain <dir>`: the ③ post-train gain directory (the
-    /// `base.fnv`-gated third file; finance-only in the deployment,
-    /// install.sh).  Merged with ② exactly as `core_v41_amp.c:227-270`.
+    /// `--posttrain <dir>`: the ③ post-train gain/amp/head directory
+    /// (`base.fnv`-gated against ②).  Merged with ②/④ per `core_v41_amp.c:354-419`.
     pub posttrain: Option<&'a str>,
+    /// `--posttrain-cal <dir|off|none>`: the ④ over-refusal calibration overlay
+    /// (`base.fnv`-gated against ②; `"off"`/`"none"` disables it,
+    /// `core_v41_api.c:109-116` at `ec2a371`).  Merged with ② and ③ by gr
+    /// multiplication and amp rank concatenation (`core_v41_amp.c:364-380`).
+    pub posttrain_cal: Option<&'a str>,
     /// The request's images (the engine's `ds4_v41_images`, core_v41.h:409):
     /// the Rust host preprocesses and expands the prompt, then borrows this in
     /// for the run.  None = a text request (the prefill never touches the
@@ -231,6 +238,7 @@ impl Default for V41RunOptions<'_> {
             greedy: None,
             zchain: None,
             posttrain: None,
+            posttrain_cal: None,
             images: None,
         }
     }
@@ -255,6 +263,7 @@ struct MountKey {
     model: usize,
     zchain: Option<String>,
     posttrain: Option<String>,
+    posttrain_cal: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1475,7 +1484,15 @@ fn kv_fold_bytes(h: &mut u64, data: &[u8]) {
     }
 }
 
-fn v41_mount_zchain(model: &Model, zchain: Option<&str>, posttrain: Option<&str>) -> Result<u64> {
+fn v41_mount_zchain(
+    model: &Model,
+    zchain: Option<&str>,
+    posttrain: Option<&str>,
+    posttrain_cal: Option<&str>,
+) -> Result<u64> {
+    let zchain = zchain.filter(|d| !d.is_empty());
+    let posttrain = posttrain.filter(|d| !d.is_empty());
+    let posttrain_cal = crate::normalize_posttrain_cal(posttrain_cal);
     // KU-1: the mount's product is device state, and nothing else in the
     // process changes it, so a request with the same artifact key reuses the
     // mount.  The caller still notes the per-request state identity, which
@@ -1484,6 +1501,7 @@ fn v41_mount_zchain(model: &Model, zchain: Option<&str>, posttrain: Option<&str>
         model: model.raw_ptr() as usize,
         zchain: zchain.map(str::to_owned),
         posttrain: posttrain.map(str::to_owned),
+        posttrain_cal: posttrain_cal.map(str::to_owned),
     };
     if setup_cache_on() {
         let hit = ZCHAIN_MOUNTED
@@ -1503,12 +1521,25 @@ fn v41_mount_zchain(model: &Model, zchain: Option<&str>, posttrain: Option<&str>
         n_expert: shape.n_expert,
         n_embd: shape.n_embd,
     };
-    let merged = zchain_load_for_run(zchain, posttrain, geom)?;
-    let mounted = merged.is_some();
+    // Validate the ③ head header before any device table is touched.
+    // head_fp4.bin belongs exclusively to ③ (`core_v41_amp.c:405` at ec2a371).
+    let head: Option<(&str, HeadFp4)> = match posttrain {
+        Some(dir) => HeadFp4::read(
+            &Path::new(dir).join("head_fp4.bin"),
+            shape.n_vocab,
+            shape.n_embd,
+        )
+        .map_err(|e| asset_error(format!("V4.1 posttrain head refused: {}", e.token())))?
+        .map(|h| (dir, h)),
+        None => None,
+    };
+    let merged = zchain_load_for_run(zchain, posttrain, posttrain_cal, geom, head.is_some())?;
+    let mounted = merged.is_some() || head.is_some();
     // Validation leaves the old mount intact; device writes may clear it
     // before an upload fails. Cache only a successfully completed mount.
     *ZCHAIN_MOUNTED.lock().unwrap() = None;
-    let digest = apply_zchain(merged.as_ref(), geom, |write| match write {
+    let head_arg = head.as_ref().map(|(dir, h)| (*dir, h));
+    let digest = apply_zchain(merged.as_ref(), geom, head_arg, |write| match write {
         MountWrite::ClearRb => {
             unsafe { ds4_bridge_v41_zchain_rb_clear() };
             true
@@ -1525,18 +1556,51 @@ fn v41_mount_zchain(model: &Model, zchain: Option<&str>, posttrain: Option<&str>
                 geom.n_embd,
             ) != 0
         },
+        MountWrite::Amp(il, data) => unsafe {
+            let (a, b, k) = match data {
+                Some((a, b, k)) => (a.as_ptr(), b.as_ptr(), k),
+                None => (std::ptr::null(), std::ptr::null(), 0),
+            };
+            ds4_bridge_v41_zchain_amp_set(model.raw_ptr(), il, a, b, k, geom.n_embd) != 0
+        },
+        MountWrite::ClearHead => {
+            unsafe { ds4_bridge_v41_posttrain_head_clear() };
+            true
+        }
+        MountWrite::Head(dir) => {
+            let Ok(cpath) = CString::new(dir) else {
+                return false;
+            };
+            unsafe { ds4_bridge_v41_posttrain_head_load(model.raw_ptr(), cpath.as_ptr()) != 0 }
+        }
     })?;
-    if let Some(merged) = merged {
+    if let Some(merged) = merged.as_ref() {
         eprintln!(
-            "ds4: [v41] zchain mount: gr={} rb={} amp=0 from {}{}",
+            "ds4: [v41] zchain mount: gr={} rb={} amp={} head={} from {}{}{}",
             merged.n_gr_layers(),
             merged.n_rb_layers(),
+            merged.n_amp_layers(),
+            u8::from(head.is_some()),
             zchain.unwrap_or("(none)"),
             if posttrain.is_some() {
                 " + posttrain"
             } else {
                 ""
             },
+            if posttrain_cal.is_some() {
+                " + posttrain-cal"
+            } else {
+                ""
+            },
+        );
+    } else if head.is_some() {
+        eprintln!(
+            "ds4: [v41] zchain mount: gr=0 rb=0 amp=0 head=1 from (none) + posttrain{}",
+            if posttrain_cal.is_some() {
+                " + posttrain-cal"
+            } else {
+                ""
+            }
         );
     }
     // KU-1: store the mount the next request with this key will reuse.  The
@@ -1619,90 +1683,135 @@ fn kv_state_digest(digest: u64, mode: EngramMode, sources: &[EngramSource]) -> R
     }
 }
 
-enum MountWrite<'a> {
+enum MountWrite<'a, 'b> {
     ClearRb,
     Bias(u32, &'a [f32]),
     Gain(u32, Option<&'a [f32]>),
+    ClearHead,
+    Head(&'b str),
+    /// Merged ②+③ low-rank amplifier: (A, B, K) or None to unload the layer.
+    Amp(u32, Option<(&'a [f32], &'a [f32], u32)>),
 }
 
 /// The mount order is shared by the native writes and the model-free device
 /// mock. Loading/validating files finishes before any table changes.
-fn apply_zchain(
-    merged: Option<&V41Zchain>,
+fn apply_zchain<'a, 'b>(
+    merged: Option<&'a V41Zchain>,
     geom: ZchainGeom,
-    mut write: impl FnMut(MountWrite<'_>) -> bool,
+    head: Option<(&'b str, &HeadFp4)>,
+    mut write: impl FnMut(MountWrite<'a, 'b>) -> bool,
 ) -> Result<u64> {
     write(MountWrite::ClearRb);
+    write(MountWrite::ClearHead);
     for il in 0..geom.n_layer {
         if !write(MountWrite::Gain(il, None)) {
             return Err(asset_error(format!(
                 "V4.1 zchain: gr L{il:02} unload refused"
             )));
         }
+        if !write(MountWrite::Amp(il, None)) {
+            return Err(asset_error(format!(
+                "V4.1 zchain: amp L{il:02} unload refused"
+            )));
+        }
     }
-    let Some(merged) = merged else {
+    if merged.is_none() && head.is_none() {
         return Ok(0);
-    };
-    for (il, delta) in merged.rb.iter().enumerate() {
-        let Some(delta) = delta else { continue };
-        if !write(MountWrite::Bias(il as u32, delta)) {
-            return Err(asset_error(format!(
-                "V4.1 zchain: rb L{il:02} upload refused"
-            )));
-        }
     }
-    for (il, gr) in merged.gr.iter().enumerate() {
-        let Some(gr) = gr else { continue };
-        if !write(MountWrite::Gain(il as u32, Some(&gr.factor))) {
-            return Err(asset_error(format!(
-                "V4.1 zchain: gr L{il:02} upload refused"
-            )));
-        }
-    }
-    // U-B: the checkpoint's KV was computed with the mounted amplifier, so the
-    // native drops it when this identity changes (the engine's switch_plugins
-    // drop, core_v41_state.c:111; the port mounts the same set per run, so
-    // content identity stands in for the switch event).
     let mut digest: u64 = FNV_SEED;
-    for (il, layer) in merged.rb.iter().enumerate() {
-        digest ^= ((il as u64) << 32) | 1;
-        digest = digest.wrapping_mul(FNV_PRIME);
-        if let Some(rb) = layer {
-            kv_mount_fold_f32s(&mut digest, rb);
+    if let Some(merged) = merged {
+        for (il, delta) in merged.rb.iter().enumerate() {
+            let Some(delta) = delta else { continue };
+            if !write(MountWrite::Bias(il as u32, delta)) {
+                return Err(asset_error(format!(
+                    "V4.1 zchain: rb L{il:02} upload refused"
+                )));
+            }
+        }
+        for (il, gr) in merged.gr.iter().enumerate() {
+            let Some(gr) = gr else { continue };
+            if !write(MountWrite::Gain(il as u32, Some(&gr.factor))) {
+                return Err(asset_error(format!(
+                    "V4.1 zchain: gr L{il:02} upload refused"
+                )));
+            }
+        }
+        for (il, amp) in merged.amp.iter().enumerate() {
+            let Some(amp) = amp else { continue };
+            let k = amp.k();
+            if k == 0 || !write(MountWrite::Amp(il as u32, Some((&amp.a, &amp.b, k)))) {
+                return Err(asset_error(format!(
+                    "V4.1 zchain: amp L{il:02} upload refused"
+                )));
+            }
+        }
+        // U-B: the checkpoint's KV was computed with the mounted amplifier, so
+        // the native drops it when this identity changes (the engine's
+        // switch_plugins drop, core_v41_state.c:111; the port mounts the same
+        // set per run, so content identity stands in for the switch event).
+        for (il, layer) in merged.rb.iter().enumerate() {
+            digest ^= ((il as u64) << 32) | 1;
+            digest = digest.wrapping_mul(FNV_PRIME);
+            if let Some(rb) = layer {
+                kv_mount_fold_f32s(&mut digest, rb);
+            }
+        }
+        for (il, layer) in merged.gr.iter().enumerate() {
+            digest ^= ((il as u64) << 32) | 2;
+            digest = digest.wrapping_mul(FNV_PRIME);
+            if let Some(gr) = layer {
+                kv_mount_fold_f32s(&mut digest, &gr.factor);
+            }
+        }
+        for (il, layer) in merged.amp.iter().enumerate() {
+            digest ^= ((il as u64) << 32) | 3;
+            digest = digest.wrapping_mul(FNV_PRIME);
+            if let Some(amp) = layer {
+                kv_mount_fold_f32s(&mut digest, &amp.a);
+                kv_mount_fold_f32s(&mut digest, &amp.b);
+            }
         }
     }
-    for (il, layer) in merged.gr.iter().enumerate() {
-        digest ^= ((il as u64) << 32) | 2;
-        digest = digest.wrapping_mul(FNV_PRIME);
-        if let Some(gr) = layer {
-            kv_mount_fold_f32s(&mut digest, &gr.factor);
+    if let Some((dir, h)) = head {
+        if !write(MountWrite::Head(dir)) {
+            return Err(asset_error("V4.1 posttrain: head_fp4 mount refused"));
         }
+        digest ^= ((h.rows as u64) << 32) | 4;
+        digest = digest.wrapping_mul(FNV_PRIME);
+        kv_fold_bytes(&mut digest, &h.cols.to_le_bytes());
+        kv_fold_bytes(&mut digest, &h.total_bytes.to_le_bytes());
+        kv_fold_bytes(&mut digest, &h.fnv64.to_le_bytes());
+        kv_fold_bytes(&mut digest, &h.alpha.to_bits().to_le_bytes());
     }
     Ok(digest)
 }
 
 /// The load-and-refuse half of the mount, split out so it is unit-testable
-/// without a model: the P2/P3 reader/merger plus the port's recorded limit
-/// — a directory carrying `amp_Lnn.bin` is refused by name because the
-/// low-rank apply is not ported (§6.14; no Spark directory carries one).
+/// without a model: the P2/P3 reader/merger (amp_Lnn.bin included) and the
+/// ③ head present flag (a head-only post-train directory is legal).
 /// No device state is touched here, so a refusal never leaves a partial
 /// mount behind.
 fn zchain_load_for_run(
     zchain: Option<&str>,
     posttrain: Option<&str>,
+    posttrain_cal: Option<&str>,
     geom: ZchainGeom,
+    has_head: bool,
 ) -> Result<Option<V41Zchain>> {
-    let merged = V41Zchain::load(zchain.map(Path::new), posttrain.map(Path::new), geom, 1.0)
-        .map_err(|e| asset_error(format!("V4.1 zchain refused: {}", e.token())))?;
-    let Some(merged) = merged else {
-        return Ok(None);
+    let cal = crate::normalize_posttrain_cal(posttrain_cal);
+    let loaded = V41Zchain::load(
+        zchain.map(Path::new),
+        posttrain.map(Path::new),
+        cal.map(Path::new),
+        geom,
+        1.0,
+    );
+    let merged = match loaded {
+        Ok(merged) => merged,
+        Err(SidecarError::Empty) if has_head => None,
+        Err(e) => return Err(asset_error(format!("V4.1 zchain refused: {}", e.token()))),
     };
-    if merged.n_amp_layers() > 0 {
-        return Err(asset_error(
-            "V4.1 zchain carries amp_Lnn.bin; the low-rank amplifier apply is not ported",
-        ));
-    }
-    Ok(Some(merged))
+    Ok(merged)
 }
 
 impl Model {
@@ -1816,7 +1925,7 @@ impl Model {
         }
         phase_log(phases, "engram feed open", t_feed);
         let t_mount = Instant::now();
-        let sidecar = v41_mount_zchain(self, opts.zchain, opts.posttrain)?;
+        let sidecar = v41_mount_zchain(self, opts.zchain, opts.posttrain, opts.posttrain_cal)?;
         phase_log(phases, "sidecar mount", t_mount);
         let digest = kv_state_digest(
             sidecar,
@@ -2053,6 +2162,7 @@ impl Model {
         path: &Path,
         zchain: Option<&str>,
         posttrain: Option<&str>,
+        posttrain_cal: Option<&str>,
         engram_dir: Option<&str>,
         no_engram: bool,
     ) -> Result<()> {
@@ -2061,7 +2171,7 @@ impl Model {
         }
         let phases = std::env::var_os("DS41_PHASE_LOG").is_some();
         let t_mount = Instant::now();
-        v41_mount_zchain(self, zchain, posttrain)?;
+        v41_mount_zchain(self, zchain, posttrain, posttrain_cal)?;
         phase_log(phases, "prewarm sidecar mount", t_mount);
         if !no_engram {
             let t_feed = Instant::now();
@@ -2084,12 +2194,16 @@ mod tests {
     #[derive(Default)]
     struct MountMock {
         gains: Vec<Option<Vec<f32>>>,
+        amps: Vec<Option<(Vec<f32>, Vec<f32>, u32)>>,
+        head: Option<String>,
         writes: usize,
         fail_upload: Option<u32>,
     }
 
     static MOUNT_DEVICE: Mutex<MountMock> = Mutex::new(MountMock {
         gains: Vec::new(),
+        amps: Vec::new(),
+        head: None,
         writes: 0,
         fail_upload: None,
     });
@@ -2106,7 +2220,7 @@ mod tests {
         device.writes += 1;
         if il as usize >= device.gains.len()
             || n_expert != GEOM.n_expert
-            || n_embd != GEOM.n_embd
+            || (!data.is_null() && n_embd != GEOM.n_embd)
             || (!data.is_null() && device.fail_upload == Some(il))
         {
             return 0;
@@ -2132,6 +2246,58 @@ mod tests {
         _: u32,
     ) -> i32 {
         0 // These fixtures carry gain tables only.
+    }
+
+    #[export_name = "ds4_bridge_v41_zchain_amp_set"]
+    unsafe extern "C" fn mock_amp_set(
+        _: *mut ds4_sys::ds4_bridge_model,
+        il: u32,
+        a: *const f32,
+        b: *const f32,
+        k: u32,
+        n_embd: u32,
+    ) -> i32 {
+        let mut device = MOUNT_DEVICE.lock().unwrap();
+        device.writes += 1;
+        if il as usize >= device.amps.len()
+            || (a.is_null() != b.is_null())
+            || (!a.is_null() && n_embd != GEOM.n_embd)
+            || (!a.is_null() && (k == 0 || device.fail_upload == Some(il)))
+        {
+            return 0;
+        }
+        device.amps[il as usize] = if a.is_null() {
+            None
+        } else {
+            let n = (k * n_embd) as usize;
+            Some((
+                unsafe { std::slice::from_raw_parts(a, n) }.to_vec(),
+                unsafe { std::slice::from_raw_parts(b, n) }.to_vec(),
+                k,
+            ))
+        };
+        1
+    }
+
+    #[export_name = "ds4_bridge_v41_posttrain_head_clear"]
+    extern "C" fn mock_head_clear() {
+        let mut device = MOUNT_DEVICE.lock().unwrap();
+        device.writes += 1;
+        device.head = None;
+    }
+
+    #[export_name = "ds4_bridge_v41_posttrain_head_load"]
+    unsafe extern "C" fn mock_head_load(
+        _: *mut ds4_sys::ds4_bridge_model,
+        dir: *const c_char,
+    ) -> i32 {
+        let mut device = MOUNT_DEVICE.lock().unwrap();
+        device.writes += 1;
+        if dir.is_null() {
+            return 0;
+        }
+        device.head = Some(std::ffi::CStr::from_ptr(dir).to_string_lossy().into_owned());
+        1
     }
 
     /// Synthetic sidecar files (the layouts the readers check,
@@ -2293,6 +2459,7 @@ mod tests {
                     model: model.raw_ptr() as usize,
                     zchain: Some("mounted".into()),
                     posttrain: None,
+                    posttrain_cal: None,
                 },
                 1,
                 42,
@@ -2401,6 +2568,7 @@ mod tests {
         *ZCHAIN_MOUNTED.lock().unwrap() = None;
         *MOUNT_DEVICE.lock().unwrap() = MountMock {
             gains: vec![None; GEOM.n_layer as usize],
+            amps: vec![None; GEOM.n_layer as usize],
             ..MountMock::default()
         };
         model
@@ -2417,11 +2585,11 @@ mod tests {
         std::fs::write(a.join("gr_L00.bin"), gr_f32(4, 2)).unwrap();
         std::fs::write(b.join("gr_L01.bin"), gr_f32(4, 2)).unwrap();
         let model = mount_fixture(&dir);
-        let digest = v41_mount_zchain(&model, a.to_str(), None).unwrap();
+        let digest = v41_mount_zchain(&model, a.to_str(), None, None).unwrap();
         let expected = MOUNT_DEVICE.lock().unwrap().gains.clone();
         MOUNT_DEVICE.lock().unwrap().fail_upload = Some(1);
 
-        let error = v41_mount_zchain(&model, b.to_str(), None).unwrap_err();
+        let error = v41_mount_zchain(&model, b.to_str(), None, None).unwrap_err();
         assert!(error.message.contains("gr L01 upload refused"));
         let invalidated = ZCHAIN_MOUNTED.lock().unwrap().is_none();
         let writes = MOUNT_DEVICE.lock().unwrap().writes;
@@ -2429,7 +2597,10 @@ mod tests {
 
         // B cleared A before its upload failed. Retrying A must restore its
         // device tables, not return A's stale cached identity.
-        assert_eq!(v41_mount_zchain(&model, a.to_str(), None).unwrap(), digest);
+        assert_eq!(
+            v41_mount_zchain(&model, a.to_str(), None, None).unwrap(),
+            digest
+        );
         let (actual, retried) = {
             let device = MOUNT_DEVICE.lock().unwrap();
             (device.gains.clone(), device.writes > writes)
@@ -2451,13 +2622,16 @@ mod tests {
         std::fs::create_dir_all(&invalid).unwrap();
         std::fs::write(a.join("gr_L00.bin"), gr_f32(4, 2)).unwrap();
         let model = mount_fixture(&dir);
-        let digest = v41_mount_zchain(&model, a.to_str(), None).unwrap();
+        let digest = v41_mount_zchain(&model, a.to_str(), None, None).unwrap();
         let writes = MOUNT_DEVICE.lock().unwrap().writes;
 
-        let error = v41_mount_zchain(&model, invalid.to_str(), None).unwrap_err();
+        let error = v41_mount_zchain(&model, invalid.to_str(), None, None).unwrap_err();
         assert!(error.message.contains("zchain-empty"));
         assert_eq!(MOUNT_DEVICE.lock().unwrap().writes, writes);
-        assert_eq!(v41_mount_zchain(&model, a.to_str(), None).unwrap(), digest);
+        assert_eq!(
+            v41_mount_zchain(&model, a.to_str(), None, None).unwrap(),
+            digest
+        );
         assert_eq!(MOUNT_DEVICE.lock().unwrap().writes, writes);
         drop(model);
         std::fs::remove_dir_all(dir).unwrap();
@@ -2465,11 +2639,13 @@ mod tests {
 
     #[test]
     fn no_dirs_answers_none() {
-        assert!(zchain_load_for_run(None, None, GEOM).unwrap().is_none());
+        assert!(zchain_load_for_run(None, None, None, GEOM, false)
+            .unwrap()
+            .is_none());
     }
 
     fn mock_mount(merged: Option<&V41Zchain>, gains: &mut [Option<Vec<f32>>]) -> u64 {
-        apply_zchain(merged, GEOM, |write| {
+        apply_zchain(merged, GEOM, None, |write| {
             if let MountWrite::Gain(il, data) = write {
                 gains[il as usize] = data.map(|data| data.to_vec());
             }
@@ -2484,8 +2660,8 @@ mod tests {
         let b = tmpdir("switch-b");
         std::fs::write(a.join("gr_L00.bin"), gr_f32(4, 2)).unwrap();
         std::fs::write(b.join("gr_L01.bin"), gr_f32(4, 2)).unwrap();
-        let a = zchain_load_for_run(a.to_str(), None, GEOM).unwrap();
-        let b = zchain_load_for_run(b.to_str(), None, GEOM).unwrap();
+        let a = zchain_load_for_run(a.to_str(), None, None, GEOM, false).unwrap();
+        let b = zchain_load_for_run(b.to_str(), None, None, GEOM, false).unwrap();
         let mut gains = vec![None; GEOM.n_layer as usize];
         mock_mount(a.as_ref(), &mut gains);
         mock_mount(b.as_ref(), &mut gains);
@@ -2500,7 +2676,7 @@ mod tests {
     fn bare_mount_clears_all_gains() {
         let dir = tmpdir("bare-switch");
         std::fs::write(dir.join("gr_L00.bin"), gr_f32(4, 2)).unwrap();
-        let mounted = zchain_load_for_run(dir.to_str(), None, GEOM).unwrap();
+        let mounted = zchain_load_for_run(dir.to_str(), None, None, GEOM, false).unwrap();
         let mut gains = vec![None; GEOM.n_layer as usize];
         mock_mount(mounted.as_ref(), &mut gains);
         assert_eq!(mock_mount(None, &mut gains), 0);
@@ -2581,7 +2757,7 @@ mod tests {
     fn gr_only_dir_loads_and_counts() {
         let dir = tmpdir("gr-only");
         std::fs::write(dir.join("gr_L00.bin"), gr_f32(4, 2)).unwrap();
-        let merged = zchain_load_for_run(Some(dir.to_str().unwrap()), None, GEOM)
+        let merged = zchain_load_for_run(Some(dir.to_str().unwrap()), None, None, GEOM, false)
             .unwrap()
             .unwrap();
         assert_eq!(merged.n_gr_layers(), 1);
@@ -2590,22 +2766,116 @@ mod tests {
     }
 
     #[test]
-    fn amp_layer_is_refused_by_name() {
+    fn amp_layer_is_loaded() {
         let dir = tmpdir("amp");
         std::fs::write(dir.join("gr_L00.bin"), gr_f32(4, 2)).unwrap();
         std::fs::write(dir.join("amp_L00.bin"), amp_f32(2, 1)).unwrap();
-        let err = zchain_load_for_run(Some(dir.to_str().unwrap()), None, GEOM).unwrap_err();
-        assert!(
-            err.message.contains("amp_Lnn.bin"),
-            "refusal must name amp_Lnn.bin, got: {}",
-            err.message
+        let merged = zchain_load_for_run(Some(dir.to_str().unwrap()), None, None, GEOM, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged.n_amp_layers(), 1);
+        let amp = merged.amp[0].as_ref().unwrap();
+        assert_eq!(amp.k(), 1);
+        assert_eq!(amp.k2, 1);
+        assert_eq!(amp.k3, 0);
+        assert_eq!(amp.k4, 0);
+        assert_eq!(amp.a.len(), 2);
+        assert_eq!(amp.b.len(), 2);
+    }
+
+    #[test]
+    fn posttrain_head_only_mounts_head() {
+        let _serial = CACHE_TEST_LOCK.lock().unwrap();
+        let dir = tmpdir("head-only");
+        let pt = dir.join("pt");
+        std::fs::create_dir_all(&pt).unwrap();
+        let payload = 2u64 * 17u64;
+        let total = 64u64 + payload;
+        let mut file = Vec::new();
+        file.extend_from_slice(&0x3432_3148u32.to_le_bytes());
+        file.extend_from_slice(&1u32.to_le_bytes());
+        file.extend_from_slice(&2u32.to_le_bytes());
+        file.extend_from_slice(&32u32.to_le_bytes());
+        file.extend_from_slice(&1.0f32.to_le_bytes());
+        file.extend_from_slice(&[0u8; 12]);
+        file.extend_from_slice(&total.to_le_bytes());
+        file.extend_from_slice(&0u64.to_le_bytes());
+        file.extend_from_slice(&[0u8; 16]);
+        file.resize(total as usize, 0);
+        std::fs::write(pt.join("head_fp4.bin"), &file).unwrap();
+        let mut model = mount_fixture(&dir);
+        model.bind_plan.shape.n_embd = 32;
+        model.bind_plan.shape.n_vocab = 2;
+        let digest = v41_mount_zchain(&model, None, pt.to_str(), None).unwrap();
+        assert_ne!(digest, 0);
+        let device = MOUNT_DEVICE.lock().unwrap();
+        assert_eq!(device.head.as_deref(), pt.to_str());
+        assert!(device.amps.iter().all(Option::is_none));
+        drop(device);
+        drop(model);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn posttrain_cal_mount_changes_digest_caches_and_unmounts() {
+        let _serial = CACHE_TEST_LOCK.lock().unwrap();
+        let dir = tmpdir("cal-mount");
+        let z2 = dir.join("z2");
+        let z3 = dir.join("z3");
+        let z4 = dir.join("z4");
+        std::fs::create_dir_all(&z2).unwrap();
+        std::fs::create_dir_all(&z3).unwrap();
+        std::fs::create_dir_all(&z4).unwrap();
+        std::fs::write(z2.join("gr_L00.bin"), gr_f32(4, 2)).unwrap();
+        std::fs::write(z3.join("amp_L00.bin"), amp_f32(2, 2)).unwrap();
+        std::fs::write(z4.join("amp_L00.bin"), amp_f32(2, 1)).unwrap();
+        let (hash, files) = crate::gr_dir_fnv(&z2, GEOM.n_layer);
+        std::fs::write(z3.join("base.fnv"), format!("{hash:016x} {files}\n")).unwrap();
+        std::fs::write(z4.join("base.fnv"), format!("{hash:016x} {files}\n")).unwrap();
+
+        let model = mount_fixture(&dir);
+        let d23 = v41_mount_zchain(&model, z2.to_str(), z3.to_str(), None).unwrap();
+        assert_eq!(MOUNT_DEVICE.lock().unwrap().amps[0].as_ref().unwrap().2, 2);
+        let writes_23 = MOUNT_DEVICE.lock().unwrap().writes;
+        // "off" and "none" normalize to None -> hit the cached ②+③ mount.
+        assert_eq!(
+            v41_mount_zchain(&model, z2.to_str(), z3.to_str(), Some("off")).unwrap(),
+            d23
         );
+        assert_eq!(
+            v41_mount_zchain(&model, z2.to_str(), z3.to_str(), Some("none")).unwrap(),
+            d23
+        );
+        assert_eq!(MOUNT_DEVICE.lock().unwrap().writes, writes_23);
+
+        // Adding ④ mounts rank 2+1=3 and changes the KV digest.
+        let d234 = v41_mount_zchain(&model, z2.to_str(), z3.to_str(), z4.to_str()).unwrap();
+        assert_ne!(d234, d23);
+        assert_eq!(MOUNT_DEVICE.lock().unwrap().amps[0].as_ref().unwrap().2, 3);
+        let writes_234 = MOUNT_DEVICE.lock().unwrap().writes;
+        assert_eq!(
+            v41_mount_zchain(&model, z2.to_str(), z3.to_str(), z4.to_str()).unwrap(),
+            d234
+        );
+        assert_eq!(MOUNT_DEVICE.lock().unwrap().writes, writes_234);
+
+        // Unmounting clears all device amps and returns digest 0.
+        assert_eq!(v41_mount_zchain(&model, None, None, None).unwrap(), 0);
+        assert!(MOUNT_DEVICE
+            .lock()
+            .unwrap()
+            .amps
+            .iter()
+            .all(Option::is_none));
+        drop(model);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn empty_dir_is_refused() {
         let dir = tmpdir("empty");
-        let err = zchain_load_for_run(Some(dir.to_str().unwrap()), None, GEOM).unwrap_err();
+        let err =
+            zchain_load_for_run(Some(dir.to_str().unwrap()), None, None, GEOM, false).unwrap_err();
         assert!(
             err.message.contains("zchain-empty"),
             "expected the engine's empty-plugin refusal, got: {}",

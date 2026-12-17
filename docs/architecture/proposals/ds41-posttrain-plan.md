@@ -51,7 +51,8 @@ Verified in this tree:
 | piece | state | evidence |
 | --- | --- | --- |
 | ②③ reader / merge / `base.fnv` gate | DONE | `crates/ds4-core/src/sidecar.rs`, `zchain.rs` (`n_amp_layers` `:148`, `k_range` `:154`) |
-| ③ amp APPLY at the forward tail | NOT PORTED, refused by name | `crates/ds4-core/src/v41_run.rs` (`zchain_load_for_run`, the refusal string "carries amp_Lnn.bin; the low-rank amplifier apply is not ported") |
+| ③ amp APPLY at the forward tail | DONE for serving (2026-12-17) | `cuda/ds41_posttrain.cuh` (`ds4_gpu_v41_amp_layer_apply`), `ds4_ds41_forward.inc` (`v41_moe` tail), Rust mount in `crates/ds4-core/src/v41_run.rs`; ported from `fodelf/YoungAi` `d38d965` `core_v41_amp.c:453-465` |
+| ③ `head_fp4.bin` residual output head | DONE for serving (2026-12-17) | `cuda/ds41_posttrain.cuh` (`ds4_gpu_v41_head_fp4_load` / `_apply`), `ds4_ds41_forward.inc` (`v41_forward_body` head), header validation `HeadFp4::read` in `crates/ds4-core/src/sidecar.rs`; ported from `core_v41_exit.c:57-101,298-311` |
 | `--posttrain` flag plumbing (CLI + server) | DONE | `crates/ds4-cli/src/lib.rs:227`, `crates/ds4-server/src/bin/ds4-server-rs.rs:262` |
 | native V4.1 forward + score + greedy generate | DONE | `ds41_forward.h` (`ds4_v41_score_ids`, `ds4_v41_generate_argmax`), `ds4_ds41_forward.inc`, `ds4_ds41_*.inc` |
 | native V4.1 GPU kernel aggregate | DONE for the inference families | `ds4_ds41_gpu.cuh:39-60` (include-order contract) |

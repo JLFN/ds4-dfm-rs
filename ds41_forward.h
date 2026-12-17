@@ -327,6 +327,9 @@ int ds4_v41_router_bias_ref(void *engine, uint32_t il, const void **map, uint64_
 int ds4_v41_zchain_gr_set(void *engine, uint32_t il, const float *data, uint32_t n_expert, uint32_t n_embd);
 int ds4_v41_zchain_rb_set(void *engine, uint32_t il, const float *delta, uint32_t n_expert);
 void ds4_v41_zchain_rb_clear(void);
+int ds4_v41_zchain_amp_set(void *engine, uint32_t il, const float *a, const float *b, uint32_t k, uint32_t n_embd);
+int ds4_v41_posttrain_head_load(void *engine, const char *dir);
+void ds4_v41_posttrain_head_clear(void);
 
 /* Engram hash reference (unit E): the four hash-constant tensors and the
  * scalar parameters, so the C generate harness can hash rows live (the engine

@@ -410,6 +410,9 @@ void ds4_bridge_v41_set_sampling(const ds4_bridge_v41_sampling *sp);
 int ds4_bridge_v41_zchain_gr_set(ds4_bridge_model *m, uint32_t il, const float *data, uint32_t n_expert, uint32_t n_embd);
 int ds4_bridge_v41_zchain_rb_set(ds4_bridge_model *m, uint32_t il, const float *delta, uint32_t n_expert);
 void ds4_bridge_v41_zchain_rb_clear(void);
+int ds4_bridge_v41_zchain_amp_set(ds4_bridge_model *m, uint32_t il, const float *a, const float *b, uint32_t k, uint32_t n_embd);
+int ds4_bridge_v41_posttrain_head_load(ds4_bridge_model *m, const char *dir);
+void ds4_bridge_v41_posttrain_head_clear(void);
 /* The request's images (the engine's ds4_v41_images, core_v41.h:409-417).  The
  * Rust host owns preprocessing (crates/ds4-core/src/v41_media.rs) and the
  * prompt expansion: patches is the f32 [n_vit_h*n_vit_w][3*patch*patch] on the

@@ -5553,6 +5553,22 @@ int ds4_gpu_v41_set_rb_override(const void *model_map, uint64_t model_size, uint
  * (the engine's expression, cuda_v41_3.inc.cu:189-192). */
 int ds4_gpu_v41_set_gr_override(uint32_t layer, const float *host, uint32_t n_expert, uint32_t out_dim);
 
+/* The ③ post-train device pieces (cuda/ds41_posttrain.cuh, ported from
+ * fodelf/YoungAi d38d965): the merged low-rank MoE amplifier A/B ([K][D] f32
+ * device; NULL host unloads the layer, core_v41_amp.c:453-465) and the
+ * head_fp4.bin unbiased residual output head (core_v41_exit.c:57-101,
+ * 298-311).  Both are process-wide mounts the Rust host drives. */
+int ds4_gpu_v41_set_amp_override(uint32_t layer, const float *host_a, const float *host_b,
+        uint32_t k, uint32_t dim);
+int ds4_gpu_v41_amp_layer_apply(uint32_t layer, ds4_gpu_tensor *y, const ds4_gpu_tensor *x,
+        uint32_t n_tok, uint32_t dim, int round_out);
+int ds4_gpu_v41_head_fp4_load(const char *path, uint32_t rows, uint32_t cols);
+void ds4_gpu_v41_head_fp4_clear(void);
+int ds4_gpu_v41_head_fp4_active(void);
+int ds4_gpu_v41_head_fp4_apply(ds4_gpu_tensor *logits, const ds4_gpu_tensor *xn,
+        uint32_t n_tok, uint32_t in_dim, uint32_t out_dim);
+int ds4_gpu_v41_posttrain_scratch_prepare(uint32_t n_tok, uint32_t n_embd, uint32_t n_vocab);
+
 /* Device argmax for the generate loop (ds4_ds41_gpu.cuh, the engine's
  * src/cuda/cuda_v41_4.inc.cu:349-365): index of the largest logit in
  * logits[row][0..n_vocab) to idx[0]; larger value wins, ties take the lower

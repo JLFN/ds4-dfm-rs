@@ -8,6 +8,23 @@ for exact provenance. Historical entries retain their original scope.
 
 ## Unreleased
 
+- DeepSeek V4.1 Flash 1214 gained the ③ (`--posttrain`) and ④
+  (`--posttrain-cal DIR|off|none`) post-train serving overlays on the ds41
+  GPU path. `V41Zchain` merges ②+③+④ gains by elementwise product, keeps
+  `rb_Lnn.bin` on ② and `head_fp4.bin` on ③, concatenates `amp_Lnn.bin` rows
+  by rank (②+③+④, cap 8192, β on ② `A` only), and enforces `base.fnv`
+  against ② for both ③ and ④ before touching device state. Device code in
+  `cuda/ds41_posttrain.cuh` runs native FP32 PDL-ready small-batch amp
+  kernels for `n <= 8` (`DS4_DS41_AMP_GEMV=0` falls back to workspace-bound
+  cuBLAS `Sgemm`) and the `head_fp4.bin` residual head (`fp4x32` GEMV for
+  `n <= 8`, bf16 tensor-core GEMM above). Ported from `fodelf/YoungAi`
+  `d38d965` (③: `core_v41_amp.c:453`, `core_v41_exit.c:298`) and branch
+  `qianwen` `ec2a371` (④: `core_v41_amp.c:238-266,354-419`,
+  `core_v41_state.c:78-90`, `core_v41_api.c:107-119`, `cli_opts.c:272-273`,
+  `server_config.c:307-308`); gates `make test-ds41-posttrain` and Rust
+  `zchain`/`v41_run`/`ds4-cli` tests.
+  [Evidence](docs/evidence/campaigns/2026-12/deepseek41-posttrain-2026-12-17.md).
+
 - Added DeepSeek V4.1 Flash 1214 hVQ to the ds41 family. ds41 prompt token
   ids now follow the 1214 release's `tokenize_prompt`: a special-token
   spelling in caller text stays ordinary text.

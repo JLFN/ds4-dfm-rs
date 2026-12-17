@@ -11,7 +11,10 @@
 use std::fs;
 use std::path::PathBuf;
 
-use ds4_core::{gr_dir_fnv, BaseFingerprint, SidecarError, V41Zchain, ZchainGeom};
+use ds4_core::{
+    gr_dir_fnv, load_dirs, normalize_posttrain_cal, BaseFingerprint, SidecarError, V41Zchain,
+    ZchainGeom,
+};
 
 fn tmpdir(name: &str) -> PathBuf {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -88,10 +91,12 @@ const GEOM: ZchainGeom = ZchainGeom {
 
 #[test]
 fn naked_base_is_none_and_an_empty_plugin_refuses() {
-    assert!(V41Zchain::load(None, None, GEOM, 1.0).unwrap().is_none());
+    assert!(V41Zchain::load(None, None, None, GEOM, 1.0)
+        .unwrap()
+        .is_none());
 
     let empty = tmpdir("empty");
-    match V41Zchain::load(Some(&empty), None, GEOM, 1.0) {
+    match V41Zchain::load(Some(&empty), None, None, GEOM, 1.0) {
         Err(SidecarError::Empty) => {}
         other => panic!("expected the empty refusal, got {other:?}"),
     }
@@ -99,7 +104,7 @@ fn naked_base_is_none_and_an_empty_plugin_refuses() {
     // One gr file anywhere is a legal plugin shape on its own
     // (core_v41_amp.c:258-260).
     fs::write(empty.join("gr_L01.bin"), gr_f32(4, 2, &[1.0; 8])).unwrap();
-    let z = V41Zchain::load(Some(&empty), None, GEOM, 1.0)
+    let z = V41Zchain::load(Some(&empty), None, None, GEOM, 1.0)
         .unwrap()
         .unwrap();
     assert_eq!(z.n_gr_layers(), 1);
@@ -126,17 +131,17 @@ fn gr_merges_by_multiplication_across_both_dirs() {
     fs::write(z2.join("gr_L01.bin"), gr_f32(4, 2, &[1.5; 8])).unwrap();
     fs::write(z3.join("gr_L02.bin"), gr_f32(4, 2, &[0.25; 8])).unwrap();
 
-    let z = V41Zchain::load(Some(&z2), Some(&z3), GEOM, 1.0)
+    let z = V41Zchain::load(Some(&z2), Some(&z3), None, GEOM, 1.0)
         .unwrap()
         .unwrap();
     let g0 = z.gr[0].as_ref().unwrap();
-    assert!(g0.from2 && g0.from3);
+    assert!(g0.from2 && g0.from3 && !g0.from4);
     assert_eq!(g0.factor, vec![1.0, 1.5, 2.0, 2.5, 12.0, 14.0, 16.0, 18.0]);
     let g1 = z.gr[1].as_ref().unwrap();
-    assert!(g1.from2 && !g1.from3);
+    assert!(g1.from2 && !g1.from3 && !g1.from4);
     assert_eq!(g1.factor, vec![1.5; 8]);
     let g2 = z.gr[2].as_ref().unwrap();
-    assert!(!g2.from2 && g2.from3);
+    assert!(!g2.from2 && g2.from3 && !g2.from4);
     assert_eq!(g2.factor, vec![0.25; 8]);
     assert!(z.gr[3].is_none());
     assert_eq!(z.n_gr_layers(), 3);
@@ -165,7 +170,7 @@ fn gr_fp4_stores_s_minus_one_through_the_merge() {
         n_expert: 32,
         n_embd: 1,
     };
-    let z = V41Zchain::load(Some(&z2), Some(&z3), geom, 1.0)
+    let z = V41Zchain::load(Some(&z2), Some(&z3), None, geom, 1.0)
         .unwrap()
         .unwrap();
     let g = z.gr[0].as_ref().unwrap();
@@ -182,7 +187,7 @@ fn rb_comes_from_the_zchain_directory_only() {
     fs::write(z3.join("rb_L01.bin"), rb(4, &[9.0, 9.0, 9.0, 9.0])).unwrap();
     fs::write(z2.join("gr_L00.bin"), gr_f32(4, 2, &[1.0; 8])).unwrap();
 
-    let z = V41Zchain::load(Some(&z2), Some(&z3), GEOM, 1.0)
+    let z = V41Zchain::load(Some(&z2), Some(&z3), None, GEOM, 1.0)
         .unwrap()
         .unwrap();
     assert_eq!(z.rb[1].as_deref(), Some(&[-1.0, -0.5, 0.5, 1.0][..]));
@@ -218,28 +223,28 @@ fn amp_concatenates_by_rank_with_beta_on_two_only() {
     )
     .unwrap();
 
-    let z = V41Zchain::load(Some(&z2), Some(&z3), GEOM, 0.5)
+    let z = V41Zchain::load(Some(&z2), Some(&z3), None, GEOM, 0.5)
         .unwrap()
         .unwrap();
     let a0 = z.amp[0].as_ref().unwrap();
-    assert_eq!((a0.k2, a0.k3, a0.k()), (2, 1, 3));
-    assert_eq!((a0.typ2, a0.typ3), (1, 1));
+    assert_eq!((a0.k2, a0.k3, a0.k4, a0.k()), (2, 1, 0, 3));
+    assert_eq!((a0.typ2, a0.typ3, a0.typ4), (1, 1, 0));
     // ②'s A rows halved by beta, ③ untouched; B untouched on both.
     assert_eq!(a0.a, vec![0.5, 1.0, 1.5, 2.0, 5.0, 6.0]);
     assert_eq!(a0.b, vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
     let a1 = z.amp[1].as_ref().unwrap();
-    assert_eq!((a1.k2, a1.k3), (1, 0));
+    assert_eq!((a1.k2, a1.k3, a1.k4), (1, 0, 0));
     assert_eq!(a1.a, vec![3.5, 4.0]);
     assert_eq!(a1.b, vec![70.0, 80.0]);
     let a2 = z.amp[2].as_ref().unwrap();
-    assert_eq!((a2.k2, a2.k3), (0, 2));
+    assert_eq!((a2.k2, a2.k3, a2.k4), (0, 2, 0));
     assert_eq!(a2.a, vec![1.0, 0.0, 0.0, 1.0]);
     assert!(z.amp[3].is_none());
     assert_eq!(z.n_amp_layers(), 3);
     assert_eq!(z.k_range(), Some((1, 3)));
 
     // A non-positive beta is clamped to 1.0 (core_v41_api.c:83).
-    let z = V41Zchain::load(Some(&z2), Some(&z3), GEOM, 0.0)
+    let z = V41Zchain::load(Some(&z2), Some(&z3), None, GEOM, 0.0)
         .unwrap()
         .unwrap();
     assert_eq!(z.beta, 1.0);
@@ -260,11 +265,12 @@ fn amp_rank_sum_over_the_cap_refuses() {
         amp_f32(2, 4000, &[0.0; 8000], &[0.0; 8000]),
     )
     .unwrap();
-    match V41Zchain::load(Some(&z2), Some(&z3), GEOM, 1.0) {
+    match V41Zchain::load(Some(&z2), Some(&z3), None, GEOM, 1.0) {
         Err(SidecarError::RankOver {
             layer: 0,
             k2: 5000,
             k3: 4000,
+            k4: 0,
         }) => {}
         other => panic!("expected the rank refusal, got {other:?}"),
     }
@@ -284,7 +290,7 @@ fn a_broken_two_file_stops_before_the_three_is_read() {
         amp_f32(2, 1, &[5.0, 6.0], &[7.0, 8.0]),
     )
     .unwrap();
-    match V41Zchain::load(Some(&z2), Some(&z3), GEOM, 1.0) {
+    match V41Zchain::load(Some(&z2), Some(&z3), None, GEOM, 1.0) {
         Err(SidecarError::Truncated(p)) => assert!(p.contains("stop-z2"), "{p}"),
         other => panic!("expected the ② truncation, got {other:?}"),
     }
@@ -294,7 +300,7 @@ fn a_broken_two_file_stops_before_the_three_is_read() {
     let mut bad = gr_f32(4, 2, &[1.0; 8]);
     bad.truncate(13);
     fs::write(z2.join("gr_L00.bin"), &bad).unwrap();
-    match V41Zchain::load(Some(&z2), None, GEOM, 1.0) {
+    match V41Zchain::load(Some(&z2), None, None, GEOM, 1.0) {
         Err(SidecarError::Truncated(_)) => {}
         other => panic!("expected the gr truncation, got {other:?}"),
     }
@@ -310,7 +316,7 @@ fn base_fnv_gate_runs_before_any_layer_is_read() {
     bad.truncate(13);
     fs::write(z2.join("gr_L00.bin"), &bad).unwrap();
     fs::write(z3.join("base.fnv"), "0000000000000001 1\n").unwrap();
-    match V41Zchain::load(Some(&z2), Some(&z3), GEOM, 1.0) {
+    match V41Zchain::load(Some(&z2), Some(&z3), None, GEOM, 1.0) {
         Err(SidecarError::BaseMismatch {
             want: 1,
             want_files: 1,
@@ -323,7 +329,7 @@ fn base_fnv_gate_runs_before_any_layer_is_read() {
     // there instead.
     let (hash, files) = gr_dir_fnv(&z2, GEOM.n_layer);
     fs::write(z3.join("base.fnv"), format!("{hash:016x} {files}\n")).unwrap();
-    match V41Zchain::load(Some(&z2), Some(&z3), GEOM, 1.0) {
+    match V41Zchain::load(Some(&z2), Some(&z3), None, GEOM, 1.0) {
         Err(SidecarError::Truncated(_)) => {}
         other => panic!("expected the gr truncation after the gate, got {other:?}"),
     }
@@ -331,9 +337,187 @@ fn base_fnv_gate_runs_before_any_layer_is_read() {
     // A ③ directory without base.fnv is absent, which passes.
     let bare = tmpdir("gate-bare");
     fs::write(bare.join("gr_L00.bin"), gr_f32(4, 2, &[2.0; 8])).unwrap();
-    let z = V41Zchain::load(None, Some(&bare), GEOM, 1.0)
+    let z = V41Zchain::load(None, Some(&bare), None, GEOM, 1.0)
         .unwrap()
         .unwrap();
     assert_eq!(z.base, BaseFingerprint::Absent);
+    assert_eq!(z.base_cal, BaseFingerprint::Absent);
     assert_eq!(z.gr[0].as_ref().unwrap().factor, vec![2.0; 8]);
+}
+
+#[test]
+fn three_dir_merge_multiplies_gr_and_concats_amp_with_beta_on_two_only() {
+    let z2 = tmpdir("merge3-z2");
+    let z3 = tmpdir("merge3-z3");
+    let z4 = tmpdir("merge3-z4");
+    // gr: layer 0 present in all 3 dirs (product = 2 * 0.5 * 3 = 3), layer 3 in ④ only.
+    fs::write(z2.join("gr_L00.bin"), gr_f32(4, 2, &[2.0; 8])).unwrap();
+    fs::write(z3.join("gr_L00.bin"), gr_f32(4, 2, &[0.5; 8])).unwrap();
+    fs::write(z4.join("gr_L00.bin"), gr_f32(4, 2, &[3.0; 8])).unwrap();
+    fs::write(z4.join("gr_L03.bin"), gr_f32(4, 2, &[0.75; 8])).unwrap();
+    // rb: present in ② and ④; ④'s rb must be ignored (core_v41_amp.c:362).
+    fs::write(z2.join("rb_L01.bin"), rb(4, &[1.0, 2.0, 3.0, 4.0])).unwrap();
+    fs::write(z4.join("rb_L01.bin"), rb(4, &[9.0, 9.0, 9.0, 9.0])).unwrap();
+    // amp: layer 0 in all 3 dirs (k2=1, k3=2, k4=1 -> K=4); layer 2 in ④ only.
+    fs::write(
+        z2.join("amp_L00.bin"),
+        amp_f32(2, 1, &[2.0, 4.0], &[10.0, 20.0]),
+    )
+    .unwrap();
+    fs::write(
+        z3.join("amp_L00.bin"),
+        amp_f32(2, 2, &[5.0, 6.0, 7.0, 8.0], &[30.0, 40.0, 50.0, 60.0]),
+    )
+    .unwrap();
+    fs::write(
+        z4.join("amp_L00.bin"),
+        amp_f32(2, 1, &[9.0, 10.0], &[70.0, 80.0]),
+    )
+    .unwrap();
+    fs::write(
+        z4.join("amp_L02.bin"),
+        amp_f32(2, 1, &[1.5, 2.5], &[3.5, 4.5]),
+    )
+    .unwrap();
+    // Matching base.fnv in both ③ and ④ against ②.
+    let (hash, files) = gr_dir_fnv(&z2, GEOM.n_layer);
+    fs::write(z3.join("base.fnv"), format!("{hash:016x} {files}\n")).unwrap();
+    fs::write(z4.join("base.fnv"), format!("{hash:016x} {files}\n")).unwrap();
+
+    let z = V41Zchain::load(Some(&z2), Some(&z3), Some(&z4), GEOM, 0.5)
+        .unwrap()
+        .unwrap();
+    assert_eq!(z.base, BaseFingerprint::Checked { hash, files });
+    assert_eq!(z.base_cal, BaseFingerprint::Checked { hash, files });
+    let g0 = z.gr[0].as_ref().unwrap();
+    assert!(g0.from2 && g0.from3 && g0.from4);
+    assert_eq!(g0.factor, vec![3.0; 8]);
+    let g3 = z.gr[3].as_ref().unwrap();
+    assert!(!g3.from2 && !g3.from3 && g3.from4);
+    assert_eq!(g3.factor, vec![0.75; 8]);
+    assert_eq!(z.rb[1].as_deref(), Some(&[1.0, 2.0, 3.0, 4.0][..]));
+    let a0 = z.amp[0].as_ref().unwrap();
+    assert_eq!((a0.k2, a0.k3, a0.k4, a0.k()), (1, 2, 1, 4));
+    assert_eq!((a0.typ2, a0.typ3, a0.typ4), (1, 1, 1));
+    // β=0.5 scales ②'s A only ([2,4] -> [1,2]); ③ and ④ A and all B stay unscaled.
+    assert_eq!(a0.a, vec![1.0, 2.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]);
+    assert_eq!(a0.b, vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0]);
+    let a2 = z.amp[2].as_ref().unwrap();
+    assert_eq!((a2.k2, a2.k3, a2.k4), (0, 0, 1));
+    assert_eq!(a2.a, vec![1.5, 2.5]);
+    assert_eq!(z.k_range(), Some((1, 4)));
+
+    // `load_dirs` with "off" / "none" disables ④ (core_v41_api.c:109-112).
+    assert_eq!(normalize_posttrain_cal(Some("off")), None);
+    assert_eq!(normalize_posttrain_cal(Some("none")), None);
+    assert_eq!(normalize_posttrain_cal(Some("")), None);
+    assert_eq!(normalize_posttrain_cal(Some("/tmp/cal")), Some("/tmp/cal"));
+    let off = load_dirs(z2.to_str(), z3.to_str(), Some("off"), GEOM, 1.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(off.amp[0].as_ref().unwrap().k(), 3);
+    assert!(off.amp[2].is_none());
+    let none = load_dirs(z2.to_str(), z3.to_str(), Some("none"), GEOM, 1.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(none.amp[0].as_ref().unwrap().k(), 3);
+    assert!(none.amp[2].is_none());
+}
+
+#[test]
+fn cal_base_fnv_mismatch_refuses_before_reading_layers() {
+    let z2 = tmpdir("calgate-z2");
+    let z3 = tmpdir("calgate-z3");
+    let z4 = tmpdir("calgate-z4");
+    let mut bad = gr_f32(4, 2, &[1.0; 8]);
+    bad.truncate(13);
+    fs::write(z2.join("gr_L00.bin"), &bad).unwrap();
+    let (hash, files) = gr_dir_fnv(&z2, GEOM.n_layer);
+    // ③ matches ②, ④ mismatches ② -> ④'s base.fnv gate must refuse first.
+    fs::write(z3.join("base.fnv"), format!("{hash:016x} {files}\n")).unwrap();
+    fs::write(z4.join("base.fnv"), "0000000000000002 1\n").unwrap();
+    match V41Zchain::load(Some(&z2), Some(&z3), Some(&z4), GEOM, 1.0) {
+        Err(SidecarError::BaseMismatch {
+            want: 2,
+            want_files: 1,
+            ..
+        }) => {}
+        other => panic!("expected the ④ gate refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn amp_three_dir_rank_sum_over_cap_refuses() {
+    let z2 = tmpdir("rank3-z2");
+    let z3 = tmpdir("rank3-z3");
+    let z4 = tmpdir("rank3-z4");
+    fs::write(
+        z2.join("amp_L00.bin"),
+        amp_f32(2, 3000, &[0.0; 6000], &[0.0; 6000]),
+    )
+    .unwrap();
+    fs::write(
+        z3.join("amp_L00.bin"),
+        amp_f32(2, 3000, &[0.0; 6000], &[0.0; 6000]),
+    )
+    .unwrap();
+    fs::write(
+        z4.join("amp_L00.bin"),
+        amp_f32(2, 2193, &[0.0; 4386], &[0.0; 4386]),
+    )
+    .unwrap();
+    match V41Zchain::load(Some(&z2), Some(&z3), Some(&z4), GEOM, 1.0) {
+        Err(
+            e @ SidecarError::RankOver {
+                layer: 0,
+                k2: 3000,
+                k3: 3000,
+                k4: 2193,
+            },
+        ) => assert_eq!(e.token(), "zchain-rank-over L00 3000+3000+2193"),
+        other => panic!("expected the 3-dir rank refusal, got {other:?}"),
+    }
+}
+
+fn head_fp4_bytes(rows: u32, cols: u32, alpha: f32) -> Vec<u8> {
+    let payload = rows as usize * (cols as usize / 32) * 17;
+    let total = 64u64 + payload as u64;
+    let mut b = Vec::new();
+    b.extend_from_slice(&0x3432_3148u32.to_le_bytes());
+    b.extend_from_slice(&1u32.to_le_bytes());
+    b.extend_from_slice(&rows.to_le_bytes());
+    b.extend_from_slice(&cols.to_le_bytes());
+    b.extend_from_slice(&alpha.to_le_bytes());
+    b.extend_from_slice(&[0u8; 12]);
+    b.extend_from_slice(&total.to_le_bytes());
+    b.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    b.extend_from_slice(&[0u8; 16]);
+    b.resize(total as usize, 0);
+    b
+}
+
+#[test]
+fn head_fp4_header_validates_and_refuses() {
+    use ds4_core::HeadFp4;
+    let dir = tmpdir("head-fp4");
+    let path = dir.join("head_fp4.bin");
+    assert!(HeadFp4::read(&path, 2, 32).unwrap().is_none());
+
+    fs::write(&path, head_fp4_bytes(2, 32, 1.0)).unwrap();
+    let h = HeadFp4::read(&path, 2, 32).unwrap().unwrap();
+    assert_eq!((h.rows, h.cols), (2, 32));
+    assert_eq!(h.alpha, 1.0);
+    assert_eq!(h.total_bytes, 64 + 2 * 17);
+    assert_eq!(h.fnv64, 0x1122_3344_5566_7788);
+
+    // Wrong model geometry refuses.
+    assert!(HeadFp4::read(&path, 2, 64).is_err());
+    // Truncated payload refuses.
+    let mut bad = head_fp4_bytes(2, 32, 1.0);
+    bad.pop();
+    fs::write(&path, &bad).unwrap();
+    assert!(HeadFp4::read(&path, 2, 32).is_err());
+    // Non-finite alpha refuses.
+    fs::write(&path, head_fp4_bytes(2, 32, f32::NAN)).unwrap();
+    assert!(HeadFp4::read(&path, 2, 32).is_err());
 }
