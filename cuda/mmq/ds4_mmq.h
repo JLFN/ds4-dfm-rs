@@ -483,6 +483,19 @@ int ds4_mmq_q2_K_moe(
     int             n_expert_used,
     cudaStream_t    stream);
 
+/* MXFP4 routed experts (Mistral 5): same layout as the other _moe entries. */
+int ds4_mmq_mxfp4_moe(
+    const void    * W,
+    const float   * X_f32,
+    const int32_t * ids,
+    float         * out_f32,
+    int             M,
+    int             K,
+    int             n_tokens,
+    int             n_experts,
+    int             n_expert_used,
+    cudaStream_t    stream);
+
 int ds4_mmq_iq2_xxs_moe(
     const void    * W,
     const float   * X_f32,
@@ -1112,6 +1125,18 @@ int ds4_mmq_q8_0_moe_vec(
     int             n_expert_used,
     cudaStream_t    stream);
 
+int ds4_mmq_mxfp4_moe_vec(
+    const void    * W,
+    const float   * X_f32,
+    const int32_t * ids,
+    float         * out_f32,
+    int             M,
+    int             K,
+    int             n_tokens,
+    int             n_experts,
+    int             n_expert_used,
+    cudaStream_t    stream);
+
 int ds4_mmq_q2_K_moe_vec(
     const void    * W,
     const float   * X_f32,
@@ -1236,6 +1261,35 @@ int ds4_mmq_q5_0_moe_vec(
     const void    * W,
     const float   * X_f32,
     const int32_t * ids,
+    float         * out_f32,
+    int             M,
+    int             K,
+    int             n_tokens,
+    int             n_experts,
+    int             n_expert_used,
+    cudaStream_t    stream);
+
+/* Fused routed-expert down + sum over one token's six slots. */
+int ds4_mmq_mxfp4_moe_down_sum6_vec(
+    const void    * W,
+    const float   * X_f32,
+    const int32_t * ids,
+    float         * out_f32,
+    int             M,
+    int             K,
+    int             n_tokens,
+    int             n_experts,
+    int             n_expert_used,
+    cudaStream_t    stream);
+
+/* Generalized routed-expert down + weighted sum across n_expert_used slots
+ * (weights may be NULL for an unweighted sum).  Arbitrary top_k; 8-row tiles
+ * for narrow latent dims or short batches. */
+int ds4_mmq_mxfp4_moe_down_sum_vec(
+    const void    * W,
+    const float   * X_f32,
+    const int32_t * ids,
+    const float   * weights,
     float         * out_f32,
     int             M,
     int             K,

@@ -63,10 +63,18 @@ fn apply_sampling(
             flags.temperature = Some(t);
         }
     }
-    let model = model
+    let model_path = model;
+    let mistral5 = model_path
+        .and_then(|path| ds4_core::identify_gguf(Path::new(path)).ok())
+        .is_some_and(|id| id.shape.family == ds4_core::ModelFamily::Mistral5);
+    let model = model_path
         .map(|m| model_source(Path::new(m)))
         .unwrap_or_default();
-    cfg.sampling = SamplingDefaults::default().with(&model).with(&flags);
+    let mut defaults = SamplingDefaults::default().with(&model).with(&flags);
+    if mistral5 && flags.min_p.is_none() && model.min_p.is_none() {
+        defaults.min_p = 0.005;
+    }
+    cfg.sampling = defaults;
     if !tokens_set {
         if let Some(n) = model.max_tokens {
             cfg.default_tokens = n;
@@ -258,6 +266,18 @@ fn main() {
             "--mtp-margin" => {
                 model_options.push(ModelOpenOption::MtpMargin(margin(&arg, args.next())))
             }
+            "-ctk" | "--cache-type-k" => {
+                let raw = args.next().unwrap_or_else(|| usage());
+                let kind = ds4_core::KvCacheType::parse(&raw)
+                    .unwrap_or_else(|error| cli_error(&format!("{arg}: {error}")));
+                model_options.push(ModelOpenOption::KvCacheTypeK(kind));
+            }
+            "-ctv" | "--cache-type-v" => {
+                let raw = args.next().unwrap_or_else(|| usage());
+                let kind = ds4_core::KvCacheType::parse(&raw)
+                    .unwrap_or_else(|error| cli_error(&format!("{arg}: {error}")));
+                model_options.push(ModelOpenOption::KvCacheTypeV(kind));
+            }
             "--version" => {
                 println!("ds4-server v{}", env!("CARGO_PKG_VERSION"));
                 return;
@@ -416,6 +436,12 @@ fn main() {
     let ident = model_path
         .as_deref()
         .and_then(|path| identify_gguf(std::path::Path::new(path)).ok());
+    ds4_core::check_kv_cache_options(
+        &model_options,
+        ident.as_ref().map(|id| id.shape.family),
+        backend,
+    )
+    .unwrap_or_else(|error| cli_error(&error.message));
     // A family whose context contract is its native maximum follows it
     // unless --ctx was given (GLM VQ: 1,048,576 tokens).
     if let Some(ctx) = ident
@@ -1439,6 +1465,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: ds4-server-rs [--version] [--host HOST] [--port PORT] [--listen HOST PORT] [--model-id ID] [-m GGUF] [--vision GGUF] [--vision-gguf GGUF] [--mtp GGUF] [--mtp-mode off|auto|on] [--backend cuda|cpu|metal|--cuda] [--tokens N|-n N] [--temp T] [--top-p P] [--top-k K] [--min-p P] [--seed N] [-c N] [--max-seqs N|auto] [--prefix-reuse off|exact|partial|auto] [--prefill-chunk N] [--prefill-chunk-live N] [--native-chunk N] [--print-plan] [--check-config] [-t N] [--mtp-draft N] [--mtp-margin N] [--mem-floor-gb N] [--cors]\n\
          [--ssd-streaming] [--ssd-streaming-cache-experts auto|N|GB] [--ssd-streaming-cold]\n\
+KV cache dtype: [-ctk|--cache-type-k f32|nvfp4] [-ctv|--cache-type-v f32|nvfp4]\n\
          [--ignore-eos-in-reasoning] [--ignore-eos]\n\
 Disk KV: [--kv-disk-dir DIR] [--kv-disk-space-mb N] [--kv-disk-space 32G] [--kv-cache-min-tokens N]\n\
          [--kv-cache-cold-max-tokens N] [--kv-cache-continued-interval-tokens N]\n\

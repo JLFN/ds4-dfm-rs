@@ -1972,6 +1972,7 @@ pub fn validate_file(g: &GgufFile, shape: &Shape) -> Result<(), ValidateError> {
         ModelFamily::Inkling => crate::inkling::validate_main(g),
         ModelFamily::Step37 => crate::Step37Plan::validate(g),
         ModelFamily::Hy4 => crate::hy4::validate(g),
+        ModelFamily::Mistral5 => crate::mistral5::validate_metadata(g, shape).map(|_| ()),
         ModelFamily::Ling3Vl => crate::Ling3VlPlan::validate(g),
         ModelFamily::Mimo2 if shape.variant == Variant::Mimo26FlashVq => Err(ValidateError::Token(
             "MiMo VQ requires a complete release directory",
@@ -2107,6 +2108,9 @@ pub fn validate_gguf(path: &std::path::Path) -> Result<Shape, ValidateError> {
     let g = GgufFile::open(path)?;
     let id = identify_file(&g)?;
     validate_file(&g, &id.shape)?;
+    if id.shape.family == ModelFamily::Mistral5 {
+        crate::mistral5::validate_tensors(&g, id.shape)?;
+    }
     Ok(id.shape)
 }
 
@@ -2144,6 +2148,14 @@ pub fn dump_validate(path: &std::path::Path) -> String {
                     Err(IdentifyError::UnsupportedShape) => "unsupported\n".into(),
                     Err(e) => format!("{}\n", e.token()),
                 },
+                ArchRoute::Mistral5Select => match identify_file(&g) {
+                    Ok(id) => match validate_file(&g, &id.shape) {
+                        Ok(()) => "ok\n".into(),
+                        Err(e) => format!("{}\n", e.token()),
+                    },
+                    Err(IdentifyError::UnsupportedShape) => "unsupported\n".into(),
+                    Err(e) => format!("{}\n", e.token()),
+                },
                 ArchRoute::Fixed(v) => {
                     let shape = match v {
                         Variant::Motif3 => SHAPE_MOTIF3,
@@ -2174,6 +2186,9 @@ pub fn dump_validate(path: &std::path::Path) -> String {
                         Variant::NaiveN05Flash => crate::shape::SHAPE_NAIVE_N05_FLASH,
                         Variant::IQuestQ1 => crate::shape::SHAPE_IQUEST_Q1,
                         Variant::DeepSeek41Flash => crate::shape::SHAPE_V41_FLASH,
+                        Variant::Mistral5Nano => crate::shape::SHAPE_MISTRAL5_NANO,
+                        Variant::Mistral5Flash => crate::shape::SHAPE_MISTRAL5_FLASH,
+                        Variant::Mistral5Mini => crate::shape::SHAPE_MISTRAL5_MINI,
                         Variant::Flash => SHAPE_FLASH,
                         Variant::Pro => SHAPE_PRO,
                     };

@@ -1981,6 +1981,7 @@ pub fn parse_generated_message(
         ModelSyntax::IQuestQ1 => Some(iquest::parse(text, require_thinking_closed, orders)),
         ModelSyntax::MinimaxVq => Some(minimax::parse(text, require_thinking_closed, orders)),
         ModelSyntax::Gemma4 => Some(gemma4::parse(text, require_thinking_closed)),
+        ModelSyntax::Mistral5 => parse_mistral5_generated(text, require_thinking_closed),
         ModelSyntax::DeepSeek => {
             if format == ChatFormat::SolarOpen2 {
                 parse_solar_generated(text, require_thinking_closed, orders)
@@ -2009,6 +2010,31 @@ pub fn parse_generated_for_model_id(
     let syntax = syntax_for_model_id(model_id);
     let format = crate::generate::chat_format_for_syntax(syntax);
     parse_generated_message(syntax, text, require_thinking_closed, format, orders)
+}
+
+fn parse_mistral5_generated(text: &[u8], require_thinking_closed: bool) -> Option<ParsedGenerated> {
+    // ds4_server.c:6843-6863: Mistral 5 has only the [THINK]/[/THINK] split.
+    let body = text.strip_prefix(b"[THINK]").unwrap_or(text);
+    if let Some(at) = find_substr(body, b"[/THINK]") {
+        return Some(ParsedGenerated {
+            content: body[at + b"[/THINK]".len()..].to_vec(),
+            reasoning: body[..at].to_vec(),
+            ok: true,
+            ..Default::default()
+        });
+    }
+    if require_thinking_closed {
+        return Some(ParsedGenerated {
+            reasoning: body.to_vec(),
+            ok: true,
+            ..Default::default()
+        });
+    }
+    Some(ParsedGenerated {
+        content: text.to_vec(),
+        ok: true,
+        ..Default::default()
+    })
 }
 
 fn split_reasoning_response(
@@ -2186,6 +2212,7 @@ pub fn find_tool_start(s: &[u8], format: ChatFormat, orders: &[ToolSchemaOrder])
         ChatFormat::Beam => find_substr(s, beam::TOOL.as_bytes()),
         ChatFormat::Minimax => find_substr(s, minimax::TOOL_CALL_START.as_bytes()),
         ChatFormat::Gemma4 => find_substr(s, gemma4::CALL_OPEN.as_bytes()),
+        ChatFormat::Mistral5 => None,
         ChatFormat::DeepSeek => {
             let cands = [
                 DSML_TOOL_CALLS_START.as_bytes(),
@@ -2236,6 +2263,7 @@ pub fn find_tool_end(s: &[u8], format: ChatFormat) -> Option<usize> {
         ChatFormat::Beam => find_substr(s, beam::CALL.as_bytes()),
         ChatFormat::Minimax => find_substr(s, minimax::TOOL_CALL_END.as_bytes()),
         ChatFormat::Gemma4 => find_substr(s, gemma4::CALL_CLOSE.as_bytes()),
+        ChatFormat::Mistral5 => None,
         ChatFormat::DeepSeek => {
             let cands = [
                 DSML_TOOL_CALLS_END.as_bytes(),
@@ -2449,6 +2477,7 @@ fn tool_marker_stream_safe_len(text: &[u8], format: ChatFormat) -> usize {
         ChatFormat::Beam => &[beam::TOOL.as_bytes()],
         ChatFormat::Minimax => &[minimax::TOOL_CALL_START.as_bytes()],
         ChatFormat::Gemma4 => &[gemma4::CALL_OPEN.as_bytes()],
+        ChatFormat::Mistral5 => &[],
         ChatFormat::DeepSeek => &[
             DSML_TOOL_CALLS_START.as_bytes(),
             DSML_TOOL_CALLS_START_SHORT.as_bytes(),
@@ -2592,7 +2621,10 @@ impl SemAccum {
             return;
         }
         // Inkling and MiniMax open their think span in the generation.
-        if matches!(self.chat_format, ChatFormat::Inkling | ChatFormat::Minimax) {
+        if matches!(
+            self.chat_format,
+            ChatFormat::Inkling | ChatFormat::Minimax | ChatFormat::Mistral5
+        ) {
             let start = think_start(self.chat_format).as_bytes();
             let end = think_end(self.chat_format).as_bytes();
             let keep = start.len().max(end.len());

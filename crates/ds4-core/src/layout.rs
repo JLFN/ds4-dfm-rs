@@ -19,6 +19,7 @@ use crate::v41::V41Wire;
 const T_F32: u32 = 0;
 const T_F16: u32 = 1;
 const T_Q4_0: u32 = 2;
+const T_Q4_1: u32 = 3;
 const T_Q5_0: u32 = 6;
 const T_Q8_0: u32 = 8;
 const T_Q2_K: u32 = 10;
@@ -33,6 +34,7 @@ const T_IQ1_M: u32 = 29;
 const T_I32: u32 = 26;
 const T_I64: u32 = 27;
 const T_BF16: u32 = 30;
+const T_MXFP4: u32 = 39;
 const T_VQBLOB: u32 = 42;
 const T_FP4X32: u32 = 43;
 const T_FP8_32X32: u32 = 44;
@@ -54,6 +56,11 @@ pub enum TypeClass {
     QwenPlain,
     QwenMtpRouted,
     GlmDense,
+    /// Mistral 5 dense/routed matrix: the PR's `tensor_type_is_m5_matrix`.
+    MistralMatrix,
+    /// Optional Mistral 5 matrix (dense or MoE MTP tensors, present only for
+    /// the artifact's MTP flavor).
+    MistralMtpMatrix,
     /// GVQ1 keeps its original type or uses the named nonexpert Q4_K recipe.
     GlmVqNative(u32),
     /// Xing4.1 trunk matrix: Q8_0, or Q4_K in the Q4_K body (release.json pins which one).
@@ -98,6 +105,8 @@ impl TypeClass {
             TypeClass::QwenPlain => "qwen-plain".into(),
             TypeClass::QwenMtpRouted => "qwen-mtp-routed".into(),
             TypeClass::GlmDense => "glm-dense".into(),
+            TypeClass::MistralMatrix => "mistral-matrix".into(),
+            TypeClass::MistralMtpMatrix => "mistral-mtp-matrix".into(),
             TypeClass::GlmVqNative(t) => format!("glm-vq-native:{}|q4_K", tensor_type_name(t)),
             TypeClass::Xing41Native(t) => format!("xing41-native:{}|q4_K", tensor_type_name(t)),
             TypeClass::Hy4Native(t, q8) => {
@@ -123,8 +132,11 @@ impl TypeClass {
         }
     }
 
-    fn optional(self) -> bool {
-        matches!(self, TypeClass::OptionalExact(_) | TypeClass::Ling31Scale)
+    pub(crate) fn optional(self) -> bool {
+        matches!(
+            self,
+            TypeClass::OptionalExact(_) | TypeClass::Ling31Scale | TypeClass::MistralMtpMatrix
+        )
     }
 }
 
@@ -253,6 +265,19 @@ fn type_ok(class: TypeClass, typ: u32) -> bool {
         TypeClass::QwenPlain => typ == T_F32 || typ == T_BF16,
         TypeClass::QwenMtpRouted => typ == T_Q8_0 || typ == T_BF16,
         TypeClass::GlmDense => typ == T_BF16 || typ == T_Q8_0 || typ == T_Q4_K || typ == T_Q4_0,
+        TypeClass::MistralMatrix | TypeClass::MistralMtpMatrix => matches!(
+            typ,
+            T_F32
+                | T_F16
+                | T_BF16
+                | T_Q8_0
+                | T_Q4_0
+                | T_Q4_1
+                | T_Q4_K
+                | T_MXFP4
+                | T_Q2_K
+                | T_IQ2_XXS
+        ),
         TypeClass::V41Skel => typ == T_FP4X32 || typ == T_Q4_K,
         TypeClass::V41Dense => typ == T_FP8_32X32 || typ == T_Q4_K || typ == T_FP4X32,
         TypeClass::V41Blob => typ == T_VQBLOB,
@@ -3811,6 +3836,7 @@ pub fn expected_layouts(shape: &Shape) -> Vec<LayoutSpec> {
         ModelFamily::IQuestQ1 => crate::iquest::layouts(),
         ModelFamily::NaiveN05 => crate::naive::layouts(),
         ModelFamily::Glm53 => expected_glm53(shape),
+        ModelFamily::Mistral5 => crate::mistral5::layouts(*shape),
         ModelFamily::Glm53Vq => crate::glm_vq::layouts(),
         ModelFamily::Ling31Vq => crate::ling31_vq::layouts(),
         ModelFamily::BeamVq => crate::beam_vq::layouts(),

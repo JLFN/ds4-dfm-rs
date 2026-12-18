@@ -3,15 +3,18 @@
 use crate::json::json_escape;
 
 pub fn model_alias_disables_thinking(model: &str) -> bool {
-    model == "deepseek-chat" || model == "k-exaone-236b-a23b-chat"
+    model == "deepseek-chat"
+        || model == "k-exaone-236b-a23b-chat"
+        || ds4_core::mistral5_chat::alias_disables_thinking(model)
 }
 
 pub fn model_alias_enables_thinking(model: &str) -> bool {
-    model == "deepseek-reasoner"
+    model == "deepseek-reasoner" || ds4_core::mistral5_chat::alias_enables_thinking(model)
 }
 
 pub fn model_alias_known(id: &str) -> bool {
-    matches!(
+    ds4_core::mistral5_chat::alias_known(id)
+        || matches!(
         id,
         "deepseek-v4-flash"
             | "deepseek-v4-pro"

@@ -428,6 +428,9 @@ pub struct ds4_bridge_model_open_options {
     pub mtp_tensors: *const ds4_host_tensor_dir,
     pub dspark_tensors: *const ds4_host_tensor_dir,
     pub hy4: *const ds4_host_hy4,
+    pub mtp_requested: i32,
+    pub kv_cache_type_k: i32,
+    pub kv_cache_type_v: i32,
 }
 
 #[repr(C)]

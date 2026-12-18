@@ -72,6 +72,7 @@ pub fn syntax_skips_recovery(syntax: ModelSyntax) -> bool {
             | ModelSyntax::Ernie
             | ModelSyntax::Xing41
             | ModelSyntax::Hy4
+            | ModelSyntax::Mistral5
     )
 }
 
@@ -373,7 +374,8 @@ pub fn try_repair_tool_call_format(format: ChatFormat, s: &[u8]) -> Option<Vec<u
         | ChatFormat::Hy4
         | ChatFormat::Beam
         | ChatFormat::Minimax
-        | ChatFormat::Gemma4 => None,
+        | ChatFormat::Gemma4
+        | ChatFormat::Mistral5 => None,
         ChatFormat::DeepSeek => try_repair_dsml(s),
     }
 }

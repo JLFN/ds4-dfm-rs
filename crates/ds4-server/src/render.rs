@@ -152,6 +152,7 @@ pub const SOLAR_TOOL_RESPONSE_END: &str = "<|tool_response:end|>";
 pub const QWEN_IM_START: &str = "<|im_start|>";
 pub const QWEN_IM_END: &str = "<|im_end|>";
 pub const QWEN_TOOL_CALL_START: &str = "<tool_call>";
+pub const MISTRAL5_TOOL_CALLS_START: &str = "[TOOL_CALLS]";
 pub const QWEN_TOOL_CALL_END: &str = "</tool_call>";
 pub const QWEN_TOOL_RESPONSE_START: &str = "<tool_response>";
 pub const QWEN_TOOL_RESPONSE_END: &str = "</tool_response>";
@@ -204,6 +205,7 @@ pub enum ModelSyntax {
     Hy4 = 25,
     Ernie = 27,
     Xing41 = 28,
+    Mistral5 = 29,
 }
 
 /// C `server_model_syntax_for_engine`.
@@ -239,6 +241,8 @@ pub fn syntax_for_model_id(model_id: i32) -> ModelSyntax {
         21 => ModelSyntax::Axk2Vq,
         // 23: Gemma-4 renders through its Jinja template only.
         23 => ModelSyntax::Gemma4,
+        // Mistral 5 variants: Nano 30, Flash 31, Mini 32.
+        30 | 31 | 32 => ModelSyntax::Mistral5,
         _ => ModelSyntax::DeepSeek,
     }
 }
@@ -264,6 +268,7 @@ pub fn tool_start_marker(syntax: ModelSyntax) -> &'static str {
         ModelSyntax::BeamVq => "<|start|>assistant to",
         ModelSyntax::MinimaxVq => crate::tools::minimax::TOOL_CALL_START,
         ModelSyntax::Gemma4 => crate::tools::gemma4::FORCED_CALL,
+        ModelSyntax::Mistral5 => MISTRAL5_TOOL_CALLS_START,
         ModelSyntax::DeepSeek => DSML_TOOL_CALLS,
     }
 }
@@ -2105,6 +2110,61 @@ pub fn render_dots3_chat(
 }
 
 /// K-EXAONE path (`render_exaone_chat_prompt_text`).
+pub fn render_mistral5_chat(
+    msgs: &[ChatMsg],
+    tool_schemas: &str,
+    think_mode: ThinkMode,
+) -> Result<Vec<u8>, RenderError> {
+    // ds4_server.c:3782-3835 render_mistral5_chat_prompt_text.
+    let mut out = Vec::new();
+    put(&mut out, "<s>");
+    let mut has_sys = false;
+    for m in msgs.iter().filter(|m| role_is_system(&m.role)) {
+        if has_sys {
+            put(&mut out, "\n\n");
+        } else {
+            put(&mut out, "[SYSTEM_PROMPT]");
+            has_sys = true;
+        }
+        put(&mut out, &m.content);
+    }
+    if !tool_schemas.is_empty() {
+        if has_sys {
+            put(&mut out, "\n\n");
+        } else {
+            put(&mut out, "[SYSTEM_PROMPT]");
+            has_sys = true;
+        }
+        put(&mut out, tool_schemas);
+    }
+    if has_sys {
+        put(&mut out, "[/SYSTEM_PROMPT]");
+    }
+    for m in msgs.iter().filter(|m| !role_is_system(&m.role)) {
+        if m.role == "user" {
+            put(&mut out, "[INST]");
+            put(&mut out, &m.content);
+            put(&mut out, "[/INST]");
+        } else if m.role == "tool" {
+            put(&mut out, "[TOOL_RESULTS]");
+            put(&mut out, &m.content);
+            put(&mut out, "[/TOOL_RESULTS]");
+        } else if m.role == "assistant" {
+            if !m.reasoning.is_empty() {
+                put(&mut out, "[THINK]");
+                put(&mut out, &m.reasoning);
+                put(&mut out, "[/THINK]");
+            }
+            put(&mut out, &m.content);
+            put(&mut out, "</s>");
+        }
+    }
+    if think_mode_enabled(think_mode) {
+        put(&mut out, "[THINK]");
+    }
+    Ok(out)
+}
+
 pub fn render_exaone_chat(
     msgs: &[ChatMsg],
     tool_schemas: &str,
@@ -2598,6 +2658,7 @@ pub fn render_chat_choice_ex(
         ModelSyntax::Gemma4 => Err(RenderError(
             "Gemma-4 input requires its official Jinja template",
         )),
+        ModelSyntax::Mistral5 => render_mistral5_chat(msgs, tool_schemas, think_mode),
         ModelSyntax::Motif3 => render_motif3_chat_ex(msgs, tool_schemas, tool_orders, think_mode),
         ModelSyntax::Exaone => render_exaone_chat(msgs, tool_schemas, think_mode),
         ModelSyntax::Dots3 => render_dots3_chat(msgs, tool_schemas, think_mode),
@@ -2708,6 +2769,11 @@ pub fn render_live_tool_tail(
         ModelSyntax::Gemma4 => {
             return Err(RenderError(
                 "Gemma-4 tool results require retained history and Jinja",
+            ));
+        }
+        ModelSyntax::Mistral5 => {
+            return Err(RenderError(
+                "Mistral 5 tool results require retained history",
             ));
         }
         ModelSyntax::Axk2Vq => {

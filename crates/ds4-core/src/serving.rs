@@ -1327,6 +1327,33 @@ pub fn serving_caps(family: ModelFamily, variant: Variant) -> ServingCaps {
             qualified_prompt: None,
             media_serial: false,
         },
+        // Mistral 5 (NemoChonk) port: serial session with exact prefix
+        // extension only (pr-1421 ds4.c:84234-84260 resets below the checkpoint);
+        // banks, disk KV, snapshots and media are not wired yet. Embedded MTP
+        // drafts one token per cycle.
+        ModelFamily::Mistral5 => ServingCaps {
+            family,
+            variant,
+            banks: BankLane::Serial,
+            bank_support: Support::None,
+            reuse: ReuseKind::Exact,
+            reuse_support: Support::Present,
+            disk: Support::None,
+            snapshot: Support::None,
+            mtp: MtpKind::Embedded,
+            mtp_support: Support::Present,
+            spec_lane: SpecLane::Serial,
+            spec_draft_min: 1,
+            host: HostNeed::Cuda,
+            ctx_max: Some(match variant {
+                Variant::Mistral5Mini => 4096,
+                _ => 262_144,
+            }),
+            qualified_ctx: None,
+            qualified_banks: None,
+            qualified_prompt: None,
+            media_serial: false,
+        },
     }
 }
 
@@ -1495,6 +1522,7 @@ pub fn resolve_plan(
             | ModelFamily::Hy4
             | ModelFamily::Xing41Vq
             | ModelFamily::Ernie55Vq
+            | ModelFamily::Mistral5
     ) {
         if let Err(failure) = crate::check_mtp_draft(caps.family, draft as i32) {
             issues.push(error("mtp_draft", failure.message));
@@ -1860,6 +1888,9 @@ impl ServingCaps {
             Variant::NaiveN05Flash => "naive_n05_flash",
             Variant::IQuestQ1 => "iquest_q1",
             Variant::DeepSeek41Flash => "deepseek4-v41-flash",
+            Variant::Mistral5Nano => "mistral5-nano",
+            Variant::Mistral5Flash => "mistral5-flash",
+            Variant::Mistral5Mini => "mistral5-mini",
         }
     }
 }
@@ -5077,6 +5108,26 @@ mod tests {
             let p = plan(req, ModelFamily::Hy4, Variant::Hy4FlashMxq);
             assert_eq!(p.issues.iter().any(|i| i.code == "mtp_draft"), depth > 5);
         }
+    }
+
+    #[test]
+    fn mistral5_plan_accepts_one_embedded_draft() {
+        let req = ServingRequest {
+            mtp_mode: MtpMode::On,
+            mtp_draft: Some(1),
+            ..ServingRequest::default()
+        };
+        let p = plan(req, ModelFamily::Mistral5, Variant::Mistral5Nano);
+        assert!(!p.has_errors(), "{:?}", p.issues);
+        assert_eq!(p.effective.mtp_mode, MtpMode::On);
+        assert_eq!(p.effective.mtp_draft, Some(1));
+        let wide = ServingRequest {
+            mtp_mode: MtpMode::On,
+            mtp_draft: Some(2),
+            ..ServingRequest::default()
+        };
+        let p = plan(wide, ModelFamily::Mistral5, Variant::Mistral5Nano);
+        assert!(p.issues.iter().any(|i| i.code == "mtp_draft"));
     }
 
     #[test]

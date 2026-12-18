@@ -169,6 +169,9 @@ static int model_open_impl(ds4_bridge_model **out,
     eopt.dspark_path = opt->dspark_path;
     eopt.mtp_draft_tokens = opt->mtp_draft_tokens > 0 ? opt->mtp_draft_tokens : 1;
     eopt.mtp_margin = opt->mtp_margin;
+    eopt.mtp_requested = opt->mtp_requested != 0;
+    eopt.kv_cache_type_k = opt->kv_cache_type_k;
+    eopt.kv_cache_type_v = opt->kv_cache_type_v;
     eopt.directional_steering_file = opt->directional_steering_file;
     eopt.directional_steering_attn = opt->directional_steering_attn;
     eopt.directional_steering_ffn = opt->directional_steering_ffn;

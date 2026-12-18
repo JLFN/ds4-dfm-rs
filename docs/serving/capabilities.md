@@ -50,6 +50,9 @@ The request's effective and qualified plan remains authoritative.
 | K2-Horizon-375B-A23B-hVQ | persistent / qualified | partial / qualified | qualified | qualified | None / none / none |
 | ERNIE-5.5-Flash-Preview-VQ | opt_in / qualified | partial / qualified | qualified | qualified | Embedded / serial / qualified |
 | Xing4.1-Preview-VQ | opt_in / qualified | partial / qualified | qualified | qualified | Embedded / serial / qualified |
+| Mistral 5 Nano | serial / none | exact / unverified | none | none | Embedded / serial / unverified |
+| Mistral 5 Flash | serial / none | exact / unverified | none | none | Embedded / serial / unverified |
+| Mistral 5 Mini | serial / none | exact / unverified | none | none | Embedded / serial / unverified |
 
 ## Bounds and allocator controls
 
@@ -88,6 +91,9 @@ not mean unlimited capacity. Qualified columns retain their workload scope.
 | K2-Horizon-375B-A23B-hVQ | 524288 | — | — | — | `DS4_K2H_PREFILL_CHUNK` |
 | ERNIE-5.5-Flash-Preview-VQ | 1048576 | 4096 | 2 | 2750 | `DS4_ERNIE55_PREFILL_CHUNK` |
 | Xing4.1-Preview-VQ | 1048576 | 256 | 2 | 22 | `DS4_XING41_PREFILL_CHUNK` |
+| Mistral 5 Nano | 262144 | — | — | — | — |
+| Mistral 5 Flash | 262144 | — | — | — | — |
+| Mistral 5 Mini | 4096 | — | — | — | — |
 
 Scheduler chunk candidates: 256, 512, 1024, 2048, 4096, 8192. The resolved plan only offers
 values at or below its known native capacity. Unknown capacity offers no

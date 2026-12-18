@@ -130,6 +130,11 @@ typedef struct {
     const ds4_host_tensor_dir *mtp_tensors;
     const ds4_host_tensor_dir *dspark_tensors;
     const ds4_host_hy4 *hy4;
+    /* Explicit embedded-MTP request (draft width 1 included). */
+    int32_t mtp_requested;
+    /* KV cache dtype: DS4_KV_CACHE_TYPE_F32 (0) or NVFP4 (1); both equal. */
+    int32_t kv_cache_type_k;
+    int32_t kv_cache_type_v;
 } ds4_bridge_model_open_options;
 
 typedef struct {

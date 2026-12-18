@@ -1720,6 +1720,7 @@ fn family_native_limit(caps: ServingCaps) -> u32 {
         ModelFamily::ExaoneMoe => FAMILY_NATIVE_MAX,
         ModelFamily::Motif3 => MOTIF_NATIVE_MAX,
         ModelFamily::Dots3Note => DOTS3_NATIVE_MAX,
+        ModelFamily::Mistral5 => FAMILY_NATIVE_MAX,
         ModelFamily::SolarOpen2 | ModelFamily::DeepSeek4 => u32::MAX,
     }
 }
@@ -1874,6 +1875,12 @@ fn family_native_chunk(caps: ServingCaps, ctx: u32) -> u32 {
             DOTS3_NATIVE_DEFAULT,
             1,
             DOTS3_NATIVE_MAX,
+        ),
+        ModelFamily::Mistral5 => env_u32(
+            "DS4_MISTRAL5_PREFILL_CHUNK",
+            512,
+            1,
+            FAMILY_NATIVE_MAX,
         ),
     };
     cap.min(ctx)

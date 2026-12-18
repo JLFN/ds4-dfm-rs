@@ -81,6 +81,7 @@
 #include "ds4_k2h.h"
 #include "ds4_hy4.h"
 #include "ds4_mimo2vq.h"
+#include "ds4_mistral5.h"
 
 /* Keep the runtime-KV selection available to CPU-only placement/accounting
  * builds too.  ds4_gpu.h owns the same ABI enum in accelerator builds. */
@@ -404,6 +405,7 @@ typedef enum {
     DS4_MODEL_FAMILY_K2H_VQ      = 22,
     DS4_MODEL_FAMILY_ERNIE55_VQ  = 23,
     DS4_MODEL_FAMILY_XING41_VQ   = 24,
+    DS4_MODEL_FAMILY_MISTRAL5    = 25,
 } ds4_model_family;
 
 typedef enum {
@@ -443,6 +445,9 @@ typedef enum {
     DS4_VARIANT_XING41_VQ       = 28,
     /* Ling-3.2-flash: Ling-3.1's family and runtime, plus its vision part. */
     DS4_VARIANT_LING32_FLASH_VQ = 29,
+    DS4_VARIANT_MISTRAL5_NANO   = 30,
+    DS4_VARIANT_MISTRAL5_FLASH  = 31,
+    DS4_VARIANT_MISTRAL5_MINI   = 32,
 } ds4_variant;
 
 typedef struct {
@@ -1390,6 +1395,76 @@ static const ds4_shape DS4_SHAPE_QWEN35 = {
     .rope_freq_base = 10000000.0f,
     .rope_scale_factor = 1.0f,
     .rope_orig_ctx = UINT64_C(262144),
+};
+
+/* Mistral 5 shapes (pr-1421 ds4.c:929-999). Wide Residual has three streams
+ * (n_hc), every layer uses expert_weight_scale 3.16 with rms eps 1e-5, and
+ * the decoder has no RoPE. Context is 262144 for Nano/Flash and 4096 for the
+ * synthetic Mini fixture. */
+static const ds4_shape DS4_SHAPE_MISTRAL5_NANO = {
+    .name = "Mistral 5 Nano",
+    .family = DS4_MODEL_FAMILY_MISTRAL5,
+    .variant = DS4_VARIANT_MISTRAL5_NANO,
+    .n_layer = 44,
+    .n_embd = 3072,
+    .n_vocab = 262144,
+    .n_head = 16,
+    .n_head_kv = 1,
+    .n_head_dim = 256,
+    .n_value_dim = 256,
+    .n_expert = 512,
+    .n_expert_used = 10,
+    .n_expert_shared = 1,
+    .n_ff_exp = 4096,
+    .n_ff_dense = 12288,
+    .n_hc = 3,
+    .rms_eps = 1.0e-5f,
+    .expert_weight_scale = 3.16f,
+    .rope_orig_ctx = UINT64_C(262144),
+};
+
+static const ds4_shape DS4_SHAPE_MISTRAL5_FLASH = {
+    .name = "Mistral 5 Flash",
+    .family = DS4_MODEL_FAMILY_MISTRAL5,
+    .variant = DS4_VARIANT_MISTRAL5_FLASH,
+    .n_layer = 56,
+    .n_embd = 5632,
+    .n_vocab = 262144,
+    .n_head = 32,
+    .n_head_kv = 1,
+    .n_head_dim = 256,
+    .n_value_dim = 256,
+    .n_expert = 512,
+    .n_expert_used = 10,
+    .n_expert_shared = 1,
+    .n_ff_exp = 7168,
+    .n_ff_dense = 22528,
+    .n_hc = 3,
+    .rms_eps = 1.0e-5f,
+    .expert_weight_scale = 3.16f,
+    .rope_orig_ctx = UINT64_C(262144),
+};
+
+static const ds4_shape DS4_SHAPE_MISTRAL5_MINI = {
+    .name = "Mistral 5 Mini",
+    .family = DS4_MODEL_FAMILY_MISTRAL5,
+    .variant = DS4_VARIANT_MISTRAL5_MINI,
+    .n_layer = 7,
+    .n_embd = 128,
+    .n_vocab = 1024,
+    .n_head = 4,
+    .n_head_kv = 1,
+    .n_head_dim = 64,
+    .n_value_dim = 64,
+    .n_expert = 16,
+    .n_expert_used = 4,
+    .n_expert_shared = 1,
+    .n_ff_exp = 128,
+    .n_ff_dense = 256,
+    .n_hc = 3,
+    .rms_eps = 1.0e-5f,
+    .expert_weight_scale = 3.16f,
+    .rope_orig_ctx = UINT64_C(4096),
 };
 
 static ds4_shape g_ds4_shape = {
@@ -2645,6 +2720,9 @@ static const gguf_type_info gguf_types[] = {
     [28] = {"f64",      1,   8},
     [29] = {"iq1_m",  256,  56},
     [30] = {"bf16",     1,   2},
+    /* Mistral 5 MXFP4 expert weights (gguf-tools/quants.c:73; pr-1421
+     * ds4_mistral5_cuda.cuh:246): 32 values in 17 bytes. */
+    [39] = {"mxfp4",   32,  17},
     /* DeepSeek V4.1 block types, ids 40-44 in the C engine's own table
      * (core_gguf.c:89-104).  go1b/go2b are the strict 1/2-bit routed expert
      * forms; vqblob is opaque bytes (a DQVL container, shape=[nbytes]);
@@ -3158,6 +3236,15 @@ static void model_apply_host_shape(void) {
         break;
     case DS4_VARIANT_V41:
         g_ds4_shape = DS4_SHAPE_V41_FLASH;
+        break;
+    case DS4_VARIANT_MISTRAL5_NANO:
+        g_ds4_shape = DS4_SHAPE_MISTRAL5_NANO;
+        break;
+    case DS4_VARIANT_MISTRAL5_FLASH:
+        g_ds4_shape = DS4_SHAPE_MISTRAL5_FLASH;
+        break;
+    case DS4_VARIANT_MISTRAL5_MINI:
+        g_ds4_shape = DS4_SHAPE_MISTRAL5_MINI;
         break;
     default:
         ds4_die("unsupported");
@@ -5702,6 +5789,38 @@ typedef struct {
     ds4_tensor *engram_q;
     ds4_tensor *engram_k;
     ds4_tensor *ffn_exps_vq;
+    /* Mistral 5 (Nano / Flash / Mini), pr-1421 ds4.c:5181-5254. */
+    ds4_tensor *m5_attn_read;
+    ds4_tensor *m5_attn_write;
+    ds4_tensor *m5_attn_retain;
+    ds4_tensor *m5_ffn_read;
+    ds4_tensor *m5_ffn_write;
+    ds4_tensor *m5_ffn_retain;
+    ds4_tensor *m5_gdp_q;
+    ds4_tensor *m5_gdp_k;
+    ds4_tensor *m5_gdp_v;
+    ds4_tensor *m5_gdp_decay;
+    ds4_tensor *m5_gdp_beta;
+    ds4_tensor *m5_gdp_gate;
+    ds4_tensor *m5_gdp_out;
+    ds4_tensor *m5_gdp_q_conv;
+    ds4_tensor *m5_gdp_k_conv;
+    ds4_tensor *m5_gdp_v_conv;
+    ds4_tensor *m5_gdp_a_log;
+    ds4_tensor *m5_gdp_dt_bias;
+    ds4_tensor *m5_gdp_o_norm;
+    ds4_tensor *m5_moe_sc_read;
+    ds4_tensor *m5_moe_sc_norm;
+    ds4_tensor *m5_moe_down_proj;
+    ds4_tensor *m5_moe_up_norm;
+    ds4_tensor *m5_moe_up_proj;
+    ds4_tensor *m5_idx_q_norm;
+    ds4_tensor *m5_idx_q_norm_bias;
+    ds4_tensor *m5_idx_wq_b;
+    ds4_tensor *m5_idx_wk;
+    ds4_tensor *m5_idx_k_norm;
+    ds4_tensor *m5_idx_k_norm_bias;
+    ds4_tensor *m5_idx_weights;
 } ds4_layer_weights;
 
 /* Source-interleaved Inkling weights have distinct dense/routed/shared
@@ -5921,6 +6040,38 @@ typedef struct {
     ds4_tensor *output_hc_scale;
     ds4_tensor *output_norm;
     ds4_tensor *output;
+    /* Mistral 5 wide-residual readout and optional embedded MTP predictor
+     * (pr-1421 ds4.c:5205-5254). */
+    ds4_tensor *output_wide_read;
+    ds4_tensor *m5_mtp_enorm;
+    ds4_tensor *m5_mtp_hnorm;
+    ds4_tensor *m5_mtp_eh_proj;
+    ds4_tensor *m5_mtp_attn_norm;
+    ds4_tensor *m5_mtp_attn_q;
+    ds4_tensor *m5_mtp_attn_k;
+    ds4_tensor *m5_mtp_attn_v;
+    ds4_tensor *m5_mtp_attn_output;
+    ds4_tensor *m5_mtp_idx_q_norm;
+    ds4_tensor *m5_mtp_idx_q_norm_bias;
+    ds4_tensor *m5_mtp_idx_wq_b;
+    ds4_tensor *m5_mtp_idx_wk;
+    ds4_tensor *m5_mtp_idx_k_norm;
+    ds4_tensor *m5_mtp_idx_k_norm_bias;
+    ds4_tensor *m5_mtp_idx_weights;
+    ds4_tensor *m5_mtp_ffn_norm;
+    ds4_tensor *m5_mtp_moe_sc_norm;
+    ds4_tensor *m5_mtp_ffn_up;
+    ds4_tensor *m5_mtp_ffn_down;
+    ds4_tensor *m5_mtp_gate_inp;
+    ds4_tensor *m5_mtp_exp_probs_b;
+    ds4_tensor *m5_mtp_moe_down_proj;
+    ds4_tensor *m5_mtp_moe_up_norm;
+    ds4_tensor *m5_mtp_moe_up_proj;
+    ds4_tensor *m5_mtp_up_exps;
+    ds4_tensor *m5_mtp_down_exps;
+    ds4_tensor *m5_mtp_up_shexp;
+    ds4_tensor *m5_mtp_down_shexp;
+    ds4_tensor *m5_mtp_shared_head_norm;
     ds4_layer_weights layer[DS4_MAX_LAYER];
     ds4_glmvq_experts *glmvq; /* Allocated only for the named GVQ1 family. */
     ds4_ling31_experts *ling31; /* Ling-3.1 VQ layers 4-72; glmvq_gpu is its plan. */
@@ -6339,6 +6490,8 @@ static void tensor_expect_routed_expert(
 static bool weights_have_output_head(const ds4_weights *w) {
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP)
         return w && w->output;
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MISTRAL5)
+        return w && w->output_wide_read && w->output_norm && w->output;
     if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK4) {
         return w && w->output_norm && w->output;
     }
@@ -6353,6 +6506,8 @@ static bool weights_have_output_head(const ds4_weights *w) {
 static bool weights_have_partial_output_head(const ds4_weights *w) {
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4EXP)
         return w && w->output;
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MISTRAL5)
+        return w && (w->output_wide_read || w->output_norm || w->output);
     if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK4) {
         return w && (w->output_norm || w->output);
     }
@@ -7468,11 +7623,24 @@ static void weights_validate_qwen35_layout(const ds4_weights *w) {
     }
 }
 
+/* Defined in ds4_mistral5_bind.inc, included after the config helpers below
+ * because the config validator uses them. */
+static void weights_validate_mistral5_layout(
+        const ds4_weights *w,
+        uint32_t layer_start,
+        uint32_t layer_end,
+        bool require_token_embd,
+        bool require_output);
+
 /* Verify every tensor type and dimension used by the selected specialized
  * pipeline. After this succeeds, inference code can rely on fixed constants. */
 static void weights_validate_layout(
         const ds4_weights *w,
         const ds4_model   *m) {
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MISTRAL5) {
+        weights_validate_mistral5_layout(w, 0, DS4_N_LAYER - 1u, true, true);
+        return;
+    }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN35) {
         weights_validate_qwen35_layout(w);
         return;
@@ -9462,6 +9630,12 @@ static void config_validate_qwen4exp_model(const ds4_model *m) {
     }
 }
 
+#include "ds4_mistral5_bind.inc"
+#include "ds4_mistral5_ref.inc"
+#ifndef DS4_NO_GPU
+#include "ds4_mistral5_graph.inc"
+#endif
+
 static void config_validate_model(const ds4_model *m) {
     ds4_str arch = {0};
     if (!model_get_string(m, "general.architecture", &arch) ||
@@ -9499,6 +9673,10 @@ static void config_validate_model(const ds4_model *m) {
     }
     if (ds4_streq(arch, "qwen35")) {
         config_validate_qwen35_model(m);
+        return;
+    }
+    if (ds4_streq(arch, "mistral5")) {
+        config_validate_mistral5_model(m);
         return;
     }
     fprintf(stderr, "ds4: unsupported GGUF architecture: %.*s\n",
@@ -10784,6 +10962,11 @@ static void weights_bind(
 
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM53) {
         weights_bind_glm53(w, m);
+        return;
+    }
+
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MISTRAL5) {
+        weights_bind_mistral5(w, m);
         return;
     }
 
@@ -37530,10 +37713,125 @@ static bool gemma4_session_fit(const ds4_engine *e, uint32_t ctx, uint32_t cap,
 /* Defined next to the session allocator (ds4_gemma4_mtp.inc for the runtime). */
 static uint64_t gemma4_session_bytes(const ds4_engine *e, uint32_t ctx, uint32_t cap);
 
+/* Prefill chunk for the Mistral 5 device graph (pr-1421 ds4.c:81305-81318):
+ * the DSA score buffer [cap * ctx] stays under 128 MiB and the chunk never
+ * exceeds the context. DS4_MISTRAL5_PREFILL_CHUNK overrides the 512 default. */
+static DS4_MAYBE_UNUSED uint32_t m5_prefill_cap_for_ctx(uint32_t ctx) {
+    uint32_t cap = 512u;
+    const char *env = getenv("DS4_MISTRAL5_PREFILL_CHUNK");
+    if (env && env[0]) {
+        char *end = NULL;
+        errno = 0;
+        const unsigned long parsed = strtoul(env, &end, 10);
+        if (!errno && end != env && *end == '\0' && parsed > 0 && parsed < 1000000u) {
+            cap = (uint32_t)parsed;
+        }
+    }
+    if (g_ds4_m5.dsa_n_head > 0 && ctx > 0) {
+        uint32_t dsa_cap = (uint32_t)((128u * 1024u * 1024u) / ((uint64_t)ctx * sizeof(float)));
+        if (dsa_cap < 64u) dsa_cap = 64u;
+        if (cap > dsa_cap) cap = dsa_cap;
+    }
+    if (ctx > 0 && cap > ctx) cap = ctx;
+    if (cap == 0) cap = 1u;
+    return cap;
+}
+
+/* Mirror of m5_graph_alloc's tensor bytes (ds4_mistral5_graph.inc): KV and
+ * index caches plus the prefill scratch and MTP buffers. Used by the session
+ * graph fit quote; the generic metal_graph estimator is not valid for this
+ * family and must not be entered. */
+static ds4_context_memory m5_context_memory_estimate(const ds4_weights *w,
+                                                     uint32_t ctx,
+                                                     uint32_t prefill_chunk,
+                                                     bool kv_nvfp4) {
+    ds4_context_memory m = {0};
+    if (ctx == 0) ctx = 1u;
+    uint32_t T = prefill_chunk ? prefill_chunk : 512u;
+    if (T > ctx) T = ctx;
+    const bool mtp = DS4_N_NEXTN_PREDICT > 0;
+    const uint64_t E = DS4_N_EMBD, V = DS4_N_VOCAB;
+    const uint64_t WR = g_ds4_m5.wide_residual_count;
+    const uint64_t Q_DIM = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
+    const uint64_t KV_DIM = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
+    const uint64_t QK_DIM = (uint64_t)g_ds4_m5.gdp_qk_head * g_ds4_m5.gdp_qk_head_dim;
+    const uint64_t V_DIM = (uint64_t)g_ds4_m5.gdp_v_head * g_ds4_m5.gdp_v_head_dim;
+    const uint64_t NH = g_ds4_m5.gdp_num_householder;
+    const uint64_t HT = g_ds4_m5.gdp_conv_kernel > 1u ? (uint64_t)(g_ds4_m5.gdp_conv_kernel - 1u) : 1u;
+    const uint64_t LD = g_ds4_m5.expert_latent_dim;
+    const uint64_t FE = DS4_N_FF_EXP, FD = DS4_N_FF_DENSE;
+    const uint64_t NE = DS4_N_EXPERT, K = DS4_N_EXPERT_USED;
+    const uint64_t MAX_Q = Q_DIM > QK_DIM ? Q_DIM : QK_DIM;
+    const uint64_t MAX_K = KV_DIM > NH * QK_DIM ? KV_DIM : NH * QK_DIM;
+    const uint64_t MAX_V = KV_DIM > NH * V_DIM ? KV_DIM : NH * V_DIM;
+    const uint64_t MAX_O = Q_DIM > V_DIM ? Q_DIM : V_DIM;
+    const uint64_t MAX_FF = FD > FE ? FD : FE;
+    const uint64_t ID = g_ds4_m5.dsa_head_dim;
+    const uint64_t ID_PAD = ID ? ((ID + 63u) / 64u) * 64u : 0u;
+    const uint64_t kv_row = kv_nvfp4 ? (KV_DIM / 64u) * 36u : KV_DIM * sizeof(float);
+    const uint64_t idx_row = g_ds4_m5.dsa_n_head > 0
+        ? (kv_nvfp4 ? (ID_PAD / 64u) * 36u : ID * sizeof(float)) : 0u;
+    uint32_t n_attn = 0, n_gdp = 0;
+    for (uint32_t il = 0; il < g_ds4_m5.n_blocks; il++) {
+        if (ds4_m5_is_attn(il)) n_attn++;
+        else if (ds4_m5_is_gdp(il)) n_gdp++;
+    }
+    m.prefill_cap = T;
+    m.raw_cap = ctx;
+    m.comp_cap = ctx;
+    const uint64_t mtp_kv = mtp && (!w || w->m5_mtp_attn_q)
+        ? 2u * (uint64_t)ctx * kv_row : 0u;
+    const uint64_t mtp_idx = mtp && g_ds4_m5.dsa_n_head > 0 &&
+        (!w || w->m5_mtp_idx_wq_b)
+        ? (uint64_t)ctx * idx_row : 0u;
+    m.raw_bytes = (uint64_t)n_attn * 2u * ctx * kv_row +
+                  (g_ds4_m5.dsa_n_head > 0 ? (uint64_t)n_attn * ctx * idx_row : 0u) +
+                  mtp_kv + mtp_idx;
+    const uint64_t gdp_one = (uint64_t)g_ds4_m5.gdp_v_head *
+        g_ds4_m5.gdp_qk_head_dim * g_ds4_m5.gdp_v_head_dim +
+        HT * (QK_DIM + NH * QK_DIM + NH * V_DIM);
+    m.compressed_bytes = (uint64_t)n_gdp * gdp_one * (mtp ? 2u : 1u) * sizeof(float);
+    uint64_t scratch = 0;
+#define M5_ADD(_n) do { scratch += (uint64_t)(_n) * sizeof(float); } while (0)
+#define M5_ADD_I32(_n) do { scratch += (uint64_t)(_n) * sizeof(int32_t); } while (0)
+    M5_ADD_I32(T);
+    M5_ADD(T * WR * E); M5_ADD(T * WR * E); M5_ADD(T * E); M5_ADD(T * E);
+    M5_ADD(T * E); M5_ADD(T * E); M5_ADD(T * MAX_Q); M5_ADD(T * MAX_K);
+    M5_ADD(T * MAX_V); M5_ADD(T * QK_DIM); M5_ADD(T * NH * QK_DIM);
+    M5_ADD(T * NH * V_DIM); M5_ADD(T * g_ds4_m5.gdp_v_head);
+    M5_ADD(T * NH * g_ds4_m5.gdp_v_head); M5_ADD(T * V_DIM); M5_ADD(T * MAX_O);
+    M5_ADD(T * V_DIM); M5_ADD(T * MAX_FF); M5_ADD(T * NE);
+    M5_ADD_I32(T * K); M5_ADD(T * K); M5_ADD_I32(T * K); M5_ADD(T * K);
+    M5_ADD(T * LD); M5_ADD(T * LD); M5_ADD(T * LD); M5_ADD(T * K * FE);
+    const uint64_t logit_rows = mtp && 2u > 1u ? 2u : 1u;
+    M5_ADD(logit_rows * V);
+    M5_ADD_I32(logit_rows < 2u ? 2u : logit_rows);
+    M5_ADD_I32(1);
+    if (g_ds4_m5.dsa_n_head > 0) {
+        M5_ADD(T * E); M5_ADD(T * g_ds4_m5.dsa_n_head * ID); M5_ADD(T * ID);
+        M5_ADD(T * g_ds4_m5.dsa_n_head); M5_ADD(T * ctx);
+        M5_ADD_I32(T * g_ds4_m5.dsa_top_k);
+        if (kv_nvfp4) M5_ADD(T * ID);
+    }
+    if (mtp) {
+        M5_ADD(2u * E); M5_ADD(E); M5_ADD(2u * E); M5_ADD(E); M5_ADD(E);
+        M5_ADD(FD); M5_ADD(E); M5_ADD(V);
+    }
+#undef M5_ADD
+#undef M5_ADD_I32
+    m.scratch_bytes = scratch;
+    m.total_bytes = m.raw_bytes + m.compressed_bytes + m.scratch_bytes;
+    return m;
+}
+
 ds4_context_memory ds4_context_memory_estimate(ds4_backend backend, int ctx_size) {
     ds4_context_memory m = {0};
     uint32_t ctx = ctx_size > 0 ? (uint32_t)ctx_size : 1u;
 
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MISTRAL5) {
+        return ctx_size > 0 ? m5_context_memory_estimate(
+            NULL, ctx, m5_prefill_cap_for_ctx(ctx), false) : m;
+    }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_IQUEST) {
         return backend == DS4_BACKEND_CUDA && ctx_size > 0 ? iquest_memory(ctx, iquest_prefill_cap(ctx)) : m;
     }
@@ -38094,6 +38392,9 @@ struct ds4_engine {
     bool metal_ready;
     bool mtp_ready;
     bool glm53_mtp;
+    bool m5_mtp;
+    int kv_cache_type_k;
+    int kv_cache_type_v;
     bool mimo2_dflash;
     bool dspark_ready;
     bool drafter_shared;
@@ -45991,6 +46292,11 @@ static int generate_metal_graph_raw_swa(
 ds4_context_memory ds4_context_memory_estimate(ds4_backend backend, int ctx_size) {
     (void)backend;
     ds4_context_memory m = {0};
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MISTRAL5) {
+        const uint32_t ctx = ctx_size > 0 ? (uint32_t)ctx_size : 1u;
+        return ctx_size > 0 ? m5_context_memory_estimate(
+            NULL, ctx, m5_prefill_cap_for_ctx(ctx), false) : m;
+    }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_IQUEST) {
         const unsigned ctx = ctx_size > 0 ? (unsigned)ctx_size : 0;
         return iquest_memory(ctx, iquest_prefill_cap(ctx));
@@ -48662,6 +48968,18 @@ struct ds4_session {
     uint32_t qwen35_ref_pos;   /* positions the CPU reference state consumed */
     ds4_kv_cache cpu_cache;
     ds4_cpu_decode_scratch cpu_scratch;
+    /* Mistral 5 stateful reference (CPU) and device graph (CUDA, added by
+     * Phase 3); the two are never live together. */
+    struct ds4_m5_ref_state m5_state;
+    bool m5_state_ready;
+    bool m5_argmax_valid;
+    int m5_argmax_tok;
+    uint64_t m5_mtp_cycles;
+    uint64_t m5_mtp_accepted;
+#ifndef DS4_NO_GPU
+    ds4_m5_gpu_graph m5_graph;
+    bool m5_graph_ready;
+#endif
     token_vec checkpoint;
     float *logits;
     float *mtp_logits;
@@ -55310,8 +55628,9 @@ int ds4_engine_routed_quant_bits(ds4_engine *e) {
 }
 
 bool ds4_engine_has_mtp(ds4_engine *e) {
-    if (!e || e->backend == DS4_BACKEND_CPU ||
-        e->distributed.role != DS4_DISTRIBUTED_NONE) return false;
+    if (!e || e->distributed.role != DS4_DISTRIBUTED_NONE) return false;
+    if (ds4_model_is_mistral5()) { return e->m5_mtp; }
+    if (e->backend == DS4_BACKEND_CPU) return false;
     if (ds4_model_is_glm()) { return e->glm53_mtp; }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ) {
         return e->weights.xing && e->weights.xing->mtp && !getenv("DS4_MTP_SPEC_DISABLE");
@@ -55355,6 +55674,7 @@ bool ds4_engine_has_mtp(ds4_engine *e) {
 
 int ds4_engine_mtp_draft_tokens(ds4_engine *e) {
     if (!ds4_engine_has_mtp(e)) return 0;
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MISTRAL5) return 1;
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DOTS3_NOTE) {
         return e->mtp_draft_tokens < 3 ? e->mtp_draft_tokens : 3;
     }
@@ -56611,6 +56931,9 @@ static int ds4_session_eval_speculative_batch_first3(
 #endif
 
 uint64_t ds4_session_payload_bytes(ds4_session *s) {
+    /* Mistral 5 has no session payload/snapshot yet; keep the generic
+     * DeepSeek KV layout from reading uninitialized graph/cache fields. */
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MISTRAL5) return 0;
 #ifndef DS4_NO_GPU
     if (ds4_session_is_gemma4(s)) {
         return s->checkpoint_valid && s->gemma4_graph_ready && s->gemma4_graph
@@ -56864,6 +57187,11 @@ int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
 }
 
 int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MISTRAL5) {
+        payload_set_err(err, errlen,
+                        "Mistral 5 session snapshots are not implemented yet");
+        return 1;
+    }
 #ifndef DS4_NO_GPU
     if (ds4_session_is_xing(s)) {
         return xing_payload_save(s->xing, s->checkpoint.v, s->checkpoint_valid ? (uint32_t)s->checkpoint.len : 0,
@@ -57414,6 +57742,12 @@ static int session_solar_load_payload(ds4_session *s,
 int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen) {
     if (!s || !fp) {
         payload_set_err(err, errlen, "invalid session payload load");
+        return 1;
+    }
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MISTRAL5) {
+        s->generation++;
+        payload_set_err(err, errlen,
+                        "Mistral 5 session snapshots are not implemented yet");
         return 1;
     }
 #ifndef DS4_NO_GPU
@@ -61469,6 +61803,13 @@ static uint32_t qwen4exp_graph_prefill_cap_for_context(uint32_t ctx_size);
  * rows BOUNDED. */
 uint64_t ds4_engine_session_graph_bytes_estimate(ds4_engine *e, int ctx) {
     if (!e || ctx <= 0) return 0;
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MISTRAL5) {
+        const uint32_t ctx_u = (uint32_t)ctx;
+        if (ctx_u > g_ds4_shape.rope_orig_ctx) return 0;
+        const bool kv_nvfp4 = e->kv_cache_type_k == DS4_KV_CACHE_TYPE_NVFP4;
+        return m5_context_memory_estimate(&e->weights, ctx_u,
+            m5_prefill_cap_for_ctx(ctx_u), kv_nvfp4).total_bytes;
+    }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_IQUEST) {
         return e->backend == DS4_BACKEND_CUDA ? iquest_memory((unsigned)ctx, iquest_prefill_cap((unsigned)ctx)).total_bytes : 0;
     }
@@ -74276,6 +74617,19 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
     e->mtp_draft_tokens = opt->mtp_draft_tokens > 0 ? opt->mtp_draft_tokens : 1;
     if (e->mtp_draft_tokens > 16) e->mtp_draft_tokens = 16;
     e->mtp_margin = opt->mtp_margin >= 0.0f ? opt->mtp_margin : 3.0f;
+    e->kv_cache_type_k = opt->kv_cache_type_k;
+    e->kv_cache_type_v = opt->kv_cache_type_v;
+    if ((e->kv_cache_type_k != DS4_KV_CACHE_TYPE_F32 &&
+         e->kv_cache_type_k != DS4_KV_CACHE_TYPE_NVFP4) ||
+        (e->kv_cache_type_v != DS4_KV_CACHE_TYPE_F32 &&
+         e->kv_cache_type_v != DS4_KV_CACHE_TYPE_NVFP4) ||
+        e->kv_cache_type_k != e->kv_cache_type_v) {
+        fprintf(stderr, "ds4: unsupported KV cache type combination "
+                        "(use f32/f32 or nvfp4/nvfp4; mixed K/V types are unsupported)\n");
+        free(e);
+        *out = NULL;
+        return 1;
+    }
     if ((opt->directional_steering_attn != 0.0f || opt->directional_steering_ffn != 0.0f) &&
         (!opt->directional_steering_file || !opt->directional_steering_file[0]))
     {
@@ -74330,6 +74684,11 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
         if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN35) {
             config_apply_qwen35_runtime(&e->model);
         }
+        if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MISTRAL5) {
+            /* Mistral 5's runtime cfg (hybrid pattern, GDP, DSA, routing)
+             * comes from GGUF metadata; the host shape fixes the geometry. */
+            config_validate_mistral5_model(&e->model);
+        }
     } else {
         config_validate_model(&e->model);
     }
@@ -74344,6 +74703,33 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
         ds4_engine_close(e);
         *out = NULL;
         return 1;
+    }
+    if (e->kv_cache_type_k == DS4_KV_CACHE_TYPE_NVFP4) {
+        if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_MISTRAL5) {
+            fprintf(stderr, "ds4: NVFP4 KV cache is only supported for Mistral 5\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        if (e->backend == DS4_BACKEND_METAL) {
+            fprintf(stderr, "ds4: NVFP4 KV cache is not supported on the Metal backend\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        if (DS4_N_HEAD_KV != 1u || (DS4_N_HEAD_DIM % 64u) != 0u) {
+            fprintf(stderr, "ds4: Mistral 5 NVFP4 KV cache requires head_count_kv=1 "
+                            "and a key_length multiple of 64\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        if (load_slice || opt->distributed.role != DS4_DISTRIBUTED_NONE) {
+            fprintf(stderr, "ds4: Mistral 5 NVFP4 KV cache requires one full model\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
     }
     if (opt->ssd_streaming &&
         ((DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_GLM53 &&
@@ -74576,6 +74962,15 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             ? "DS4_GLMVQ_MTP" : "DS4_GLM53_MTP");
         e->glm53_mtp = e->backend == DS4_BACKEND_CUDA &&
             (e->mtp_draft_tokens > 1 || (enable && !strcmp(enable, "1"))) &&
+            !(disable && disable[0] == '1' && disable[1] == '\0');
+    }
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MISTRAL5) {
+        const char *disable = getenv("DS4_MTP_SPEC_DISABLE");
+        const char *enable = getenv("DS4_MISTRAL5_MTP");
+        e->m5_mtp = DS4_N_NEXTN_PREDICT > 0 &&
+            (e->backend == DS4_BACKEND_CUDA || e->backend == DS4_BACKEND_CPU) &&
+            (opt->mtp_requested || e->mtp_draft_tokens > 1 ||
+             (enable && !strcmp(enable, "1"))) &&
             !(disable && disable[0] == '1' && disable[1] == '\0');
     }
     /* Host tables describe the base GGUF only.  MTP/DSpark sibling
@@ -75497,6 +75892,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
                     DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_AXK2_VQ ||
                     DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERNIE55_VQ || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_XING41_VQ ||
                     DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_K2H_VQ ||
+                    DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MISTRAL5 ||
                     DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_HY4 ||
                     DS4_MODEL_VARIANT == DS4_VARIANT_MIMO26_FLASH_VQ;
                 const int nu = ds4_units_compile(tin, n, &up, units);
@@ -75914,6 +76310,15 @@ int ds4_engine_n_hc(ds4_engine *e) {
     return (int)DS4_N_HC;
 }
 
+#ifdef DS4_NO_GPU
+/* CPU build: ds4_inkling2_graph.inc is GPU-only, but the batch gate and the
+ * session-fit helpers below still reference its drafting predicate. */
+static bool inkling2_drafting(const ds4_engine *e) {
+    (void)e;
+    return false;
+}
+#endif
+
 bool ds4_engine_supports_batching(ds4_engine *e) {
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_IQUEST || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LING31_VQ) {
         return e && e->backend == DS4_BACKEND_CUDA;
@@ -75955,7 +76360,8 @@ bool ds4_engine_supports_batching(ds4_engine *e) {
         return e->backend == DS4_BACKEND_CUDA && !e->mimo2_dflash;
     }
     /* Unimplemented bank families must never enter the DeepSeek slab body. */
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING) {
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING ||
+        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MISTRAL5) {
         return false;
     }
     /* Gemma-4's banked lane (ds4_gemma4_batch.inc): banks own their KV caches
@@ -75993,6 +76399,21 @@ bool ds4_engine_supports_batching(ds4_engine *e) {
 int ds4_engine_model_id(ds4_engine *e) {
     (void)e;
     return (int)DS4_MODEL_VARIANT;
+}
+
+bool ds4_engine_is_mistral5(ds4_engine *e) {
+    (void)e;
+    return ds4_model_is_mistral5();
+}
+
+const char *ds4_engine_mistral5_model_id(ds4_engine *e) {
+    (void)e;
+    switch (DS4_MODEL_VARIANT) {
+    case DS4_VARIANT_MISTRAL5_NANO:  return "mistral-5-nano";
+    case DS4_VARIANT_MISTRAL5_FLASH: return "mistral-5-flash";
+    case DS4_VARIANT_MISTRAL5_MINI:  return "mistral-5-mini";
+    default:                         return "mistral-5";
+    }
 }
 
 #ifndef DS4_NO_GPU
@@ -77419,6 +77840,19 @@ int ds4_engine_session_graph_fit_quote(ds4_engine *e, int ctx_size,
         q->fail_open = q->fits;
         return q->fits;
     }
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MISTRAL5) {
+        const uint32_t ctx = (uint32_t)ctx_size;
+        if (ctx > g_ds4_shape.rope_orig_ctx) return 0;
+        if (e->backend != DS4_BACKEND_CUDA) {
+            q->fits = 1;
+            q->fail_open = 1;
+            return 1;
+        }
+        const bool kv_nvfp4 = e->kv_cache_type_k == DS4_KV_CACHE_TYPE_NVFP4;
+        const uint64_t bytes = m5_context_memory_estimate(
+            &e->weights, ctx, m5_prefill_cap_for_ctx(ctx), kv_nvfp4).total_bytes;
+        return session_cuda_fit_bytes(e, bytes, q) ? 1 : 0;
+    }
     if (e->backend == DS4_BACKEND_CPU) {
         q->fits = 1;
         q->fail_open = 1;
@@ -77898,6 +78332,33 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         *out = s;
         return 0;
     }
+#ifndef DS4_NO_GPU
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MISTRAL5 &&
+        e->backend == DS4_BACKEND_CUDA) {
+        if ((uint32_t)ctx_size > g_ds4_shape.rope_orig_ctx ||
+            !e->metal_ready || e->distributed.role != DS4_DISTRIBUTED_NONE) {
+            return 1;
+        }
+        ds4_session *s = xcalloc(1, sizeof(*s));
+        s->engine = e;
+        s->ctx_size = ctx_size;
+        s->generation = 1u;
+        const uint32_t cap = m5_prefill_cap_for_ctx((uint32_t)ctx_size);
+        const bool kv_nvfp4 = e->kv_cache_type_k == DS4_KV_CACHE_TYPE_NVFP4;
+        if (!m5_graph_alloc(&s->m5_graph, &e->model, &e->weights,
+                            (uint32_t)ctx_size, cap, 1u,
+                            false, 0u, 0u, kv_nvfp4)) {
+            /* SSD expert streaming is not wired in this tree (Phase 5). */
+            free(s);
+            return 1;
+        }
+        s->m5_graph_ready = true;
+        s->prefill_cap = (int)s->m5_graph.cap_tokens;
+        s->logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->logits[0]));
+        *out = s;
+        return 0;
+    }
+#endif
     if (e->backend == DS4_BACKEND_CPU) {
         if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_SOLAR_OPEN2 ||
             DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_EXAONE_MOE) {
@@ -77916,8 +78377,14 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         s->ctx_size = ctx_size;
         s->generation = 1u;   /* Inc 5a: 0 is reserved for "no session" */
         s->prefill_cap = ds4_default_prefill_cap_for_prompt(ctx_size);
-        kv_cache_init(&s->cpu_cache, (uint32_t)ctx_size, 0);
-        cpu_decode_scratch_init(&s->cpu_scratch, (uint32_t)ctx_size);
+        if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_MISTRAL5) {
+            mistral5_ref_state_init_kv(&s->m5_state, (uint32_t)ctx_size,
+                                       e->kv_cache_type_k == DS4_KV_CACHE_TYPE_NVFP4);
+            s->m5_state_ready = true;
+        } else {
+            kv_cache_init(&s->cpu_cache, (uint32_t)ctx_size, 0);
+            cpu_decode_scratch_init(&s->cpu_scratch, (uint32_t)ctx_size);
+        }
         s->logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->logits[0]));
         *out = s;
         return 0;
@@ -78012,14 +78479,21 @@ void ds4_session_free(ds4_session *s) {
         s->qwen35_ref = NULL;
     }
     if (ds4_session_is_cpu(s)) {
-        kv_cache_free(&s->cpu_cache);
-        cpu_decode_scratch_free(&s->cpu_scratch);
+        if (s->m5_state_ready) {
+            mistral5_ref_state_free(&s->m5_state);
+            s->m5_state_ready = false;
+        } else {
+            kv_cache_free(&s->cpu_cache);
+            cpu_decode_scratch_free(&s->cpu_scratch);
+        }
     }
 #ifndef DS4_NO_GPU
     else {
         ds4_gpu_tensor_free(s->rewind.slab);
         memset(&s->rewind, 0, sizeof(s->rewind));
-        if (ds4_session_is_iquest(s)) {
+        if (s->m5_graph_ready) {
+            m5_graph_free(&s->m5_graph); s->m5_graph_ready = false;
+        } else if (ds4_session_is_iquest(s)) {
             iquest_graph_free(&s->iquest_graph); s->iquest_graph_ready = false;
             ds4_gov_publish_use(DS4_GOVC_SERIAL_SESSION, 0, 0);
         } else if (ds4_session_is_ling31(s)) {
@@ -79895,12 +80369,53 @@ int ds4_session_sync_keep(ds4_session *s, const int *tokens, int n_tokens) {
     return -1;
 }
 
+#ifndef DS4_NO_GPU
+static int m5_session_sync(ds4_session *s, const ds4_tokens *prompt,
+                           char *err, size_t errlen) {
+    if (!s || !prompt || !s->m5_graph_ready) {
+        snprintf(err, errlen, "Mistral 5 graph is not initialized");
+        return 1;
+    }
+    ds4_engine *e = s->engine;
+    s->m5_argmax_valid = false;
+    if (!s->checkpoint_valid ||
+        s->m5_graph.pos != (uint32_t)s->checkpoint.len ||
+        !ds4_tokens_starts_with(prompt, &s->checkpoint)) {
+        s->generation++;
+        m5_graph_reset(&s->m5_graph);
+        s->checkpoint.len = 0;
+        s->checkpoint_valid = false;
+    }
+    for (int i = s->checkpoint.len; i < prompt->len;) {
+        const uint32_t rem = (uint32_t)(prompt->len - i);
+        const uint32_t step = rem < s->m5_graph.cap_tokens ? rem : s->m5_graph.cap_tokens;
+        const bool last = (i + (int)step == prompt->len);
+        if (!m5_graph_forward_tokens(&s->m5_graph, &e->model, &e->weights,
+                                     prompt->v + i, step, false,
+                                     last ? s->logits : NULL)) {
+            s->checkpoint_valid = false;
+            s->generation++;
+            snprintf(err, errlen, "Mistral 5 prefill failed at token %d", i);
+            return 1;
+        }
+        for (uint32_t j = 0; j < step; j++) {
+            token_vec_push(&s->checkpoint, prompt->v[i + (int)j]);
+        }
+        i += (int)step;
+        if (s->progress) s->progress(s->progress_ud, "prefill_chunk", i, prompt->len);
+    }
+    s->checkpoint_valid = true;
+    return 0;
+}
+#endif
+
 int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t errlen) {
     if (!s || !prompt || prompt->len <= 0 || prompt->len > s->ctx_size) {
         snprintf(err, errlen, "prompt exceeds context");
         return 1;
     }
 #ifndef DS4_NO_GPU
+    if (s->m5_graph_ready) { return m5_session_sync(s, prompt, err, errlen); }
     if (ds4_session_is_iquest(s)) { return iquest_session_sync(s, prompt, err, errlen); }
     if (ds4_session_is_ling31(s)) { return ling31_session_sync(s, prompt, NULL, err, errlen); }
     if (ds4_session_is_gemma4(s)) { return gemma4_session_sync(s, prompt, err, errlen); }
@@ -80108,6 +80623,35 @@ int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
     }
     if (ds4_session_is_cpu(s)) {
         ds4_engine *e = s->engine;
+        if (s->m5_state_ready) {
+            s->mtp_draft_valid = false;
+            if (s->checkpoint_valid &&
+                prompt->len >= s->checkpoint.len &&
+                ds4_tokens_starts_with(prompt, &s->checkpoint))
+            {
+                for (int i = s->checkpoint.len; i < prompt->len; i++) {
+                    mistral5_ref_forward_token(&e->model, &e->weights, &s->m5_state,
+                                               prompt->v[i], (uint32_t)i,
+                                               i + 1 == prompt->len ? s->logits : NULL);
+                    token_vec_push(&s->checkpoint, prompt->v[i]);
+                    if (s->progress) s->progress(s->progress_ud, "prefill_chunk", i + 1, prompt->len);
+                }
+                s->checkpoint_valid = true;
+                return 0;
+            }
+            s->generation++;
+            mistral5_ref_state_reset(&s->m5_state);
+            for (int i = 0; i < prompt->len; i++) {
+                mistral5_ref_forward_token(&e->model, &e->weights, &s->m5_state,
+                                           prompt->v[i], (uint32_t)i,
+                                           i + 1 == prompt->len ? s->logits : NULL);
+                if (s->progress) s->progress(s->progress_ud, "prefill_chunk", i + 1, prompt->len);
+            }
+            ds4_tokens_copy(&s->checkpoint, prompt);
+            s->checkpoint_valid = true;
+            s->mtp_draft_valid = false;
+            return 0;
+        }
         if (s->checkpoint_valid &&
             prompt->len >= s->checkpoint.len &&
             ds4_tokens_starts_with(prompt, &s->checkpoint))
@@ -81004,6 +81548,24 @@ static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
         return 1;
     }
 #ifndef DS4_NO_GPU
+    if (s->m5_graph_ready) {
+        ds4_engine *e = s->engine;
+        s->m5_argmax_valid = false;
+        if ((!s->checkpoint_valid && s->checkpoint.len != 0) ||
+            s->m5_graph.pos != (uint32_t)s->checkpoint.len ||
+            !m5_graph_forward_tokens(&s->m5_graph, &e->model, &e->weights,
+                                     &token, 1u, false, s->logits)) {
+            s->checkpoint_valid = false;
+            s->generation++;
+            if (errlen) snprintf(err, errlen, "Mistral 5 decode failed at position %d", s->checkpoint.len);
+            return 1;
+        }
+        token_vec_push(&s->checkpoint, token);
+        s->checkpoint_valid = true;
+        s->mtp_draft_valid = false;
+        (void)probe_mtp;
+        return 0;
+    }
     if (ds4_session_is_iquest(s)) { return iquest_session_eval(s, token, err, errlen); }
     if (ds4_session_is_ling31(s)) { return ling31_session_eval(s, token, err, errlen); }
     if (ds4_session_is_gemma4(s)) { return gemma4_session_eval(s, token, err, errlen); }
@@ -81061,6 +81623,15 @@ static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
     }
     if (ds4_session_is_cpu(s)) {
         ds4_engine *e = s->engine;
+        if (s->m5_state_ready) {
+            mistral5_ref_forward_token(&e->model, &e->weights, &s->m5_state,
+                                       token, (uint32_t)s->checkpoint.len, s->logits);
+            token_vec_push(&s->checkpoint, token);
+            s->checkpoint_valid = true;
+            s->mtp_draft_valid = false;
+            (void)probe_mtp;
+            return 0;
+        }
         forward_token_raw_swa_cpu_decode_scratch(s->logits,
                                                  &e->model,
                                                  &e->weights,
@@ -81680,6 +82251,183 @@ static int ds4_session_eval_qwen_mtp(
  *    prefix and rolling back speculative Metal state on miss;
  * 4. fall back to ordinary one-token decode if the fast verifier cannot prove
  *    the target stream. */
+/* Mistral 5 embedded MTP: one draft probe and a two-row target verify.
+ * Mirrors pr-1421 ds4.c:93689-93853, adapted to this tree's host sampler
+ * callback (`s->spec`) and CPU reference snapshot helpers. */
+static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token,
+                                     int eos_token, int max_tokens,
+                                     int *accepted, int accepted_cap,
+                                     char *err, size_t errlen) {
+    ds4_engine *e = s ? s->engine : NULL;
+    if (!s || !e || !accepted || max_tokens <= 0 || accepted_cap <= 0) return 0;
+    const int pos = s->checkpoint.len;
+    const bool use_cpu = s->m5_state_ready;
+#ifndef DS4_NO_GPU
+    const bool use_gpu = !use_cpu && s->m5_graph_ready;
+#else
+    const bool use_gpu = false;
+#endif
+    bool can_spec = e->m5_mtp && DS4_N_NEXTN_PREDICT > 0 &&
+        s->checkpoint_valid && max_tokens >= 2 && accepted_cap >= 2 &&
+        pos > 0 && pos + 2 <= s->ctx_size && (use_cpu || use_gpu);
+#ifndef DS4_NO_GPU
+    if (use_gpu &&
+        (s->m5_graph.cap_tokens < 2u || s->m5_graph.logit_rows_cap < 2u ||
+         s->m5_graph.mtp_h_rows == 0u ||
+         s->m5_graph.pos != (uint32_t)pos)) {
+        can_spec = false;
+    }
+#endif
+    if (!can_spec) {
+        if (ds4_session_eval(s, first_token, err, errlen) != 0) return -1;
+        accepted[0] = first_token;
+        return 1;
+    }
+
+    const uint32_t V = DS4_N_VOCAB;
+    const ds4_model *m = &e->model;
+    const ds4_weights *w = &e->weights;
+    int draft = -1;
+    bool ok = true;
+    if (use_cpu) {
+        float *draft_logits = xmalloc((size_t)V * sizeof(float));
+        mistral5_ref_mtp_predict(m, w, &s->m5_state, s->m5_state.last_h,
+                                 first_token, draft_logits);
+        draft = sample_argmax(draft_logits, V);
+        free(draft_logits);
+    }
+#ifndef DS4_NO_GPU
+    else if (use_gpu) {
+        const uint32_t h_row = s->m5_graph.mtp_h_rows - 1u;
+        int32_t draft_i32 = -1;
+        ok = m5_graph_mtp_predict_ex(&s->m5_graph, m, w, h_row, first_token,
+                                     NULL, &draft_i32);
+        if (ok) draft = (int)draft_i32;
+    }
+#endif
+    if (!ok || draft < 0 || (uint32_t)draft >= V) {
+        if (ds4_session_eval(s, first_token, err, errlen) != 0) return -1;
+        accepted[0] = first_token;
+        return 1;
+    }
+
+    const int pair[2] = { first_token, draft };
+    float *verify_logits = xmalloc(2u * (size_t)V * sizeof(float));
+#ifndef DS4_NO_GPU
+    const bool sampling = spec_sampling(&s->spec);
+#else
+    const bool sampling = false;
+#endif
+    int32_t verify_argmax[2] = { -1, -1 };
+    s->m5_argmax_valid = false;
+    if (use_cpu) {
+        mistral5_ref_snap_save(&s->m5_state);
+        mistral5_ref_forward_token(m, w, &s->m5_state, pair[0], (uint32_t)pos,
+                                   verify_logits);
+        mistral5_ref_forward_token(m, w, &s->m5_state, pair[1],
+                                   (uint32_t)pos + 1u, verify_logits + V);
+    }
+#ifndef DS4_NO_GPU
+    else if (use_gpu) {
+        ok = m5_graph_forward_tokens_ex(&s->m5_graph, m, w, pair, 2u, true,
+                                        verify_logits,
+                                        sampling ? NULL : verify_argmax);
+    }
+#endif
+    if (!ok) {
+        free(verify_logits);
+        s->checkpoint_valid = false;
+        s->generation++;
+        if (errlen) {
+            snprintf(err, errlen,
+                     "Mistral 5 MTP verify forward failed at pos %d", pos);
+        }
+        return -1;
+    }
+    s->m5_mtp_cycles++;
+    int target_tok = -1;
+    if (sampling) {
+#ifndef DS4_NO_GPU
+        int target[2] = { -1, -1 };
+        spec_sample_rows(&s->spec, verify_logits, V, V, pair, 2, target);
+        target_tok = target[0];
+#endif
+    } else if (use_gpu && verify_argmax[0] >= 0) {
+        target_tok = verify_argmax[0];
+    } else {
+        target_tok = sample_argmax(verify_logits, V);
+    }
+    if (getenv("DS4_M5_MTP_LOG")) {
+        fprintf(stderr,
+                "ds4: Mistral 5 MTP pos=%d draft=%d target=%d accept=%d\n",
+                pos, draft, target_tok, target_tok == draft);
+    }
+
+    const bool draft_stop = draft == eos_token ||
+        ds4_token_is_stop(s->engine, draft);
+    if (target_tok == draft && !draft_stop) {
+        s->m5_mtp_accepted++;
+        if (w->m5_mtp_attn_q) {
+            if (use_cpu) {
+                mistral5_ref_mtp_predict(m, w, &s->m5_state,
+                                         s->m5_state.last_h_prev, draft, NULL);
+            }
+#ifndef DS4_NO_GPU
+            else if (use_gpu && s->m5_graph.mtp_h_rows >= 2u) {
+                (void)m5_graph_mtp_predict(&s->m5_graph, m, w, 0u, draft, NULL);
+            }
+#endif
+        }
+        memcpy(s->logits, verify_logits + V, (size_t)V * sizeof(float));
+        free(verify_logits);
+        token_vec_push(&s->checkpoint, first_token);
+        token_vec_push(&s->checkpoint, draft);
+        s->checkpoint_valid = true;
+        accepted[0] = first_token;
+        accepted[1] = draft;
+        return 2;
+    }
+
+    if (use_cpu) {
+        free(verify_logits);
+        mistral5_ref_snap_restore(&s->m5_state);
+        /* The pair pass left the hidden state after first_token in
+         * last_h_prev; re-forwarding first_token restores both readouts. */
+        if (s->m5_state.last_h && s->m5_state.last_h_prev) {
+            memcpy(s->m5_state.last_h, s->m5_state.last_h_prev,
+                   (size_t)DS4_N_EMBD * sizeof(float));
+        }
+        mistral5_ref_forward_token(m, w, &s->m5_state, first_token,
+                                   (uint32_t)pos, s->logits);
+    }
+#ifndef DS4_NO_GPU
+    else if (use_gpu) {
+        s->m5_graph.pos = (uint32_t)pos + 1u;
+        s->m5_graph.mtp_h_rows = 1u;
+        ok = m5_graph_snap_restore(&s->m5_graph);
+        if (ok) {
+            memcpy(s->logits, verify_logits, (size_t)V * sizeof(float));
+        }
+        free(verify_logits);
+        if (!ok) {
+            s->checkpoint_valid = false;
+            if (errlen) {
+                snprintf(err, errlen,
+                         "Mistral 5 MTP post-tok0 restore failed at pos %d", pos);
+            }
+            return -1;
+        }
+    }
+#endif
+    else {
+        free(verify_logits);
+    }
+    token_vec_push(&s->checkpoint, first_token);
+    s->checkpoint_valid = true;
+    accepted[0] = first_token;
+    return 1;
+}
+
 int ds4_session_eval_speculative_argmax(ds4_session *s, int first_token,
                                         int max_tokens, int eos_token,
                                         int *accepted, int accepted_cap,
@@ -81689,6 +82437,11 @@ int ds4_session_eval_speculative_argmax(ds4_session *s, int first_token,
         if (ds4_session_eval(s, first_token, err, errlen) != 0) return -1;
         accepted[0] = first_token;
         return 1;
+    }
+    if (ds4_model_is_mistral5()) {
+        return ds4_session_m5_spec_cycle(s, first_token, eos_token,
+                                         max_tokens, accepted, accepted_cap,
+                                         err, errlen);
     }
     if (ds4_session_is_cpu(s)) {
         (void)max_tokens;
@@ -83042,6 +83795,15 @@ void ds4_session_invalidate(ds4_session *s) {
     s->checkpoint_valid = false;
     s->checkpoint.len = 0;
     s->mtp_draft_valid = false;
+    if (s->m5_state_ready) {
+        mistral5_ref_state_reset(&s->m5_state);
+    }
+#ifndef DS4_NO_GPU
+    if (s->m5_graph_ready) {
+        m5_graph_reset(&s->m5_graph);
+        s->m5_argmax_valid = false;
+    }
+#endif
 #ifndef DS4_NO_GPU
     if (s->qwen35_graph || s->qwen35_ref) {
         qwen35_session_reset(s);
@@ -83117,12 +83879,24 @@ void ds4_session_rewind(ds4_session *s, int pos) {
 #endif
     if (pos < 0) pos = 0;
     if (pos > s->checkpoint.len) pos = s->checkpoint.len;
+    const int old_len = s->checkpoint.len;
     /* Inc 5a: a strict truncation lets a later extension regrow to an old
      * position with different content -- the exact ABA the generation
      * exists to catch. */
     if (pos < s->checkpoint.len) s->generation++;
     s->checkpoint.len = pos;
     s->mtp_draft_valid = false;
+    if (s->m5_state_ready && pos != old_len) {
+        s->checkpoint_valid = false;
+        mistral5_ref_state_reset(&s->m5_state);
+    }
+#ifndef DS4_NO_GPU
+    if (s->m5_graph_ready && pos != old_len) {
+        s->checkpoint_valid = false;
+        m5_graph_reset(&s->m5_graph);
+        s->m5_argmax_valid = false;
+    }
+#endif
 #ifndef DS4_NO_GPU
     if (ds4_session_is_qwen35(s) && pos != old_pos) {
         /* The recurrent trunk cannot roll its state back, so drop it and keep

@@ -1314,6 +1314,9 @@ pub fn generation_blocked(parsed: &ParsedRequest, model_id: i32) -> Option<&'sta
         return Some("prompt_embeds requires the GLM GVQ1 serial runtime");
     }
     let syntax = syntax_for_model_id(model_id);
+    if syntax == ModelSyntax::Mistral5 && parsed.tool_choice == ToolChoice::Required {
+        return Some("forced tool_choice is not supported for Mistral 5");
+    }
     if !parsed.videos.is_empty()
         && !matches!(
             syntax,
@@ -1400,6 +1403,7 @@ pub fn chat_format_for_syntax(syntax: ModelSyntax) -> ChatFormat {
         ModelSyntax::BeamVq => ChatFormat::Beam,
         ModelSyntax::MinimaxVq => ChatFormat::Minimax,
         ModelSyntax::Gemma4 => ChatFormat::Gemma4,
+        ModelSyntax::Mistral5 => ChatFormat::Mistral5,
         // Ling shares GLM's thinking and tool-call XML.
         ModelSyntax::DeepSeek
         | ModelSyntax::Motif3
@@ -1529,7 +1533,16 @@ pub(crate) fn thinking_visible_key(
         // the structured history with Jinja instead of inventing a prefix.
         return None;
     }
-    let mut visible = if format == ChatFormat::K2Horizon {
+    let mut visible = if syntax == ModelSyntax::Mistral5 {
+        // ds4_server.c:13073-13082: replace the trailing [THINK] with the
+        // answer and close the turn with </s>.
+        let prefix = prompt.strip_suffix(b"[THINK]")?;
+        let mut visible = Vec::with_capacity(prefix.len() + content.len() + 4);
+        visible.extend_from_slice(prefix);
+        visible.extend_from_slice(content);
+        visible.extend_from_slice(b"</s>");
+        return Some(visible);
+    } else if format == ChatFormat::K2Horizon {
         if !prompt.ends_with(b"<ifm|think>\n") {
             return None;
         }
@@ -4784,6 +4797,11 @@ impl<'a> NativeDecode<'a> {
     /// Whether this family drafts on the serial lane (its drafter loaded).
     fn serial_spec_ready(&mut self) -> Result<bool, GenerateError> {
         let family = self.model.family();
+        if family == ds4_core::ModelFamily::Mistral5 {
+            return Ok(self.model.mtp_requested()
+                && ds4_core::check_mtp_draft(family, self.model.mtp_draft_tokens()).is_ok()
+                && std::env::var_os("DS4_MTP_SPEC_DISABLE").is_none());
+        }
         let dots3 = family == ds4_core::ModelFamily::Dots3Note && self.session()?.has_dots3_mtp();
         Ok(serial_mtp_ready(
             family,

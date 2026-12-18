@@ -40,6 +40,7 @@ pub struct ShadowArgs {
     pub model: Option<String>,
     pub mtp: Option<String>,
     pub mtp_draft: i32,
+    pub mtp_draft_set: bool,
     pub mtp_margin: f32,
     pub dspark: Option<String>,
     pub gen_ids: Option<String>,
@@ -104,6 +105,9 @@ pub struct ShadowArgs {
     pub validate: bool,
     pub layout: bool,
     pub layout_variant: Option<String>,
+    /// `-ctk`/`-ctv`: absent keeps the F32 KV cache default.
+    pub cache_type_k: Option<ds4_core::KvCacheType>,
+    pub cache_type_v: Option<ds4_core::KvCacheType>,
     ssd_options: Vec<ds4_core::ModelOpenOption>,
     pub dist: ds4_dist::Options,
     pub help: bool,
@@ -115,6 +119,7 @@ impl Default for ShadowArgs {
             model: Some("ds4flash.gguf".into()),
             mtp: None,
             mtp_draft: 1,
+            mtp_draft_set: false,
             mtp_margin: 3.0,
             dspark: None,
             gen_ids: None,
@@ -174,6 +179,8 @@ impl Default for ShadowArgs {
             validate: false,
             layout: false,
             layout_variant: None,
+            cache_type_k: None,
+            cache_type_v: None,
             ssd_options: Vec::new(),
             dist: ds4_dist::Options::default(),
             help: false,
@@ -197,6 +204,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<ShadowArgs, 
             }
             "--mtp-draft" => {
                 parsed.mtp_draft = parse_positive_i32(&arg, &require_value(&arg, iter.next())?)?;
+                parsed.mtp_draft_set = true;
             }
             "--mtp-margin" => {
                 parsed.mtp_margin =
@@ -275,6 +283,20 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<ShadowArgs, 
             "-c" | "--ctx" => {
                 parsed.ctx = parse_positive_i32(&arg, &require_value(&arg, iter.next())?)?;
                 parsed.ctx_set = true;
+            }
+            "-ctk" | "--cache-type-k" => {
+                let value = require_value(&arg, iter.next())?;
+                parsed.cache_type_k = Some(
+                    ds4_core::KvCacheType::parse(&value)
+                        .map_err(|error| format!("{arg}: {error}"))?,
+                );
+            }
+            "-ctv" | "--cache-type-v" => {
+                let value = require_value(&arg, iter.next())?;
+                parsed.cache_type_v = Some(
+                    ds4_core::KvCacheType::parse(&value)
+                        .map_err(|error| format!("{arg}: {error}"))?,
+                );
             }
             "-n" | "--tokens" | "--n-predict" => {
                 let value = require_value(&arg, iter.next())?;
@@ -406,6 +428,13 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<ShadowArgs, 
             },
         }
     }
+    let k = parsed.cache_type_k.unwrap_or(ds4_core::KvCacheType::F32);
+    let v = parsed.cache_type_v.unwrap_or(ds4_core::KvCacheType::F32);
+    if k != v {
+        return Err("NVFP4 KV cache requires both -ctk nvfp4 and -ctv nvfp4 \
+             (mixed K/V cache types are unsupported)"
+            .into());
+    }
     ds4_dist::prepare_engine_options(&parsed.dist)?;
     Ok(parsed)
 }
@@ -462,6 +491,14 @@ fn use_glm_spec(family: ds4_core::ModelFamily, draft: i32) -> bool {
         && std::env::var_os("DS4_MTP_SPEC_DISABLE").is_none()
 }
 
+fn use_mistral5_spec(model: &ds4_core::Model) -> bool {
+    model.family() == ds4_core::ModelFamily::Mistral5
+        && (model.mtp_requested()
+            || std::env::var("DS4_MISTRAL5_MTP").is_ok_and(|v| v == "1"))
+        && ds4_core::check_mtp_draft(model.family(), model.mtp_draft_tokens()).is_ok()
+        && std::env::var_os("DS4_MTP_SPEC_DISABLE").is_none()
+}
+
 fn use_single_draft(sidecar: Option<&str>, draft: i32) -> bool {
     sidecar.is_some() && draft >= 1 && std::env::var_os("DS4_MTP_SPEC_DISABLE").is_none()
 }
@@ -495,6 +532,12 @@ fn mtp_open_options(
     }
     let mut options = Vec::new();
     options.extend(args.ssd_options.iter().cloned());
+    if let Some(kind) = args.cache_type_k {
+        options.push(ModelOpenOption::KvCacheTypeK(kind));
+    }
+    if let Some(kind) = args.cache_type_v {
+        options.push(ModelOpenOption::KvCacheTypeV(kind));
+    }
     if args.ssd_options.contains(&ModelOpenOption::SsdStreaming) {
         options.push(ModelOpenOption::ServingBudget(ds4_core::ServingRequest {
             ctx: args.ctx,
@@ -506,6 +549,7 @@ fn mtp_open_options(
     if args.mtp.is_some()
         || args.dspark.is_some()
         || std::env::var_os("DS4_DSPARK_MODEL").is_some()
+        || (family == Some(ds4_core::ModelFamily::Mistral5) && args.mtp_draft_set)
         || (matches!(
             family,
             Some(
@@ -653,6 +697,7 @@ fn run_chat_turn(
     let use_mtp = use_mtp_spec(args.mtp.as_deref(), args.mtp_draft)
         || use_iquest_spec(model.family(), args.mtp_draft)
         || use_glm_spec(model.family(), args.mtp_draft)
+        || use_mistral5_spec(model)
         || (matches!(
             model.family(),
             ds4_core::ModelFamily::NaiveN05 | ds4_core::ModelFamily::Hy4
@@ -993,6 +1038,7 @@ fn run_one_shot(model: &ds4_core::Model, args: &ShadowArgs, text: &str) -> Resul
     let use_mtp = use_mtp_spec(args.mtp.as_deref(), args.mtp_draft)
         || use_iquest_spec(model.family(), args.mtp_draft)
         || use_glm_spec(model.family(), args.mtp_draft)
+        || use_mistral5_spec(model)
         || (matches!(
             model.family(),
             ds4_core::ModelFamily::NaiveN05 | ds4_core::ModelFamily::Hy4
@@ -1474,6 +1520,8 @@ C-compatible flags (same names as `ds4 --help`):
   --mtp-draft N           Maximum MTP draft tokens. Default: 1
   --mtp-margin F          MTP verifier margin. Default: 3
   -c, --ctx N             Context size. Default: 32768
+  -ctk, --cache-type-k TYPE  KV cache dtype for K: f32 (default) or nvfp4 (Mistral 5)
+  -ctv, --cache-type-v TYPE  KV cache dtype for V: f32 (default) or nvfp4 (Mistral 5)
   --metal, --cuda, --cpu  Select backend explicitly
   --backend NAME          metal, cuda, or cpu
   -t, --threads N         CPU helper threads
@@ -1489,6 +1537,7 @@ C-compatible flags (same names as `ds4 --help`):
 --mtp attaches a family-specific predictor, including Hy4 DFly2. --dspark takes DeepSeek or Naive.
 IQuest-Q1 uses embedded MTP: --cuda --mtp-draft 2..7 --temp 0, with no --mtp file.
 GLM-5.3 uses embedded MTP: --cuda --mtp-draft 2..3 --temp 0, with no --mtp file.
+Mistral 5 uses embedded MTP: --cuda --mtp-draft 1 (one draft token per cycle) or DS4_MISTRAL5_MTP=1.
 --dump-logprobs mirrors the C CLI proof loop (chat-template encode via
 the engine, argmax decode, host stop set); ctx grows to fit prompt+n
 unless -c is explicit. On the V4.1 route (--gen-ids) the dump carries the
@@ -1685,7 +1734,10 @@ pub fn run(name: &str, mut args: ShadowArgs) -> Result<i32, String> {
     let native_dist = distributed_config(&args.dist);
     // Embedded IQuest uses the existing --mtp-draft control without a sidecar.
     // Other families retain their current support-artifact activation rules.
-    let embedded_family = if args.mtp.is_none() && args.dspark.is_none() && args.mtp_draft > 1 {
+    let embedded_family = if args.mtp.is_none()
+        && args.dspark.is_none()
+        && (args.mtp_draft > 1 || args.mtp_draft_set)
+    {
         Some(
             ds4_core::identify_gguf(std::path::Path::new(model_path))
                 .map_err(|e| e.to_string())?
@@ -1728,6 +1780,9 @@ pub fn run(name: &str, mut args: ShadowArgs) -> Result<i32, String> {
         ),
     }
     .map_err(|e| e.to_string())?;
+    if !args.min_p_set && model.family() == ds4_core::ModelFamily::Mistral5 {
+        args.min_p = 0.005;
+    }
     args.ctx = session_ctx(&args, ds4_core::caps_from_shape(model.shape()));
 
     /* The engine's --vision-golden gate (cli_main.c:193-195): a run mode of
@@ -1817,7 +1872,10 @@ pub fn run(name: &str, mut args: ShadowArgs) -> Result<i32, String> {
 fn run_repl(model: &ds4_core::Model, mut args: ShadowArgs) -> Result<i32, String> {
     let mut chat = repl::ReplChat::new(args.nothink, args.ctx);
     let vocab = model.vocab();
-    if model.chat_template().is_some() || model.family() == ds4_core::ModelFamily::Ernie55Vq {
+    if model.chat_template().is_some()
+        || model.family() == ds4_core::ModelFamily::Ernie55Vq
+        || model.family() == ds4_core::ModelFamily::Mistral5
+    {
         chat.conversation = Some(conversation::Conversation::new(&args.system));
     } else if model.family() == ds4_core::ModelFamily::DeepSeek4 {
         vocab
@@ -2354,6 +2412,36 @@ mod tests {
     }
 
     #[test]
+    fn kv_cache_type_flags_parse_and_forward() {
+        let parsed = parse_args(args(&["-ctk", "nvfp4", "-ctv", "nvfp4"])).unwrap();
+        assert_eq!(parsed.cache_type_k, Some(ds4_core::KvCacheType::Nvfp4));
+        assert_eq!(parsed.cache_type_v, Some(ds4_core::KvCacheType::Nvfp4));
+        let options = mtp_open_options(&parsed, Some(ds4_core::ModelFamily::Mistral5)).unwrap();
+        assert!(options.contains(&ModelOpenOption::KvCacheTypeK(ds4_core::KvCacheType::Nvfp4)));
+        assert!(options.contains(&ModelOpenOption::KvCacheTypeV(ds4_core::KvCacheType::Nvfp4)));
+        assert!(ds4_core::check_kv_cache_options(
+            &options,
+            Some(ds4_core::ModelFamily::Mistral5),
+            Backend::Cuda
+        )
+        .is_ok());
+        assert!(ds4_core::check_kv_cache_options(
+            &options,
+            Some(ds4_core::ModelFamily::DeepSeek4),
+            Backend::Cuda
+        )
+        .is_err());
+        let long = parse_args(args(&["--cache-type-k", "f32", "--cache-type-v", "f32"])).unwrap();
+        assert_eq!(long.cache_type_k, Some(ds4_core::KvCacheType::F32));
+        let defaults = parse_args(args(&[])).unwrap();
+        assert!(defaults.cache_type_k.is_none());
+        assert!(defaults.cache_type_v.is_none());
+        assert!(parse_args(args(&["-ctk", "q8_0"])).is_err());
+        assert!(parse_args(args(&["-ctk", "nvfp4"])).is_err());
+        assert!(parse_args(args(&["-ctv", "nvfp4"])).is_err());
+    }
+
+    #[test]
     fn mtp_spec_gates() {
         assert!(!use_mtp_spec(None, 2));
         assert!(!use_mtp_spec(Some("mtp.gguf"), 1));
@@ -2558,6 +2646,19 @@ mod tests {
             b"plan\nanswer\n"
         );
         assert_eq!(format_fragments(true, &[b"<thi", b"x"]), b"<thix\n");
+    }
+
+    #[test]
+    fn formats_mistral_thinking_tags_split_across_pieces() {
+        assert_eq!(
+            format_fragments(true, &[b"[THI", b"NK]plan", b"[/THI", b"NK]answer"]),
+            b"plan\nanswer\n"
+        );
+        assert_eq!(format_fragments(true, &[b"[THI", b"x"]), b"[THIx\n");
+        assert_eq!(
+            format_fragments_colored(true, true, &[b"[THI", b"NK]plan", b"[/THI", b"NK]answer"]),
+            b"\x1b[90mplan\x1b[0m\nanswer\n"
+        );
     }
 
     #[test]

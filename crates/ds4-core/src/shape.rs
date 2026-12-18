@@ -43,6 +43,7 @@ pub enum ModelFamily {
     K2hVq = 22,
     Ernie55Vq = 23,
     Xing41Vq = 24,
+    Mistral5 = 25,
 }
 
 impl ModelFamily {
@@ -73,6 +74,7 @@ impl ModelFamily {
             "k2_horizon_vq" => Some(Self::K2hVq),
             "xing41_vq" => Some(Self::Xing41Vq),
             "ernie55_vq" => Some(Self::Ernie55Vq),
+            "mistral5" => Some(Self::Mistral5),
             _ => None,
         }
     }
@@ -104,6 +106,7 @@ impl ModelFamily {
             Self::K2hVq => "k2_horizon_vq",
             Self::Xing41Vq => "xing41_vq",
             Self::Ernie55Vq => "ernie55_vq",
+            Self::Mistral5 => "mistral5",
         }
     }
 }
@@ -141,6 +144,9 @@ pub enum Variant {
     Ernie55FlashPreviewVq = 27,
     Xing41PreviewVq = 28,
     Ling32FlashVq = 29,
+    Mistral5Nano = 30,
+    Mistral5Flash = 31,
+    Mistral5Mini = 32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -373,6 +379,7 @@ pub fn select_shape_from_metadata(d: &DeepSeekDims) -> Option<Shape> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchRoute {
     DeepSeekSelect,
+    Mistral5Select,
     Fixed(Variant),
     Unsupported,
 }
@@ -409,6 +416,7 @@ pub fn route_architecture(arch: Option<&[u8]>) -> ArchRoute {
         Some(b"k2_horizon_vq") => ArchRoute::Fixed(Variant::K2HorizonVq),
         Some(b"xing41_vq") => ArchRoute::Fixed(Variant::Xing41PreviewVq),
         Some(b"ernie55_vq") => ArchRoute::Fixed(Variant::Ernie55FlashPreviewVq),
+        Some(b"mistral5") => ArchRoute::Mistral5Select,
         Some(_) => ArchRoute::Unsupported,
     }
 }
@@ -445,12 +453,26 @@ pub fn shape_for_variant(v: Variant) -> Shape {
         Variant::K2HorizonVq => SHAPE_K2H_VQ,
         Variant::Xing41PreviewVq => SHAPE_XING41_VQ,
         Variant::Ernie55FlashPreviewVq => SHAPE_ERNIE55_VQ,
+        Variant::Mistral5Nano => SHAPE_MISTRAL5_NANO,
+        Variant::Mistral5Flash => SHAPE_MISTRAL5_FLASH,
+        Variant::Mistral5Mini => SHAPE_MISTRAL5_MINI,
+    }
+}
+
+/// C `config_validate_mistral5_model` shape selection by embedding width.
+pub(crate) fn select_mistral5_shape(n_embd: u32) -> Option<Shape> {
+    match n_embd {
+        x if x == SHAPE_MISTRAL5_NANO.n_embd => Some(SHAPE_MISTRAL5_NANO),
+        x if x == SHAPE_MISTRAL5_FLASH.n_embd => Some(SHAPE_MISTRAL5_FLASH),
+        x if x == SHAPE_MISTRAL5_MINI.n_embd => Some(SHAPE_MISTRAL5_MINI),
+        _ => None,
     }
 }
 
 fn arch_dump_name(route: ArchRoute) -> &'static str {
     match route {
         ArchRoute::DeepSeekSelect => "deepseek-select",
+        ArchRoute::Mistral5Select => "mistral5-select",
         ArchRoute::Fixed(v) => shape_for_variant(v).name,
         ArchRoute::Unsupported => "unsupported",
     }
@@ -1783,6 +1805,186 @@ pub(crate) const SHAPE_MIMO26_FLASH: Shape = Shape {
     rope_yarn_beta_slow: 0.0,
     compress_rope_freq_base: 0.0,
     rope_orig_ctx: 1048576,
+};
+
+/// Mistral 5 NemoChonk Nano 95B-A7B (mistral5). 44 fused blocks, NoPE MQA,
+/// Gated DeltaProduct and Latent Shortcut MoE (`ds4.c:930-1005`).
+pub const SHAPE_MISTRAL5_NANO: Shape = Shape {
+    name: "Mistral 5 Nano",
+    family: ModelFamily::Mistral5,
+    variant: Variant::Mistral5Nano,
+    n_layer: 44,
+    n_embd: 3072,
+    n_vocab: 262144,
+    n_head: 16,
+    n_head_kv: 1,
+    n_noise_head: 0,
+    n_head_dim: 256,
+    n_value_dim: 256,
+    n_rot: 0,
+    n_out_group: 0,
+    n_lora_q: 0,
+    n_lora_o: 0,
+    n_expert: 512,
+    n_expert_used: 10,
+    n_expert_shared: 1,
+    n_ff_exp: 4096,
+    n_ff_dense: 12288,
+    n_ff_shexp: 0,
+    n_hash_layer: 0,
+    n_swa: 0,
+    n_swa_period: 0,
+    n_indexer_head: 0,
+    n_indexer_head_dim: 0,
+    n_indexer_top_k: 0,
+    n_hc: 3,
+    n_hc_sinkhorn_iter: 0,
+    n_nextn_predict: 0,
+    n_leading_dense: 0,
+    n_kv_lora: 0,
+    n_key_mla: 0,
+    n_value_mla: 0,
+    n_swa_head: 0,
+    n_swa_kv_lora: 0,
+    n_swa_key_mla: 0,
+    n_full_attn_count: 0,
+    n_kda_head_dim: 0,
+    n_ssm_conv: 0,
+    use_rope: false,
+    use_qk_norm: false,
+    rms_eps: 1.0e-5,
+    kda_l2_eps: 0.0,
+    kda_gate_clamp_min: 0.0,
+    hc_eps: 0.0,
+    expert_weight_scale: 3.16,
+    swiglu_clamp_exp: 0.0,
+    rope_freq_base: 0.0,
+    rope_freq_base_swa: 0.0,
+    rope_scale_factor: 0.0,
+    rope_yarn_beta_fast: 0.0,
+    rope_yarn_beta_slow: 0.0,
+    compress_rope_freq_base: 0.0,
+    rope_orig_ctx: 262144,
+};
+
+/// Mistral 5 NemoChonk Flash 422B-A24B (mistral5). Same block forms as Nano
+/// at 56 blocks and 5,632 embedding (`ds4.c:953-977`).
+pub const SHAPE_MISTRAL5_FLASH: Shape = Shape {
+    name: "Mistral 5 Flash",
+    family: ModelFamily::Mistral5,
+    variant: Variant::Mistral5Flash,
+    n_layer: 56,
+    n_embd: 5632,
+    n_vocab: 262144,
+    n_head: 32,
+    n_head_kv: 1,
+    n_noise_head: 0,
+    n_head_dim: 256,
+    n_value_dim: 256,
+    n_rot: 0,
+    n_out_group: 0,
+    n_lora_q: 0,
+    n_lora_o: 0,
+    n_expert: 512,
+    n_expert_used: 10,
+    n_expert_shared: 1,
+    n_ff_exp: 7168,
+    n_ff_dense: 22528,
+    n_ff_shexp: 0,
+    n_hash_layer: 0,
+    n_swa: 0,
+    n_swa_period: 0,
+    n_indexer_head: 0,
+    n_indexer_head_dim: 0,
+    n_indexer_top_k: 0,
+    n_hc: 3,
+    n_hc_sinkhorn_iter: 0,
+    n_nextn_predict: 0,
+    n_leading_dense: 0,
+    n_kv_lora: 0,
+    n_key_mla: 0,
+    n_value_mla: 0,
+    n_swa_head: 0,
+    n_swa_kv_lora: 0,
+    n_swa_key_mla: 0,
+    n_full_attn_count: 0,
+    n_kda_head_dim: 0,
+    n_ssm_conv: 0,
+    use_rope: false,
+    use_qk_norm: false,
+    rms_eps: 1.0e-5,
+    kda_l2_eps: 0.0,
+    kda_gate_clamp_min: 0.0,
+    hc_eps: 0.0,
+    expert_weight_scale: 3.16,
+    swiglu_clamp_exp: 0.0,
+    rope_freq_base: 0.0,
+    rope_freq_base_swa: 0.0,
+    rope_scale_factor: 0.0,
+    rope_yarn_beta_fast: 0.0,
+    rope_yarn_beta_slow: 0.0,
+    compress_rope_freq_base: 0.0,
+    rope_orig_ctx: 262144,
+};
+
+/// Mistral 5 synthetic Mini (mistral5). Seven blocks cover every fused form
+/// and a 1,024-token test vocabulary (`gguf-tools/mistral5_convert.py`).
+pub const SHAPE_MISTRAL5_MINI: Shape = Shape {
+    name: "Mistral 5 Mini",
+    family: ModelFamily::Mistral5,
+    variant: Variant::Mistral5Mini,
+    n_layer: 7,
+    n_embd: 128,
+    n_vocab: 1024,
+    n_head: 4,
+    n_head_kv: 1,
+    n_noise_head: 0,
+    n_head_dim: 64,
+    n_value_dim: 64,
+    n_rot: 0,
+    n_out_group: 0,
+    n_lora_q: 0,
+    n_lora_o: 0,
+    n_expert: 16,
+    n_expert_used: 4,
+    n_expert_shared: 1,
+    n_ff_exp: 128,
+    n_ff_dense: 256,
+    n_ff_shexp: 0,
+    n_hash_layer: 0,
+    n_swa: 0,
+    n_swa_period: 0,
+    n_indexer_head: 0,
+    n_indexer_head_dim: 0,
+    n_indexer_top_k: 0,
+    n_hc: 3,
+    n_hc_sinkhorn_iter: 0,
+    n_nextn_predict: 0,
+    n_leading_dense: 0,
+    n_kv_lora: 0,
+    n_key_mla: 0,
+    n_value_mla: 0,
+    n_swa_head: 0,
+    n_swa_kv_lora: 0,
+    n_swa_key_mla: 0,
+    n_full_attn_count: 0,
+    n_kda_head_dim: 0,
+    n_ssm_conv: 0,
+    use_rope: false,
+    use_qk_norm: false,
+    rms_eps: 1.0e-5,
+    kda_l2_eps: 0.0,
+    kda_gate_clamp_min: 0.0,
+    hc_eps: 0.0,
+    expert_weight_scale: 3.16,
+    swiglu_clamp_exp: 0.0,
+    rope_freq_base: 0.0,
+    rope_freq_base_swa: 0.0,
+    rope_scale_factor: 0.0,
+    rope_yarn_beta_fast: 0.0,
+    rope_yarn_beta_slow: 0.0,
+    compress_rope_freq_base: 0.0,
+    rope_orig_ctx: 4096,
 };
 
 // MTP is a separately named block sharing the target embedding and head.

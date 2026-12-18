@@ -118,6 +118,10 @@ const GGUF_TYPES: [Option<(&'static str, u32, u32)>; 31] = [
 const PQ2_0_TYPE: u32 = 142;
 const PQ2_0_TYPE_INFO: (&str, u32, u32) = ("pq2_0", 128, 34);
 
+/// Mistral 5 MXFP4 routed experts: 32 E2M1 nibbles + one E8M0 scale per row.
+const MXFP4_TYPE: u32 = 39;
+const MXFP4_TYPE_INFO: (&str, u32, u32) = ("mxfp4", 32, 17);
+
 /// DeepSeek V4.1 block types, ids 40-44 in the C engine's own table
 /// (`src/core/core_gguf.c:89-104`). Above the standard table, like PQ2_0.
 /// `vqblob` is opaque bytes (a `DQVL` container, shape = [nbytes]); its
@@ -134,6 +138,9 @@ const DS41_TYPES: [(u32, &str, u32, u32); 5] = [
 fn gguf_type(typ: u32) -> Option<(&'static str, u32, u32)> {
     if typ == PQ2_0_TYPE {
         return Some(PQ2_0_TYPE_INFO);
+    }
+    if typ == MXFP4_TYPE {
+        return Some(MXFP4_TYPE_INFO);
     }
     if let Some((_, name, block_elems, block_bytes)) = DS41_TYPES.iter().find(|(id, ..)| *id == typ)
     {
@@ -571,6 +578,14 @@ impl TensorInventory {
             page,
         })
     }
+}
+
+/// Parse the tensor directory of a single open GGUF without mapping its
+/// payloads. Family validators use this when they only hold a `GgufFile`.
+pub(crate) fn parse_gfile(g: &GgufFile) -> Result<Vec<TensorInfo>, TensorError> {
+    let size = g.as_bytes().len() as u64;
+    let (_, tensors) = parse_one(g, 0, size)?;
+    Ok(tensors)
 }
 
 fn expected_split_tensors(g: &GgufFile) -> Option<u32> {

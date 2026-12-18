@@ -963,10 +963,7 @@ fn layout_names(layouts: Vec<crate::layout::LayoutSpec>) -> Vec<BindName> {
     layouts
         .into_iter()
         .map(|s| BindName {
-            need: if matches!(
-                s.class,
-                crate::TypeClass::OptionalExact(_) | crate::TypeClass::Ling31Scale
-            ) {
+            need: if s.class.optional() {
                 BindNeed::Optional
             } else {
                 BindNeed::Required
@@ -1088,6 +1085,7 @@ pub fn bind_names(shape: &Shape) -> Vec<BindName> {
         ModelFamily::Mimo2 => return inkling_names(crate::Mimo2Plan::layouts()),
         ModelFamily::IQuestQ1 => return inkling_names(crate::iquest::layouts()),
         ModelFamily::NaiveN05 => return inkling_names(crate::naive::layouts()),
+        ModelFamily::Mistral5 => return layout_names(crate::mistral5::layouts(*shape)),
     }
     out
 }
@@ -1549,6 +1547,9 @@ pub fn variant_from_bind_name(s: &str) -> Option<Variant> {
         "qwen35" => Some(Variant::Qwen35_27B),
         "naive-n05-flash" => Some(Variant::NaiveN05Flash),
         "iquest-q1" => Some(Variant::IQuestQ1),
+        "mistral5-nano" => Some(Variant::Mistral5Nano),
+        "mistral5-flash" => Some(Variant::Mistral5Flash),
+        "mistral5-mini" => Some(Variant::Mistral5Mini),
         _ => None,
     }
 }

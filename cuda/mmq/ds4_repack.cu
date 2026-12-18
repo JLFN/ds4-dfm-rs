@@ -405,6 +405,8 @@ static bool tensor_type_info(uint32_t type, uint64_t &block_elems, uint64_t &blo
     case 28: block_elems = 1; block_bytes = 8; return true;
     case 29: block_elems = 256; block_bytes = 56; return true;
     case 30: block_elems = 1; block_bytes = 2; return true;
+    /* Mistral 5 MXFP4 expert weights: 32 values, 1 UE8M0 scale + 16 packed bytes. */
+    case 39: block_elems = 32; block_bytes = 17; return true;
     /* Beyond the standard block, with the geometry the engine's gguf_types[]
      * carries.  The walk below sizes EVERY tensor before any repack pass
      * runs, so one id missing here fails the whole catalog: the boot drops

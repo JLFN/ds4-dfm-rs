@@ -283,7 +283,20 @@ typedef struct {
     const char *audio_path;    /* MiMo VQ audio part; NULL derives it */
     const struct ds4_host_hy4 *hy4; /* borrowed; copy the provider on open */
     ds4_distributed_options distributed;
+    /* The host explicitly requested embedded MTP execution (e.g. Mistral 5
+       --mtp-draft), even when the draft width is 1. */
+    bool mtp_requested;
+    /* Mistral 5 KV cache dtype for K and V (-ctk/-ctv). Both must be F32 or
+       both NVFP4; 0 is the F32 default. NVFP4 block layout follows
+       cuda/mmq/ggml-common.h:226-232 (QK=64, 16-value sub-blocks, 36 bytes). */
+    int kv_cache_type_k;
+    int kv_cache_type_v;
 } ds4_engine_options;
+
+enum {
+    DS4_KV_CACHE_TYPE_F32 = 0,
+    DS4_KV_CACHE_TYPE_NVFP4 = 1,
+};
 
 typedef void (*ds4_token_emit_fn)(void *ud, int token);
 typedef void (*ds4_generation_done_fn)(void *ud);
@@ -354,6 +367,8 @@ bool ds4_engine_supports_batching(ds4_engine *e);
  * KV files with the previously-zero reserved byte remain Flash-compatible;
  * Pro and later shapes must use nonzero ids. */
 int ds4_engine_model_id(ds4_engine *e);
+bool ds4_engine_is_mistral5(ds4_engine *e);
+const char *ds4_engine_mistral5_model_id(ds4_engine *e);
 const char *ds4_backend_name(ds4_backend backend);
 bool ds4_think_mode_enabled(ds4_think_mode mode);
 const char *ds4_think_mode_name(ds4_think_mode mode);

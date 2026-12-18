@@ -24760,6 +24760,32 @@ static int ds4_cuda_use_mmq() {
     return g_ds4_use_mmq;
 }
 
+/* pr-1421 ds4_cuda.cu:1286-1311: MXFP4 has no dequant+cublas fallback, so
+ * it keeps MMQ even when the optional Q8/IQ2 prefill tier stays disabled.
+ * Single-tier placements call ds4_mmq_init(0); DS4_CUDA_MMQ=0 disables it. */
+static int cuda_use_mxfp4_mmq(void) {
+    static int init = 0;
+    static int use = 0;
+    if (!init) {
+        init = 1;
+        const char *s = getenv("DS4_CUDA_MMQ");
+        if (s && s[0] == '0') {
+            fprintf(stderr,
+                    "ds4: DS4_CUDA_MMQ=0 - MXFP4 MMQ disabled\n");
+        } else {
+            int device = 0;
+            if (cudaGetDevice(&device) == cudaSuccess &&
+                ds4_mmq_init(device) == 0) {
+                use = 1;
+            } else {
+                fprintf(stderr,
+                        "ds4: ds4_mmq_init failed - MXFP4 unavailable\n");
+            }
+        }
+    }
+    return use;
+}
+
 static int ds4_cuda_use_cublas_q8(void) {
     if (g_in_mtp_verifier) return 0;  /* legacy warp8-forcing opt-out (FORCE_WARP8); default keeps cublas/mmq for exactness vs base */
     return ds4_cuda_q8_strategy() == DS4_Q8_STRATEGY_CUBLAS && g_cublas_ready;
@@ -49761,3 +49787,5 @@ static int ds4_gpu_glm53_matmul_bf16(
 #include "ds4_inkling2_gpu.cuh"
 #include "ds4_hy4_gpu.cuh"
 #include "ds4_k2h_gpu.cuh"
+
+#include "ds4_mistral5_cuda.cuh"

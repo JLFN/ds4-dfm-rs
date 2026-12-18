@@ -9,8 +9,8 @@ use std::path::Path;
 
 use crate::gguf::{GgufError, GgufFile};
 use crate::shape::{
-    route_architecture, select_shape_from_metadata, shape_for_variant, ArchRoute, DeepSeekDims,
-    Shape,
+    route_architecture, select_mistral5_shape, select_shape_from_metadata, shape_for_variant,
+    ArchRoute, DeepSeekDims, Shape,
 };
 
 #[derive(Debug)]
@@ -168,10 +168,16 @@ fn deepseek_dims(g: &GgufFile) -> Result<DeepSeekDims, IdentifyError> {
 
 pub fn identify_file(g: &GgufFile) -> Result<Identified, IdentifyError> {
     let architecture = g.get_string("general.architecture").map(|s| s.to_vec());
-    let shape = match route_architecture(architecture.as_deref()) {
+    let mut shape = match route_architecture(architecture.as_deref()) {
         ArchRoute::DeepSeekSelect => {
             let dims = deepseek_dims(g)?;
             select_shape_from_metadata(&dims).ok_or(IdentifyError::UnsupportedShape)?
+        }
+        ArchRoute::Mistral5Select => {
+            let n_embd = g
+                .get_u32("mistral5.embedding_length")
+                .ok_or(IdentifyError::MissingKey("mistral5.embedding_length"))?;
+            select_mistral5_shape(n_embd).ok_or(IdentifyError::UnsupportedShape)?
         }
         ArchRoute::Fixed(v) => shape_for_variant(v),
         ArchRoute::Unsupported => {
@@ -182,6 +188,11 @@ pub fn identify_file(g: &GgufFile) -> Result<Identified, IdentifyError> {
     };
     if shape.family == crate::ModelFamily::Hy4 {
         crate::hy4::validate(g).map_err(|e| IdentifyError::Artifact(e.token()))?;
+    }
+    if shape.family == crate::ModelFamily::Mistral5 {
+        let cfg = crate::mistral5::validate_metadata(g, &shape)
+            .map_err(|e| IdentifyError::Artifact(e.token()))?;
+        crate::mistral5::apply_shape(&mut shape, &cfg);
     }
     if shape.family == crate::ModelFamily::Glm53Vq
         && !matches!(g.get_u32("glm_vq.format_version"), Some(1 | 2))

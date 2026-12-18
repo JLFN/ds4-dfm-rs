@@ -4,8 +4,8 @@ use std::io::{self, IsTerminal, Write};
 
 use ds4_core::ModelFamily;
 
-const THINK_OPEN: &[u8] = b"<think>";
-const THINK_CLOSE: &[u8] = b"</think>";
+const THINK_OPENS: &[&[u8]] = &[b"<think>", b"[THINK]"];
+const THINK_CLOSES: &[&[u8]] = &[b"</think>", b"[/THINK]"];
 const INKLING_MODEL: i32 = 200001;
 const INKLING_TEXT: i32 = 200004;
 const INKLING_THINK: i32 = 200008;
@@ -111,26 +111,34 @@ impl TokenPrinter {
         let mut i = 0;
         while i < bytes.len() {
             let rem = &bytes[i..];
-            if rem.starts_with(THINK_OPEN) {
-                self.in_think = true;
-                i += THINK_OPEN.len();
-                continue;
-            }
-            if rem.starts_with(THINK_CLOSE) {
-                self.in_think = false;
-                self.reset_color(out)?;
-                if !self.last_output_newline {
-                    out.write_all(b"\n")?;
-                    self.last_output_newline = true;
+            let mut tag_len = 0;
+            let mut partial = false;
+            for (&open, &close) in THINK_OPENS.iter().zip(THINK_CLOSES) {
+                if rem.starts_with(open) {
+                    self.in_think = true;
+                    tag_len = open.len();
+                } else if rem.starts_with(close) {
+                    self.in_think = false;
+                    self.reset_color(out)?;
+                    if !self.last_output_newline {
+                        out.write_all(b"\n")?;
+                        self.last_output_newline = true;
+                    }
+                    tag_len = close.len();
+                } else if (rem.len() < open.len() && open.starts_with(rem))
+                    || (rem.len() < close.len() && close.starts_with(rem))
+                {
+                    partial = true;
                 }
-                i += THINK_CLOSE.len();
+                if tag_len > 0 {
+                    break;
+                }
+            }
+            if tag_len > 0 {
+                i += tag_len;
                 continue;
             }
-            if !finish
-                && rem[0] == b'<'
-                && ((rem.len() < THINK_OPEN.len() && THINK_OPEN.starts_with(rem))
-                    || (rem.len() < THINK_CLOSE.len() && THINK_CLOSE.starts_with(rem)))
-            {
+            if !finish && partial {
                 self.pending.extend_from_slice(rem);
                 break;
             }

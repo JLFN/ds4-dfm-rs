@@ -959,6 +959,74 @@ fn together(batch: &BatchCtx<'_>, p: &Prompts, alone: [&[i32]; 2]) -> Measured {
     }
 }
 
+/// Runs the Mistral 5 embedded predictor against ordinary greedy decode.
+/// One draft token per cycle, so this checks the stream and reports the
+/// accepted width without snapshots (Mistral 5 sessions do not expose them).
+fn mistral5_mtp_gate(model: &Model, prompt: &[i32], ctx: i32, n: usize) -> Result<String> {
+    let eos = model.token_eos();
+    let plain = {
+        let mut s = model.session(ctx)?;
+        s.sync(&TokenBuffer::from_tokens(prompt.to_vec()))?;
+        let mut out = Vec::new();
+        while out.len() < n {
+            let token = s.argmax();
+            if token < 0 || model.token_is_stop(token) {
+                break;
+            }
+            out.push(token);
+            if out.len() >= n {
+                break;
+            }
+            s.eval(token)?;
+        }
+        out
+    };
+    let mut s = model.session(ctx)?;
+    s.sync(&TokenBuffer::from_tokens(prompt.to_vec()))?;
+    let mut drafted = Vec::new();
+    let mut cycles = 0u64;
+    let mut max_keep = 0usize;
+    while drafted.len() < n {
+        let token = s.argmax();
+        if token < 0 || model.token_is_stop(token) {
+            break;
+        }
+        let budget = (n - drafted.len()) as i32;
+        let accepted = s.eval_speculative_argmax(token, budget, eos)?;
+        if accepted.first() != Some(&token) {
+            return Err(fail("Mistral 5 draft cycle did not return its first token"));
+        }
+        cycles += 1;
+        max_keep = max_keep.max(accepted.len());
+        let mut stopped = false;
+        for t in accepted {
+            if model.token_is_stop(t) {
+                stopped = true;
+                break;
+            }
+            drafted.push(t);
+            if drafted.len() >= n {
+                break;
+            }
+        }
+        if stopped {
+            break;
+        }
+    }
+    if plain != drafted {
+        return Err(fail(format!(
+            "Mistral 5 drafting moved the greedy stream: plain {:?}, drafting {:?}",
+            plain, drafted
+        )));
+    }
+    Ok(format!(
+        "greedy stream equal ({} tokens), cycles {}, max accepted {}",
+        drafted.len(),
+        cycles,
+        max_keep
+    ))
+}
+
 /// Runs every checklist item on `model` with `prompt` in `ctx` positions.
 pub fn serving_check(model: &Model, prompt: &[i32], ctx: i32) -> Result<Checklist> {
     if prompt.len() < 2 {
@@ -999,7 +1067,19 @@ pub fn serving_check(model: &Model, prompt: &[i32], ctx: i32) -> Result<Checklis
     // The MTP row runs only when the drafter is bound: a model served
     // without its sidecar keeps the unchecked placeholder, and a bound one
     // must prove the stream, not just the declaration.
-    if (model.family() == ModelFamily::Xing41Vq
+    if model.family() == ModelFamily::Mistral5 {
+        if model.mtp_requested()
+            && model.shape().n_nextn_predict > 0
+            && std::env::var_os("DS4_MTP_SPEC_DISABLE").is_none()
+        {
+            list.mtp_bound = true;
+            let measured = match mistral5_mtp_gate(model, prompt, ctx, DECODE_TOKENS) {
+                Ok(detail) => Measured::Works(detail),
+                Err(e) => Measured::Wrong(e.message),
+            };
+            list.rows.push((Item::mtp(model.family()), measured));
+        }
+    } else if (model.family() == ModelFamily::Xing41Vq
         && std::env::var_os("DS4_MTP_SPEC_DISABLE").is_none())
         || (matches!(model.family(), ModelFamily::Gemma4Vq | ModelFamily::Hy4)
             && model.drafter_path().is_some())
@@ -1238,6 +1318,9 @@ mod tests {
             Variant::Inkling2SmallVq,
             Variant::Hy4FlashMxq,
             Variant::K2HorizonVq,
+            Variant::Mistral5Nano,
+            Variant::Mistral5Flash,
+            Variant::Mistral5Mini,
         ];
         // Gemma-4 VQ has no forward in this tree yet and declares no serving
         // lane; it joins this sweep when the engine lands.
@@ -1272,7 +1355,10 @@ mod tests {
                 | Variant::Hy4FlashMxq
                 | Variant::Xing41PreviewVq
                 | Variant::Ernie55FlashPreviewVq
-                | Variant::K2HorizonVq => {}
+                | Variant::K2HorizonVq
+                | Variant::Mistral5Nano
+                | Variant::Mistral5Flash
+                | Variant::Mistral5Mini => {}
             }
         }
         all

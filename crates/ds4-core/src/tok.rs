@@ -25,6 +25,7 @@ mod ling31;
 mod ling3vl;
 mod mimo2;
 mod minimax;
+mod mistral5;
 mod naive;
 mod qwen4exp;
 mod step37;
@@ -199,6 +200,9 @@ pub struct Vocab {
     pub family: ModelFamily,
     is_k2_horizon: bool,
     qwen_input: bool,
+    tiktoken_bpe: bool,
+    bpe_min_id: i32,
+    bpe_max_id: i32,
     tokens: Vec<Vec<u8>>,
     token_to_id: HashMap<Vec<u8>, i32>,
     merges: Vec<Vec<u8>>,
@@ -212,6 +216,11 @@ pub struct Vocab {
     pub bos_id: i32,
     pub eos_id: i32,
     pub system_id: i32,
+    pub system_end_id: i32,
+    pub settings_start_id: i32,
+    pub settings_end_id: i32,
+    pub inst_start_id: i32,
+    pub inst_end_id: i32,
     pub eot_id: i32,
     pub im_start_id: i32,
     pub im_content_id: i32,
@@ -322,6 +331,8 @@ impl Vocab {
         external: Option<glm_vq::Tables>,
     ) -> Result<Self, TokError> {
         let qwen_input = family == ModelFamily::Qwen4Exp && qwen4exp::enabled(g)?;
+        let tiktoken_bpe = family == ModelFamily::Mistral5
+            && g.get_string("tokenizer.ggml.pre") == Some(b"tekken");
         let is_k2_horizon = family == ModelFamily::ExaoneMoe
             && (g.get_string("general.architecture") == Some(b"k2-horizon")
                 || g.get_string("tokenizer.ggml.pre") == Some(b"k2-horizon"));
@@ -428,6 +439,9 @@ impl Vocab {
             family,
             is_k2_horizon,
             qwen_input,
+            tiktoken_bpe,
+            bpe_min_id: if tiktoken_bpe { mistral5::special_count(g) as i32 } else { 0 },
+            bpe_max_id: token_bytes.len() as i32,
             tokens,
             token_to_id,
             merges,
@@ -442,6 +456,11 @@ impl Vocab {
             bos_id: 0,
             eos_id: 0,
             system_id: 0,
+            system_end_id: -1,
+            settings_start_id: -1,
+            settings_end_id: -1,
+            inst_start_id: -1,
+            inst_end_id: -1,
             eot_id: -1,
             im_start_id: -1,
             im_content_id: -1,
@@ -494,6 +513,7 @@ impl Vocab {
             ModelFamily::Axk2Vq => axk2::specials(self)?,
             ModelFamily::Xing41Vq => xing41::specials(self)?,
             ModelFamily::K2hVq => k2h::specials(self)?,
+            ModelFamily::Mistral5 => mistral5::specials(self, g)?,
             ModelFamily::Gemma4Vq => gemma4::specials(self, g)?,
             ModelFamily::Mimo2 => mimo2::specials(self, g)?,
             ModelFamily::NaiveN05 => naive::specials(self, g)?,
@@ -1011,6 +1031,7 @@ impl Vocab {
                 | ModelFamily::Dots3Note
                 | ModelFamily::Qwen4Exp
                 | ModelFamily::Qwen35
+                | ModelFamily::Mistral5
         ) {
             return;
         }
@@ -1155,6 +1176,38 @@ impl Vocab {
                     tokens.push(self.user_id);
                     bpe_tokenize_text(self, content, &mut tokens.tokens);
                     tokens.push(self.dots3_endofuser_id);
+                }
+            }
+            ModelFamily::Mistral5 => {
+                if role == "system" || role == "developer" {
+                    if self.system_id >= 0 {
+                        tokens.push(self.system_id);
+                    }
+                    bpe_tokenize_text(self, content, &mut tokens.tokens);
+                    if self.system_end_id >= 0 {
+                        tokens.push(self.system_end_id);
+                    }
+                } else if role == "assistant" {
+                    tokenize_rendered_chat(self, content, &mut tokens.tokens);
+                    if self.eos_id >= 0 {
+                        tokens.push(self.eos_id);
+                    }
+                } else if role == "tool" || role == "function" {
+                    if self.tool_response_start_id >= 0 {
+                        tokens.push(self.tool_response_start_id);
+                    }
+                    bpe_tokenize_text(self, content, &mut tokens.tokens);
+                    if self.tool_response_end_id >= 0 {
+                        tokens.push(self.tool_response_end_id);
+                    }
+                } else {
+                    if self.inst_start_id >= 0 {
+                        tokens.push(self.inst_start_id);
+                    }
+                    bpe_tokenize_text(self, content, &mut tokens.tokens);
+                    if self.inst_end_id >= 0 {
+                        tokens.push(self.inst_end_id);
+                    }
                 }
             }
             ModelFamily::SolarOpen2 => {
@@ -1325,6 +1378,11 @@ impl Vocab {
                 tokens.push(self.think_start_id);
                 if !thinking {
                     tokens.push(self.think_end_id);
+                }
+            }
+            ModelFamily::Mistral5 => {
+                if thinking && self.think_start_id >= 0 {
+                    tokens.push(self.think_start_id);
                 }
             }
             ModelFamily::Qwen4Exp | ModelFamily::Qwen35 => {
@@ -1611,6 +1669,16 @@ fn utf8_len_from_first_byte(c: u8) -> usize {
 }
 
 fn bpe_rank(vocab: &Vocab, a: &[u8], b: &[u8]) -> i32 {
+    if vocab.tiktoken_bpe {
+        let mut key = Vec::with_capacity(a.len() + b.len());
+        key.extend_from_slice(a);
+        key.extend_from_slice(b);
+        let rank = vocab.token_to_id.get(&key).copied().unwrap_or(-1);
+        if rank < vocab.bpe_min_id || rank >= vocab.bpe_max_id {
+            return -1;
+        }
+        return rank;
+    }
     let mut key = Vec::with_capacity(a.len() + 1 + b.len());
     key.extend_from_slice(a);
     key.push(b' ');
@@ -1712,6 +1780,14 @@ fn merge_by(sym: &mut Vec<Vec<u8>>, rank_of: impl Fn(&[u8], &[u8]) -> i32) {
 
 fn bpe_emit_piece(vocab: &Vocab, raw: &[u8], out: &mut Vec<i32>) {
     let encoded = byte_encode(raw);
+    if vocab.tiktoken_bpe {
+        if let Some(&id) = vocab.token_to_id.get(&encoded) {
+            if id >= vocab.bpe_min_id && id < vocab.bpe_max_id {
+                out.push(id);
+                return;
+            }
+        }
+    }
     // Source BPE with ignore_merges=true: whole vocabulary pieces
     // win even when applying the merge table would produce a different split.
     if matches!(
@@ -2796,10 +2872,34 @@ fn bpe_tokenize_text(vocab: &Vocab, text: &[u8], out: &mut Vec<i32>) {
         ModelFamily::ExaoneMoe => bpe_tokenize_text_exaone(vocab, text, out),
         ModelFamily::DeepSeek4 => bpe_tokenize_text_joyai(vocab, text, out),
         ModelFamily::Gemma4Vq => gemma4::encode(vocab, text, out),
+        ModelFamily::Mistral5 => mistral5::encode(vocab, text, out),
     }
 }
 
 fn special_token_at(vocab: &Vocab, p: &[u8]) -> Option<(i32, usize)> {
+    if vocab.family == ModelFamily::Mistral5 {
+        let specials: [(&[u8], i32); 13] = [
+            (b"[/MODEL_SETTINGS]", vocab.settings_end_id),
+            (b"[MODEL_SETTINGS]", vocab.settings_start_id),
+            (b"[/SYSTEM_PROMPT]", vocab.system_end_id),
+            (b"[SYSTEM_PROMPT]", vocab.system_id),
+            (b"[/TOOL_RESULTS]", vocab.tool_response_end_id),
+            (b"[TOOL_RESULTS]", vocab.tool_response_start_id),
+            (b"[TOOL_CALLS]", vocab.tool_call_start_id),
+            (b"[/INST]", vocab.inst_end_id),
+            (b"[INST]", vocab.inst_start_id),
+            (b"[/THINK]", vocab.think_end_id),
+            (b"[THINK]", vocab.think_start_id),
+            (b"</s>", vocab.eos_id),
+            (b"<s>", vocab.bos_id),
+        ];
+        for (text, id) in specials {
+            if id >= 0 && p.starts_with(text) {
+                return Some((id, text.len()));
+            }
+        }
+        return None;
+    }
     if matches!(
         vocab.family,
         ModelFamily::Hy4

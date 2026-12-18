@@ -33,7 +33,8 @@ pub fn hidden_values(shape: &Shape) -> u64 {
         | ModelFamily::Glm53
         | ModelFamily::Hy4
         | ModelFamily::Ernie55Vq
-        | ModelFamily::Glm53Vq => u64::from(shape.n_hc) * u64::from(shape.n_embd),
+        | ModelFamily::Glm53Vq
+        | ModelFamily::Mistral5 => u64::from(shape.n_hc) * u64::from(shape.n_embd),
     }
 }
 

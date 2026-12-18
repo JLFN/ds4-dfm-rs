@@ -46,9 +46,11 @@ mod mem_gov;
 mod mem_policy;
 mod mimo2;
 mod mimo2_vq;
+mod mistral5;
 pub mod minimax_h3;
 mod minimax_mtp;
 mod minimax_vq;
+pub mod mistral5_chat;
 mod naive;
 mod naive_mtp;
 mod payload;
@@ -245,6 +247,41 @@ pub enum Backend {
     Cpu,
 }
 
+/// KV cache dtype for `-ctk`/`-ctv`. F32 is the default; NVFP4 is the
+/// JLFN/llama.cpp reference block format (QK=64, four 16-value sub-blocks,
+/// 36-byte block) accepted by Mistral 5.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvCacheType {
+    F32,
+    Nvfp4,
+}
+
+impl KvCacheType {
+    pub fn parse(raw: &str) -> std::result::Result<Self, String> {
+        match raw {
+            "f32" => Ok(Self::F32),
+            "nvfp4" => Ok(Self::Nvfp4),
+            other => Err(format!(
+                "unsupported KV cache type '{other}' (supported: f32, nvfp4)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::Nvfp4 => "nvfp4",
+        }
+    }
+
+    fn to_c(self) -> i32 {
+        match self {
+            Self::F32 => 0,
+            Self::Nvfp4 => 1,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModelOpenOption {
     Quality,
@@ -269,6 +306,10 @@ pub enum ModelOpenOption {
     /// `--mem-budget-mb`: the L1 load gate refuses a planned resident above
     /// 85% of it.
     MemBudgetMb(u64),
+    /// `-ctk`/`--cache-type-k`.
+    KvCacheTypeK(KvCacheType),
+    /// `-ctv`/`--cache-type-v`.
+    KvCacheTypeV(KvCacheType),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -308,6 +349,7 @@ struct OpenTuning {
     serving_budget: Option<ServingRequest>,
     power_percent: i32,
     mtp_draft_tokens: i32,
+    mtp_requested: bool,
     mtp_margin: f32,
     steering_file: Option<String>,
     steering_attn: f32,
@@ -315,6 +357,8 @@ struct OpenTuning {
     vision_path: Option<String>,
     mem_floor_gb: Option<u64>,
     mem_budget_mb: Option<u64>,
+    kv_cache_type_k: KvCacheType,
+    kv_cache_type_v: KvCacheType,
 }
 
 impl Default for OpenTuning {
@@ -330,6 +374,7 @@ impl Default for OpenTuning {
             serving_budget: None,
             power_percent: 100,
             mtp_draft_tokens: 1,
+            mtp_requested: false,
             mtp_margin: 3.0,
             steering_file: None,
             steering_attn: 0.0,
@@ -337,6 +382,8 @@ impl Default for OpenTuning {
             vision_path: None,
             mem_floor_gb: None,
             mem_budget_mb: None,
+            kv_cache_type_k: KvCacheType::F32,
+            kv_cache_type_v: KvCacheType::F32,
         }
     }
 }
@@ -389,6 +436,8 @@ pub fn check_mtp_draft(family: ModelFamily, draft: i32) -> Result<()> {
         "ERNIE DSpark drafts at most seven tokens per block"
     } else if family == ModelFamily::Inkling2Vq && draft > INKLING2_MTP_DRAFTS {
         "Inkling-2 DSpark drafts at most seven tokens per block"
+    } else if family == ModelFamily::Mistral5 && draft > 1 {
+        "Mistral 5 uses one embedded draft token per cycle"
     } else {
         return Ok(());
     };
@@ -512,7 +561,10 @@ fn open_tuning(options: &[ModelOpenOption]) -> Result<OpenTuning> {
                     message: "power percent must be between 1 and 100".into(),
                 });
             }
-            ModelOpenOption::MtpDraftTokens(n) if *n > 0 => tuning.mtp_draft_tokens = *n,
+            ModelOpenOption::MtpDraftTokens(n) if *n > 0 => {
+                tuning.mtp_draft_tokens = *n;
+                tuning.mtp_requested = true;
+            }
             ModelOpenOption::MtpDraftTokens(_) => {
                 return Err(Error {
                     code: 1,
@@ -564,7 +616,18 @@ fn open_tuning(options: &[ModelOpenOption]) -> Result<OpenTuning> {
                     message: "vision path must not be empty".into(),
                 });
             }
+            ModelOpenOption::KvCacheTypeK(kind) => tuning.kv_cache_type_k = *kind,
+            ModelOpenOption::KvCacheTypeV(kind) => tuning.kv_cache_type_v = *kind,
         }
+    }
+
+    if tuning.kv_cache_type_k != tuning.kv_cache_type_v {
+        return Err(Error {
+            code: 1,
+            message: "NVFP4 KV cache requires both -ctk nvfp4 and -ctv nvfp4 \
+                      (mixed K/V cache types are unsupported)"
+                .into(),
+        });
     }
 
     if (tuning.steering_attn != 0.0 || tuning.steering_ffn != 0.0) && tuning.steering_file.is_none()
@@ -601,6 +664,51 @@ fn open_tuning(options: &[ModelOpenOption]) -> Result<OpenTuning> {
         });
     }
     Ok(tuning)
+}
+
+/// Preflight the KV cache dtype flags against the identified family and
+/// backend. Native open enforces the same rules; the server calls this on
+/// `--check-config`, which never opens the model.
+pub fn check_kv_cache_options(
+    options: &[ModelOpenOption],
+    family: Option<ModelFamily>,
+    backend: Backend,
+) -> Result<()> {
+    let mut k = KvCacheType::F32;
+    let mut v = KvCacheType::F32;
+    for option in options {
+        match option {
+            ModelOpenOption::KvCacheTypeK(kind) => k = *kind,
+            ModelOpenOption::KvCacheTypeV(kind) => v = *kind,
+            _ => {}
+        }
+    }
+    if k != v {
+        return Err(Error {
+            code: 1,
+            message: "NVFP4 KV cache requires both -ctk nvfp4 and -ctv nvfp4 \
+                      (mixed K/V cache types are unsupported)"
+                .into(),
+        });
+    }
+    if k != KvCacheType::Nvfp4 {
+        return Ok(());
+    }
+    if let Some(family) = family {
+        if family != ModelFamily::Mistral5 {
+            return Err(Error {
+                code: 1,
+                message: "NVFP4 KV cache is only supported for Mistral 5".into(),
+            });
+        }
+    }
+    if backend == Backend::Metal {
+        return Err(Error {
+            code: 1,
+            message: "NVFP4 KV cache is not supported on the Metal backend".into(),
+        });
+    }
+    Ok(())
 }
 
 impl Backend {
@@ -773,6 +881,7 @@ pub struct Model {
     chat_template: Option<chat_template::Template>,
     vision_ready: bool,
     mtp_draft_tokens: i32,
+    mtp_requested: bool,
     runtime_budget: Option<ServingRequest>,
     /// `deepseek4.context_length` for a V4.1 artifact (the engine's only
     /// context source, `core_validate_v41.c:51-53`); None for every other
@@ -1775,6 +1884,17 @@ impl Model {
             code: 1,
             message: format!("identify failed: {}", e.token()),
         })?;
+        check_kv_cache_options(options, Some(identified.shape.family), backend)?;
+        if tuning.kv_cache_type_k == KvCacheType::Nvfp4
+            && (identified.shape.n_head_kv != 1 || identified.shape.n_head_dim % 64 != 0)
+        {
+            return Err(Error {
+                code: 1,
+                message: "Mistral 5 NVFP4 KV cache requires head_count_kv=1 and a \
+                          key_length multiple of 64"
+                    .into(),
+            });
+        }
         if identified.shape.family == ModelFamily::Glm53Vq
             && (backend != Backend::Cuda
                 || distributed.is_some()
@@ -2384,6 +2504,9 @@ impl Model {
             mtp_tensors: mtp_dir.as_mut().map_or(ptr::null(), |d| d.as_c()),
             dspark_tensors: dspark_dir.as_mut().map_or(ptr::null(), |d| d.as_c()),
             hy4: hy4_feed.as_ref().map_or(ptr::null(), std::ptr::from_ref),
+            mtp_requested: i32::from(tuning.mtp_requested),
+            kv_cache_type_k: tuning.kv_cache_type_k.to_c(),
+            kv_cache_type_v: tuning.kv_cache_type_v.to_c(),
         };
         let mut ffi_distributed = distributed.map(pack_distributed).transpose()?;
         // Every native draw (serial, banks, verify rows) is the Rust sampler.
@@ -2438,6 +2561,7 @@ impl Model {
             vision_ready: tuning.vision_path.is_some()
                 || identified.shape.family == ModelFamily::Glm53Vq,
             mtp_draft_tokens: tuning.mtp_draft_tokens,
+            mtp_requested: tuning.mtp_requested,
             runtime_budget,
             v41_ctx: v41_wire.as_ref().map(|w| w.ctx),
             _distributed: ffi_distributed,
@@ -2482,6 +2606,12 @@ impl Model {
     /// Draft width requested at open. Embedded MiMo MTP runs only above 1.
     pub fn mtp_draft_tokens(&self) -> i32 {
         self.mtp_draft_tokens
+    }
+
+    /// Whether the open explicitly requested embedded MTP (a draft width of
+    /// one included, which Mistral 5 uses for its single-token cycle).
+    pub fn mtp_requested(&self) -> bool {
+        self.mtp_requested
     }
 
     pub fn dspark(&self) -> Option<&SiblingAttach> {
@@ -2749,6 +2879,16 @@ impl Model {
         messages: &[serde_json::Value],
         mode: ChatThinkMode,
     ) -> Result<TokenBuffer> {
+        if self.family == ModelFamily::Mistral5 {
+            let rendered = mistral5_chat::render_prompt(
+                &mistral5_messages(messages)?,
+                None,
+                mode,
+            );
+            return Ok(TokenBuffer::from_tokens(
+                self.vocab.encode_rendered_chat(&rendered),
+            ));
+        }
         if self.family == ModelFamily::Ernie55Vq {
             let effort = match mode {
                 ChatThinkMode::None => None,
@@ -2847,6 +2987,37 @@ impl Model {
     }
 }
 
+fn mistral5_messages(values: &[serde_json::Value]) -> Result<Vec<mistral5_chat::Message>> {
+    let mut out = Vec::with_capacity(values.len());
+    for value in values {
+        let role_name = value["role"].as_str().unwrap_or("user");
+        let role = mistral5_chat::Role::from_name(role_name).ok_or_else(|| Error {
+            code: 1,
+            message: format!("unsupported Mistral 5 role: {role_name}"),
+        })?;
+        let content = match &value["content"] {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Array(parts) => parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
+                .collect::<String>(),
+            _ => String::new(),
+        };
+        let reasoning = value
+            .get("reasoning_content")
+            .and_then(|v| v.as_str())
+            .or_else(|| value.get("reasoning").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_owned();
+        out.push(mistral5_chat::Message {
+            role,
+            content,
+            reasoning,
+        });
+    }
+    Ok(out)
+}
+
 fn drop_model_native(raw: NonNull<ds4_bridge_model>) {
     // SAFETY: [Category 8 — FFI boundary]
     // `raw` is the unique owner from open, or a test dangling pointer
@@ -2897,6 +3068,7 @@ impl Session<'_> {
                 | ModelFamily::Ernie55Vq
                 | ModelFamily::Xing41Vq
                 | ModelFamily::K2hVq
+                | ModelFamily::Mistral5
         ) {
             return;
         }
@@ -4775,6 +4947,38 @@ mod tests {
     }
 
     #[test]
+    fn model_open_tuning_kv_cache_types() {
+        let defaults = open_tuning(&[]).unwrap();
+        assert_eq!(defaults.kv_cache_type_k, KvCacheType::F32);
+        assert_eq!(defaults.kv_cache_type_v, KvCacheType::F32);
+        let configured = open_tuning(&[
+            ModelOpenOption::KvCacheTypeK(KvCacheType::Nvfp4),
+            ModelOpenOption::KvCacheTypeV(KvCacheType::Nvfp4),
+        ])
+        .unwrap();
+        assert_eq!(configured.kv_cache_type_k, KvCacheType::Nvfp4);
+        assert_eq!(configured.kv_cache_type_v, KvCacheType::Nvfp4);
+        assert!(open_tuning(&[ModelOpenOption::KvCacheTypeK(KvCacheType::Nvfp4)]).is_err());
+        assert!(open_tuning(&[ModelOpenOption::KvCacheTypeV(KvCacheType::Nvfp4)]).is_err());
+        assert_eq!(KvCacheType::parse("f32").unwrap(), KvCacheType::F32);
+        assert_eq!(KvCacheType::parse("nvfp4").unwrap(), KvCacheType::Nvfp4);
+        assert!(KvCacheType::parse("q8_0").is_err());
+        let nvfp4 = [
+            ModelOpenOption::KvCacheTypeK(KvCacheType::Nvfp4),
+            ModelOpenOption::KvCacheTypeV(KvCacheType::Nvfp4),
+        ];
+        assert!(check_kv_cache_options(&nvfp4, Some(ModelFamily::Mistral5), Backend::Cuda).is_ok());
+        assert!(check_kv_cache_options(&nvfp4, Some(ModelFamily::Mistral5), Backend::Cpu).is_ok());
+        assert!(
+            check_kv_cache_options(&nvfp4, Some(ModelFamily::Mistral5), Backend::Metal).is_err()
+        );
+        assert!(
+            check_kv_cache_options(&nvfp4, Some(ModelFamily::DeepSeek4), Backend::Cuda).is_err()
+        );
+        assert!(check_kv_cache_options(&[], Some(ModelFamily::DeepSeek4), Backend::Cuda).is_ok());
+    }
+
+    #[test]
     fn model_open_tuning_applies_directional_steering() {
         let defaults = open_tuning(&[]).unwrap();
         assert!(defaults.steering_file.is_none());
@@ -5727,6 +5931,14 @@ mod tests {
         }
         for draft in [0, 4] {
             assert!(check_mtp_draft(ModelFamily::Glm53Vq, draft).is_err());
+        }
+    }
+
+    #[test]
+    fn mistral5_mtp_draft_limit() {
+        assert!(check_mtp_draft(ModelFamily::Mistral5, 1).is_ok());
+        for draft in [0, 2] {
+            assert!(check_mtp_draft(ModelFamily::Mistral5, draft).is_err());
         }
     }
 

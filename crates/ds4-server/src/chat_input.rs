@@ -10,7 +10,62 @@ use crate::parse::{ChatMsg, ChatPart, ParsedRequest};
 use crate::route::{Api, ReqKind, ThinkMode};
 
 pub(crate) fn renders_history(model_id: i32, template: Option<&Template>) -> bool {
-    template.is_some() || model_id == Variant::Ernie55FlashPreviewVq as i32
+    template.is_some()
+        || model_id == Variant::Ernie55FlashPreviewVq as i32
+        || is_mistral5(model_id)
+}
+
+fn is_mistral5(model_id: i32) -> bool {
+    matches!(
+        model_id,
+        x if x == Variant::Mistral5Nano as i32
+            || x == Variant::Mistral5Flash as i32
+            || x == Variant::Mistral5Mini as i32
+    )
+}
+
+fn mistral5_think(mode: ThinkMode) -> ChatThinkMode {
+    match mode {
+        ThinkMode::None => ChatThinkMode::None,
+        ThinkMode::Low => ChatThinkMode::Low,
+        ThinkMode::High => ChatThinkMode::High,
+        ThinkMode::Max => ChatThinkMode::Max,
+    }
+}
+
+fn mistral5_render(parsed: &ParsedRequest) -> Result<Vec<u8>, GenerateError> {
+    let values = messages(parsed)?;
+    let mut messages = Vec::with_capacity(values.len());
+    for value in &values {
+        let role_name = value["role"].as_str().unwrap_or("user");
+        let role = ds4_core::mistral5_chat::Role::from_name(role_name)
+            .ok_or_else(|| input_error(format!("unsupported Mistral 5 role: {role_name}")))?;
+        let content = match &value["content"] {
+            Value::String(s) => s.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
+                .collect::<String>(),
+            _ => String::new(),
+        };
+        let reasoning = value
+            .get("reasoning_content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        messages.push(ds4_core::mistral5_chat::Message {
+            role,
+            content,
+            reasoning,
+        });
+    }
+    let schemas = (!parsed.tool_schemas.is_empty()).then_some(parsed.tool_schemas.as_str());
+    let text = ds4_core::mistral5_chat::render_prompt(
+        &messages,
+        schemas,
+        mistral5_think(parsed.think_mode),
+    );
+    Ok(text.into_bytes())
 }
 
 fn ernie_prompt(parsed: &ParsedRequest) -> Result<ds4_core::ernie_chat::Prompt, GenerateError> {
@@ -56,6 +111,9 @@ pub(crate) fn render_model(
     }
     if let Some(template) = template {
         return render(template, model_id, parsed);
+    }
+    if is_mistral5(model_id) && parsed.kind == ReqKind::Chat {
+        return mistral5_render(parsed);
     }
     // The C-rendered DSML families ship no chat template — the engine's own
     // renderer is their input grammar (server_parse_chat.c:205) — so the base

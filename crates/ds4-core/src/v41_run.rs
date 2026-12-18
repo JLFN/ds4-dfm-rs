@@ -2231,6 +2231,7 @@ mod tests {
             chat_template: None,
             vision_ready: false,
             mtp_draft_tokens: 0,
+            mtp_requested: false,
             runtime_budget: None,
             v41_ctx: Some(4096),
             _distributed: None,

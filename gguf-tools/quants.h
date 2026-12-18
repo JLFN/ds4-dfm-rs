@@ -66,6 +66,28 @@ void ds4q_quantize_init(ds4q_type type);
 size_t ds4q_quantize_chunk(ds4q_type type, const float *src, void *dst,
                            int64_t start, int64_t nrows, int64_t ncols,
                            const float *imatrix);
+/* PR #1421 quants.h:69-71: multi-threaded row-streaming quantization from raw F32 (0), F16 (1), or BF16 (2). */
+size_t ds4q_quantize_raw_mt(ds4q_type dst_type, int src_fmt, const void *src, void *dst,
+                            int64_t nrows, int64_t ncols, int n_threads);
+
+/* Released Mistral 5 checkpoints (params.json quantization: OCP MXFP8 block
+ * [1, 32] + converted.PackMxfp4RoutedExperts) store:
+ *   - dense weights as FP8 E4M3 plus one block-32 scale (E8M0 uint8 or a
+ *     positive power-of-two FP32) per row block;
+ *   - routed experts as uint8 bytes holding two MXFP4 values in sequential
+ *     pairs (low nibble = even element, high nibble = odd element) plus linear
+ *     E8M0 scales [rows, cols/32].
+ * The GGUF MXFP4 block stores low nibble = element j and high nibble =
+ * element j+16. These helpers stream both forms into GGUF tensor payloads. */
+size_t ds4q_fp8_block32_quantize(ds4q_type dst_type, int scale_fmt,
+                                 const void *src_fp8, const void *scales, void *dst,
+                                 int64_t nrows, int64_t ncols, int n_threads);
+size_t ds4q_mxfp4_repack(uint8_t *dst, const uint8_t *src_pairs,
+                         const uint8_t *scales, int64_t nrows, int64_t ncols,
+                         int n_threads);
+size_t ds4q_mxfp4_transport_quantize(ds4q_type dst_type, const uint8_t *src_pairs,
+                                     const uint8_t *scales, void *dst,
+                                     int64_t nrows, int64_t ncols, int n_threads);
 
 float ds4q_f16_to_f32(uint16_t bits);
 float ds4q_bf16_to_f32(uint16_t bits);
